@@ -97,10 +97,12 @@ def status_grade:
     else "red" end;
 def epoch: try (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null;
 def has($g; $w): ($g | index([$w])) != null;
-# When the head arrived, as near as GitHub says: the head commit's date and
-# any force-push that set it (a push leaves no dated event).
+# When the head arrived, as near as GitHub says: the newest of the PR's
+# opening, the head commit's date and a force-push that set it (a push
+# leaves no dated event).
 def arrival($pr; $head):
-  [ ($pr.commits.nodes[0].commit | select((.oid // "") == $head) | .committedDate // empty),
+  [ ($pr.createdAt // empty),
+    ($pr.commits.nodes[0].commit | select((.oid // "") == $head) | .committedDate // empty),
     ($pr.pushes.nodes[]? | select((.afterCommit.oid // "") == $head) | .createdAt // empty) ]
   | map(epoch) | map(select(. != null)) | max;
 def waiver_applied($pr; $after):
