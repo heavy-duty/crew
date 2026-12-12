@@ -1188,6 +1188,22 @@ WT_KEYED_RES=(
 )
 WT_TOKEN_RE_I="$(IFS='|'; printf '%s' "${WT_KEYED_RES[*]}")"
 
+# WT_SCAN_GIT — how every scan runs git (#1006 r4). A repository's own
+# config is the session's to write, and some of it changes what log and diff
+# print: log.showRoot=false hides a root commit's whole diff, a diff prefix
+# or diff.relative renames or drops paths, a color or an output encoding
+# rewrites the bytes, mailmap rewrites authors. Each is pinned here, beside
+# the flags the commands pass (--no-renames, --text, --no-textconv,
+# --no-ext-diff, --no-color). Replace refs and grafts are what a scan must
+# not see through either: a push sends the real objects, never a
+# replacement, so a `refs/replace/<commit>` must not show a clean one.
+WT_SCAN_GIT=(env GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/nonexistent/crew-scan-no-grafts git
+  -c core.quotepath=off -c core.attributesFile=/dev/null -c core.useReplaceRefs=false
+  -c log.showRoot=true -c log.mailmap=false -c log.follow=false -c log.showSignature=false
+  -c diff.noprefix=false -c diff.mnemonicPrefix=false -c diff.srcPrefix=a/ -c diff.dstPrefix=b/
+  -c diff.relative=false -c diff.renames=false -c color.ui=never -c color.diff=never
+  -c i18n.logOutputEncoding=UTF-8 -c advice.graftFileDeprecated=false)
+
 # _wt_secret_path PATH — 0 when PATH (repo-relative) is a place secrets live.
 _wt_secret_path() {
   local p="${1,,}" b
@@ -1237,11 +1253,19 @@ _wt_value_fake() {
 # placeholder. Each match is weighed on its own: one real token on a line is
 # a hit, whatever placeholder or label sits beside it.
 _wt_line_secret() {
-  local line="$1" m rest re matched
+  local m
   while IFS= read -r m; do
     [ -n "$m" ] || continue
     _wt_token_fake "$m" || return 0
-  done < <(LC_ALL=C grep -oaE -- "$WT_TOKEN_RE" <<<"$line")
+  done < <(LC_ALL=C grep -oaE -- "$WT_TOKEN_RE" <<<"$1")
+  _wt_line_keyed_secret "$1"
+}
+
+# _wt_line_keyed_secret LINE — 0 when LINE holds a value one of the
+# WT_KEYED_RES shapes keys by a name, and the value is not plainly a
+# placeholder.
+_wt_line_keyed_secret() {
+  local line="$1" m rest re matched
   local had_nocase=0
   shopt -q nocasematch && had_nocase=1
   shopt -s nocasematch
@@ -1292,7 +1316,7 @@ _wt_scan_tagged() {
 _wt_secret_hits() {
   local path="$1" spec hits="" names f line m tagged revin; shift
   # The box's own attributes and textconv never decide what is read.
-  local -a g=(git -C "$path" -c core.quotepath=off -c core.attributesFile=/dev/null)
+  local -a g=("${WT_SCAN_GIT[@]}" -C "$path")
   for spec in "$@"; do
     local -a range=() msgs=()
     revin=/dev/null
@@ -1402,9 +1426,10 @@ _wt_secret_hits() {
 _wt_shown_url() { sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@#\1#' <<<"$1"; }
 
 # _wt_name_secret NAME — 0 when a ref or file NAME holds a token. As
-# _wt_line_secret, except the `sk-` shape, which reads like words in a name:
-# there it needs a 32-character body with a digit, an upper- and a lower-case
-# letter, as every real key of that shape has.
+# _wt_line_secret, the keyed shapes included (`x/_password=…`), except the
+# `sk-` shape, which reads like words in a name: there it needs a
+# 32-character body with a digit, an upper- and a lower-case letter, as
+# every real key of that shape has.
 _wt_name_secret() {
   local m body
   while IFS= read -r m; do
@@ -1415,21 +1440,47 @@ _wt_name_secret() {
     fi
     _wt_token_fake "$m" || return 0
   done < <(LC_ALL=C grep -oaE -- "$WT_TOKEN_RE" <<<"$1")
-  return 1
+  _wt_line_keyed_secret "$1"
 }
 
 # _wt_high_risk_name PATH — 0 for the names that are a secret by convention:
-# every .env* but a template (as _wt_secret_path exempts them), the files
-# tools keep a password in, and private keys and keystores (#1006 r3).
+# every .env* but a template (as _wt_secret_path exempts them), as the file
+# or any directory on its path (`.env.d/app.conf`, `.env/prod`, #1006 r4),
+# the files tools keep a password in, and private keys and keystores
+# (#1006 r3).
 _wt_high_risk_name() {
-  local p="${1,,}" b
+  local p="${1,,}" b rest c
   b="${p##*/}"
   case "/$p" in */.kube/config) return 0 ;; esac
+  rest="$p"
+  while :; do
+    c="${rest%%/*}"
+    case "$c" in .env.example|.env.sample|.env.template) ;; .env*) return 0 ;; esac
+    [ "${rest#*/}" != "$rest" ] || break
+    rest="${rest#*/}"
+  done
   case "$b" in
-    .env.example|.env.sample|.env.template) return 1 ;;
-    .env*|.netrc|.pgpass|.pypirc|.git-credentials|credentials.json) return 0 ;;
+    .netrc|.pgpass|.pypirc|.git-credentials|credentials.json) return 0 ;;
     id_rsa|id_dsa|id_ecdsa|id_ed25519|*.key|*.p8|*.ppk|*.p12|*.pfx|*.jks|*.keystore|*.kdbx) return 0 ;;
   esac
+  return 1
+}
+
+# _wt_gate_allowed PATH — 0 when the operator's PUSH_GATE_ALLOW_NAMES (a
+# fleet.conf key, host-side, comma-separated globs over the repo-relative
+# path; `*` crosses `/`) names PATH. It lifts the high-risk NAME block only:
+# PATH's content is read for tokens like any other. The hook sets the list
+# from the box's conf, never from the session's environment.
+_wt_gate_allowed() {
+  local gl
+  local -a globs=()
+  IFS=, read -ra globs <<<"${PUSH_GATE_ALLOW_NAMES:-}"
+  for gl in ${globs[@]+"${globs[@]}"}; do
+    gl="${gl#"${gl%%[![:space:]]*}"}"; gl="${gl%"${gl##*[![:space:]]}"}"
+    [ -n "$gl" ] || continue
+    # shellcheck disable=SC2053 # the glob is the point
+    [[ "$1" == $gl ]] && return 0
+  done
   return 1
 }
 
@@ -1443,20 +1494,35 @@ _wt_shown_path() { local p="${1//$'\n'/\\n}"; printf '%s' "${p//$'\t'/\\t}"; }
 # A timeout must take the fetch's whole process group with it: git hands the
 # transfer to a helper (git-remote-https, ssh), and with `timeout
 # --foreground` only git itself is signalled — the helper lives on, holding
-# the connection (#1006 r3). Without --foreground, timeout puts the fetch in
-# a process group of its own and signals the group. The trade-off: a group of
-# its own is not the terminal's, so a person's Ctrl-C at a terminal reaches
-# git and the hook, not the fetch, which then runs out its time. So the group
-# is used whenever stderr is not a terminal — a session, the engine — and
-# --foreground only for a person at one, who can Ctrl-C. --kill-after: a
-# helper that ignores TERM is killed.
+# the connection (#1006 r3). Without --foreground, timeout makes itself the
+# leader of a process group of its own (its pid is the group's id) and
+# signals the group; but it exits as soon as git does, so a helper that
+# ignores TERM outlives it, and timeout's own --kill-after never fires. So
+# once timeout returns, whatever is left in its group is sent TERM, given a
+# second, then KILL (#1006 r4). The trade-off: a group of its own is not the
+# terminal's, so a person's Ctrl-C at a terminal reaches git and the hook,
+# not the fetch. So the group is used whenever stderr is not a terminal — a
+# session, the engine — and --foreground only for a person at one, who can
+# Ctrl-C (and whose fetch is then git's alone to end).
 _wt_gate_fetch() {
-  local secs="${WT_GATE_FETCH_TIMEOUT:-300}" fg=()
+  local secs="${WT_GATE_FETCH_TIMEOUT:-300}" pid rc
   [[ "$secs" =~ ^[1-9][0-9]{0,4}$ ]] || secs=300
-  [ ! -t 2 ] || fg=(--foreground)
-  GIT_TERMINAL_PROMPT=0 timeout ${fg[@]+"${fg[@]}"} --kill-after=10 "$secs" git -C "$1" -c gc.auto=0 -c maintenance.auto=false \
-    fetch -q --prune --no-tags --no-write-fetch-head --no-recurse-submodules \
-    "$2" "+refs/heads/*:$3/heads/*" "+refs/tags/*:$3/tags/*" </dev/null >/dev/null 2>&1
+  local -a fetch=(git -C "$1" -c gc.auto=0 -c maintenance.auto=false
+    fetch -q --prune --no-tags --no-write-fetch-head --no-recurse-submodules
+    "$2" "+refs/heads/*:$3/heads/*" "+refs/tags/*:$3/tags/*")
+  if [ -t 2 ]; then
+    GIT_TERMINAL_PROMPT=0 timeout --foreground --kill-after=10 "$secs" "${fetch[@]}" </dev/null >/dev/null 2>&1
+    return
+  fi
+  GIT_TERMINAL_PROMPT=0 timeout "$secs" "${fetch[@]}" </dev/null >/dev/null 2>&1 &
+  pid=$!
+  wait "$pid"; rc=$?
+  if kill -0 -- "-$pid" 2>/dev/null; then
+    kill -TERM -- "-$pid" 2>/dev/null
+    sleep 1
+    kill -KILL -- "-$pid" 2>/dev/null
+  fi
+  return "$rc"
 }
 
 # _wt_gate_sweep PATH — the gate's refs outside its cache (a run before #1006
@@ -1470,7 +1536,7 @@ _wt_gate_sweep() {
 _wt_push_gate_hits() {
   local path="$1" url="$2" lref lsha rref up sha typ revs raw hits="" tagged f p ns_t ns_u="" shown shallow obj
   local -a pushed=() refnames=()
-  local -a g=(git -C "$path" -c core.quotepath=off -c core.attributesFile=/dev/null -c gc.auto=0 -c maintenance.auto=false)
+  local -a g=("${WT_SCAN_GIT[@]}" -C "$path" -c gc.auto=0 -c maintenance.auto=false)
   shown="$(_wt_shown_url "$url")"
   while read -r lref lsha rref _; do
     [ -n "${lsha:-}" ] || continue
@@ -1514,7 +1580,7 @@ _wt_push_gate_hits() {
     # one that is a secret by convention, with no token found in it, is
     # asked about.
     while IFS= read -r -d '' p; do
-      if [ -z "$p" ] || ! _wt_high_risk_name "$p"; then continue; fi
+      if [ -z "$p" ] || ! _wt_high_risk_name "$p" || _wt_gate_allowed "$p"; then continue; fi
       grep -qxF -- "token-shaped content in: $p" <<<"$raw" && continue
       hits="${hits:+$hits$'\n'}blocked: a file that is a secret by its name, with no token in it: $(_wt_shown_path "$p")"
     done < <("${g[@]}" log --stdin --no-renames --diff-merges=first-parent --diff-filter=A --format= --name-only -z <"$revs" 2>/dev/null)
@@ -1524,7 +1590,7 @@ _wt_push_gate_hits() {
     done
     while IFS= read -r -d '' f; do
       [ -n "$f" ] && _wt_name_secret "$f" && { hits="${hits:+$hits$'\n'}token-shaped file name"; break; }
-    done < <("${g[@]}" log --stdin --no-renames --format= --name-only -z <"$revs" 2>/dev/null)
+    done < <("${g[@]}" log --stdin --no-renames --diff-merges=first-parent --format= --name-only -z <"$revs" 2>/dev/null)
     # Who made every commit.
     "${g[@]}" log --stdin --format='author or committer %h%x09%an <%ae> %cn <%ce>' <"$revs" 2>/dev/null >"$tagged"
     # Every annotated tag's whole object, down the chain.
@@ -1543,7 +1609,7 @@ _wt_push_gate_hits() {
     # Git LFS content goes up through git-lfs, which this gate cannot read.
     while IFS= read -r f; do
       [ -n "$f" ] && hits="${hits:+$hits$'\n'}lfs: a Git LFS pointer in $f"
-    done < <("${g[@]}" log --stdin --no-renames --format= -p --text --no-textconv --no-color --no-ext-diff <"$revs" 2>/dev/null \
+    done < <("${g[@]}" log --stdin --no-renames --diff-merges=first-parent --format= -p --text --no-textconv --no-color --no-ext-diff <"$revs" 2>/dev/null \
       | LC_ALL=C awk '/^diff --git /{ h = 1; next }
              h && /^\+\+\+ /{ f = substr($0, 5); sub(/^b\//, "", f); next }
              h && /^@@/{ h = 0; next }

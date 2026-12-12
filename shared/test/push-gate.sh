@@ -136,7 +136,7 @@ bash "$PG_GATE" --install "$PG_HOOKS" >/dev/null
 t install-sweeps-stale-gate-refs "refs/crew-push-gate/cache/up/heads/main" "$(git -C "$DUTY_DIR/work/r" for-each-ref --format='%(refname)' refs/crew-push-gate/)"
 # A person at a terminal keeps Ctrl-C on the fetch (--foreground); anything
 # else gets a group of its own, killed whole on timeout (tested below).
-t fetch-foreground-only-at-a-terminal 1 "$(grep -c '\[ ! -t 2 \] || fg=(--foreground)' "$SHARED/lib/duty-builder.sh")"
+t fetch-foreground-only-at-a-terminal 1 "$(grep -c '^  if \[ -t 2 \]; then$' "$SHARED/lib/duty-builder.sh")"
 t release-names-the-push-gate 1 "$(grep -c 'refused by its lane (budget, breaker or push gate)' "$SHARED/lib/duty-release.sh")"
 # The duty tick verifies too, and says so.
 chmod u+w "$PG_HOOKS"; rm -f "$PG_HOOKS/commit-msg"; chmod 0555 "$PG_HOOKS"
@@ -385,7 +385,7 @@ t env-example-goes 0 "$PG_RC"
 # --- every name that is a secret by convention is asked about (#1006 r3) --------
 # Each with content no token shape matches: a database password, a DER key.
 R="$(pg_repo highrisk)"
-for pg_n in .env.staging .env.test .envrc .netrc .pgpass .pypirc .git-credentials credentials.json \
+for pg_n in .env.staging .env.test .envrc .env.d/app.conf .env/prod .netrc .pgpass .pypirc .git-credentials credentials.json \
   id_dsa id_ecdsa store.jks app.keystore vault.kdbx .kube/config server.key AuthKey.p8 putty.ppk cert.p12; do
   git -C "$R" checkout -q -B hr main
   mkdir -p "$R/$(dirname "$pg_n")"
@@ -414,6 +414,69 @@ git -C "$R" checkout -q -B fix/sk-learn-compatibility-pin main
 pg_commit "$R" .env.staging 'A=1'
 pg_push "$R" fork fix/sk-learn-compatibility-pin
 t sk-like-ref-shown-in-the-record 1 "$(grep -c 'PUSH BLOCKED check=check_secrets .*refs=refs/heads/fix/sk-learn-compatibility-pin: blocked' "$DUTY_DIR/duty.log")"
+t high-risk-blocked-names-the-allow-key 1 "$(grep -c "fleet.conf's PUSH_GATE_ALLOW_NAMES" <<<"$PG_ERR")"
+
+# --- the operator's allow list lifts a NAME block, never a content one (#1006 r4) ---
+mkdir -p "$DUTY_DIR/conf"
+printf '%s\n' "PUSH_GATE_ALLOW_NAMES='locales/*.key, .env.development'" >"$DUTY_DIR/conf/fleet.conf"
+git -C "$R" checkout -q -B allow main
+mkdir -p "$R/locales"; pg_commit "$R" locales/en.key 'greeting=hello'
+pg_commit "$R" .env.development 'API_URL=http://localhost'
+pg_push "$R" fork allow
+t allow-list-lifts-the-name-block 0 "$PG_RC"
+git -C "$R" checkout -q -B allow-not-listed main
+pg_commit "$R" deck.key 'slides'
+pg_push "$R" fork allow-not-listed
+t allow-list-only-what-it-names 1 "$(grep -c 'blocked: .*: deck\.key$' <<<"$PG_ERR")"
+git -C "$R" checkout -q -B allow-content main
+pg_commit "$R" .env.development "GH=$PG_TOKEN"
+pg_push "$R" fork allow-content
+t allow-list-content-still-read 1 "$(grep -c 'push REFUSED by check_secrets — token-shaped content in: .env.development' <<<"$PG_ERR")"
+rm -f "$DUTY_DIR/conf/fleet.conf"
+git -C "$R" checkout -q -B allow-env main
+pg_commit "$R" .env.development 'API_URL=http://localhost'
+PG_RC=0
+PG_ERR="$(cd "$R" && PUSH_GATE_ALLOW_NAMES='*' env "${PG_ENV[@]}" git push fork allow-env 2>&1 >/dev/null)" || PG_RC=$?
+t allow-list-never-from-the-session-env 1 "$(grep -c 'blocked: .*: \.env\.development$' <<<"$PG_ERR")"
+
+# --- a keyed secret in a ref name is refused, and redacted (#1006 r4) ---------------
+git -C "$R" checkout -q -B keyed main
+pg_commit "$R" k.txt 'plain'
+pg_push "$R" fork 'HEAD:refs/heads/x/_password=Hunter2xyzQ'
+t keyed-ref-name-refused 1 "$(grep -c 'push REFUSED by check_secrets — token-shaped ref name' <<<"$PG_ERR")"
+t keyed-ref-name-redacted 0 "$(grep -c 'Hunter2xyzQ' "$DUTY_DIR/duty.log")"
+
+# --- a session's own log and diff config changes nothing the gate reads (#1006 r4) --
+R="$(pg_repo pinned)"
+git -C "$R" config log.showRoot false
+git -C "$R" checkout -q --orphan rooted
+git -C "$R" rm -rq --cached . ; rm -f "$R/README.md"
+pg_commit "$R" root.txt "k=$PG_TOKEN" 'a root commit'
+pg_push "$R" fork rooted
+t show-root-off-still-read 1 "$(grep -c 'push REFUSED by check_secrets — token-shaped content in: root.txt' <<<"$PG_ERR")"
+# A replace ref shows git log a clean commit; a push sends the real one.
+git -C "$R" checkout -q -B replaced main
+pg_commit "$R" leak.txt "k=$PG_TOKEN" 'the real commit'
+pg_real="$(git -C "$R" rev-parse HEAD)"
+git -C "$R" checkout -q -B decoy main; pg_commit "$R" leak.txt 'clean' 'the decoy'
+git -C "$R" replace "$pg_real" "$(git -C "$R" rev-parse HEAD)"
+git -C "$R" checkout -q replaced
+pg_push "$R" fork replaced
+t replace-ref-not-seen-through 1 "$(grep -c 'push REFUSED by check_secrets — token-shaped content in: leak.txt' <<<"$PG_ERR")"
+t replace-ref-not-pushed no "$(pg_has "$R.git" replaced)"
+git -C "$R" replace -d "$pg_real"
+
+# --- an evil merge's own file names are read (#1006 r4) ---------------------------
+R="$(pg_repo evilmerge)"
+git -C "$R" checkout -q -B side main; pg_commit "$R" s.txt s
+git -C "$R" checkout -q -B evil main; pg_commit "$R" m.txt m
+git -C "$R" merge -q --no-commit side 2>/dev/null
+printf 'clean\n' >"$R/$PG_TOKEN.txt"; git -C "$R" add -- "$PG_TOKEN.txt"
+git -C "$R" commit -qm 'merge side'
+t evil-merge-is-a-merge 2 "$(git -C "$R" rev-list --parents -1 HEAD | wc -w | awk '{print $1 - 1}')"
+pg_push "$R" fork evil
+t evil-merge-file-name-refused 1 "$(grep -c 'push REFUSED by check_secrets — token-shaped file name' <<<"$PG_ERR")"
+t evil-merge-not-pushed no "$(pg_has "$R.git" evil)"
 
 # --- a token in a binary is read under a UTF-8 locale (#1006 r3) ------------------
 # Random bytes around the token: bash's `read` under UTF-8 used to drop a
@@ -453,6 +516,22 @@ pg_hp="$(cat "$PG_HANG_PID" 2>/dev/null)"
 t fetch-timeout-helper-read yes "$([ -n "$pg_hp" ] && echo yes || echo no)"
 t fetch-timeout-kills-the-helpers-group no "$([ -n "$pg_hp" ] && kill -0 "$pg_hp" 2>/dev/null && echo yes || echo no)"
 [ -z "$pg_hp" ] || kill "$pg_hp" 2>/dev/null
+# A helper that ignores TERM (so does its child: an ignored signal is
+# inherited) outlives timeout; the gate kills the group itself (#1006 r4).
+cat >"$TMP/bin/git-remote-stubborn" <<'HANG'
+#!/bin/sh
+trap '' TERM
+sleep 1000 &
+echo $! >"$PG_HANG_PID"
+wait
+HANG
+chmod +x "$TMP/bin/git-remote-stubborn"
+rm -f "$PG_HANG_PID"
+PATH="$TMP/bin:$PATH" WT_GATE_FETCH_TIMEOUT=2 _wt_gate_fetch "$R" "stubborn::x" refs/crew-push-gate/cache/hang 2>/dev/null
+pg_hp="$(cat "$PG_HANG_PID" 2>/dev/null)"
+t fetch-timeout-stubborn-helper-read yes "$([ -n "$pg_hp" ] && echo yes || echo no)"
+t fetch-timeout-kills-a-helper-ignoring-term no "$([ -n "$pg_hp" ] && kill -0 "$pg_hp" 2>/dev/null && echo yes || echo no)"
+[ -z "$pg_hp" ] || kill -KILL "$pg_hp" 2>/dev/null
 
 # --- one bad ref refuses the whole push ------------------------------------------
 R="$(pg_repo multi)"
@@ -539,13 +618,22 @@ t unreadable-target-no-credential 0 "$(grep -c 'SeCrEtPw' <<<"$PG_HITS")"
 # --- the repository's own hooks still run ------------------------------------------
 R="$(pg_repo chain)"
 mkdir -p "$R/.git/hooks"
-printf '#!/bin/sh\ncat >"%s/pre-push.in"\necho ran >"%s/pre-push.ran"\n' "$TMP" "$TMP" >"$R/.git/hooks/pre-push"
+# shellcheck disable=SC2016 # the hook expands it, not this suite
+printf '#!/bin/sh\ncat >"%s/pre-push.in"\necho ran >"%s/pre-push.ran"\necho "${LC_ALL-unset}" >"%s/pre-push.lc"\n' "$TMP" "$TMP" "$TMP" >"$R/.git/hooks/pre-push"
 chmod +x "$R/.git/hooks/pre-push"
 git -C "$R" checkout -qb build/9-chain; pg_commit "$R" c c
 pg_push "$R" fork build/9-chain
 t chain-push-goes 0 "$PG_RC"
 t chain-own-pre-push-ran ran "$(cat "$TMP/pre-push.ran" 2>/dev/null)"
 t chain-own-pre-push-got-the-refs 1 "$(grep -c "^refs/heads/build/9-chain $(git -C "$R" rev-parse HEAD) refs/heads/build/9-chain 0\\{40\\}$" "$TMP/pre-push.in" 2>/dev/null)"
+# The checks read bytes (LC_ALL=C); the repository's own hook gets the
+# caller's locale back (#1006 r4).
+pg_commit "$R" lc1 lc1
+(cd "$R" && env -u LC_ALL "${PG_ENV[@]}" git push -q fork build/9-chain 2>/dev/null)
+t chain-own-hook-locale-unset unset "$(cat "$TMP/pre-push.lc" 2>/dev/null)"
+pg_commit "$R" lc2 lc2
+(cd "$R" && LC_ALL=POSIX env "${PG_ENV[@]}" git push -q fork build/9-chain 2>/dev/null)
+t chain-own-hook-locale-kept POSIX "$(cat "$TMP/pre-push.lc" 2>/dev/null)"
 printf '#!/bin/sh\nexit 7\n' >"$R/.git/hooks/pre-push"
 pg_commit "$R" d d
 pg_push "$R" fork build/9-chain

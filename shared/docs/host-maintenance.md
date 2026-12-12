@@ -466,7 +466,8 @@ chains to the repository's own (its `core.hooksPath`, husky's say, or
   certificate) whose content holds no token passes, except the names that
   are a secret by convention, whose secret often has no token shape (a
   database password, a DER key): every `.env*` but `.env.example`,
-  `.env.sample` and `.env.template`; `.netrc`, `.pgpass`, `.pypirc`,
+  `.env.sample` and `.env.template`, as a file or as any directory on the
+  path (`.env.d/app.conf`); `.netrc`, `.pgpass`, `.pypirc`,
   `.git-credentials`, `credentials.json`, `.kube/config`; `id_rsa`,
   `id_dsa`, `id_ecdsa`, `id_ed25519`, `*.key`, `*.p8`, `*.ppk`, `*.p12`,
   `*.pfx`, `*.jks`, `*.keystore`, `*.kdbx`. Those are `PUSH BLOCKED`, asking
@@ -500,8 +501,18 @@ chains to the repository's own (its `core.hooksPath`, husky's say, or
   its own subshell: rc 0 passes, any other rc stops the push as `PUSH
   BLOCKED`; stdout is why, then advice. Only the secrets check refuses as a
   secret.
-- **No allow list.** There is none in the repository, since a session could
-  write one. A false refusal is fixed in the shared rules.
+- **The allow list is the operator's.** There is none in the repository,
+  since a session could write one. A high-risk name that is not a secret
+  (`.env.development`, `locales/*.key`) is let through by
+  `PUSH_GATE_ALLOW_NAMES` in the fleet's `fleet.conf`: comma-separated globs
+  over the repo-relative path (`*` crosses `/`). It lifts the name block
+  only; the content is still read. The gate reads it from the box's conf,
+  never from the session's environment; the BLOCKED message names the key.
+  A false refusal on content is fixed in the shared rules.
+- **A session's git config changes nothing the gate reads.** Every scan pins
+  the config that changes what log and diff print (`log.showRoot`, diff
+  prefixes, `diff.relative`, colour, output encoding, mailmap, …) and reads
+  through no replace ref or graft, since a push sends the real objects.
 - **A local bare remote loses its receive-side hooks.** A push to a
   repository on the box's own disk runs its `pre-receive`, `update` and
   `post-receive` from the gate's directory too, which has none.

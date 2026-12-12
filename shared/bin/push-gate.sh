@@ -163,8 +163,14 @@ chain() {
 
 # --- pre-push ------------------------------------------------------------------
 # Bytes, not characters: names and contents are read as git stores them, and
-# a UTF-8 locale would make bash's `read` drop binary lines (#1006 r3).
+# a UTF-8 locale would make bash's `read` drop binary lines (#1006 r3). For
+# the checks only: the repository's own hook gets the caller's locale back
+# (restore_locale, before chain).
+CALLER_LC_ALL_SET="${LC_ALL+set}" CALLER_LC_ALL="${LC_ALL-}"
 export LC_ALL=C
+restore_locale() {
+  if [ -n "$CALLER_LC_ALL_SET" ]; then export LC_ALL="$CALLER_LC_ALL"; else unset LC_ALL; fi
+}
 REMOTE="${1:-}" URL="${2:-${1:-}}"
 LIB="$(dirname "$(dirname "$SELF")")/lib"
 DUTY_DIR="${DUTY_DIR:-$HOME/duty}"
@@ -176,6 +182,13 @@ cat >"$IN"
 source "$LIB/common.sh" >/dev/null 2>&1 || LIB_BROKEN=1
 # shellcheck source=shared/lib/duty-builder.sh disable=SC1091
 source "$LIB/duty-builder.sh" >/dev/null 2>&1 || true
+
+# The operator's allow list for high-risk NAMES (_wt_gate_allowed): read from
+# the box's own conf, shipped defaults then fleet.conf, as the engine reads
+# them — never from the environment the session hands its git.
+PUSH_GATE_ALLOW_NAMES="$(bash -c 'PUSH_GATE_ALLOW_NAMES=""
+  for f in "$1/fleet.defaults.conf" "$1/fleet.conf"; do [ ! -r "$f" ] || source "$f"; done >/dev/null 2>&1
+  printf "%s" "${PUSH_GATE_ALLOW_NAMES:-}"' _ "${CONF_DIR:-$DUTY_DIR/conf}" 2>/dev/null </dev/null)" || PUSH_GATE_ALLOW_NAMES=""
 
 # shown TEXT — a URL without a credential written into it.
 shown() { sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@#\1#' <<<"$1"; }
@@ -258,6 +271,7 @@ check_secrets() {
   fi
   if grep -q '^blocked:' <<<"$hits"; then
     echo "That file is a secret by its name, though no token was found in it: confirm it holds none. A real one belongs in .gitignore; a template is named like .env.example. Then push again."
+    echo "If it is not a secret and must be pushed under that name, ask the operator to allow its path in fleet.conf's PUSH_GATE_ALLOW_NAMES (host-side; its content is still read)."
   fi
   if grep -q '^lfs:' <<<"$hits"; then
     echo "Git LFS content is uploaded by git-lfs, outside this gate: commit the file without LFS, or ask the operator."
@@ -279,4 +293,5 @@ for check in "${PRE_PUSH_CHECKS[@]}"; do
   if [ "$check" = check_secrets ] && [ "$rc" -eq 3 ]; then tag="PUSH REFUSED"; else tag="PUSH BLOCKED"; fi
   stop "$tag" "$check" "$why" ${advice[@]+"${advice[@]}"}
 done
+restore_locale
 chain "$@" <"$IN"
