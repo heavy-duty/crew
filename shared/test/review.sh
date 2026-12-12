@@ -392,6 +392,10 @@ t ready-ci-a-pull-request-target-suite-supersedes-a-pr-cancel green \
   "$(d981_g "[$D981_GUARDS,$D981_READY_CXL,$(d981_suite ci 2026-12-01T10:00:05Z "$(d981_runs SUCCESS)" | jq -c '.workflowRun.event = "pull_request_target"')]")"
 t ready-ci-a-push-cancel-is-superseded-by-a-push-run green \
   "$(d981_g "[$D981_GUARDS,$D981_READY_OK,$(d981_push 2026-12-01T10:00:09Z "$(d981_runs CANCELLED)" COMPLETED CANCELLED),$(d981_push 2026-12-01T10:00:09Z "$(d981_runs SUCCESS)")]")"
+t ready-ci-a-pr-pass-does-not-supersede-a-push-cancel red \
+  "$(d981_g "[$D981_GUARDS,$(d981_push 2026-12-01T10:00:05Z "$(d981_runs CANCELLED)" COMPLETED CANCELLED),$D981_READY_OK]")"
+t ready-ci-every-other-event-is-its-own-family "red red" \
+  "$(d981_g "[$D981_GUARDS,$D981_READY_OK,$(d981_push 2026-12-01T10:00:09Z "$(d981_runs CANCELLED)" COMPLETED CANCELLED | jq -c '.workflowRun.event = "workflow_dispatch"'),$(d981_push 2026-12-01T10:00:09Z "$(d981_runs SUCCESS)")]") $(d981_g "[$D981_GUARDS,$D981_READY_OK,$(d981_push 2026-12-01T10:00:09Z "$(d981_runs CANCELLED)" COMPLETED CANCELLED | jq -c '.workflowRun.event = null'),$(d981_push 2026-12-01T10:00:09Z "$(d981_runs SUCCESS)")]")"
 t ready-ci-another-files-run-supersedes-nothing red \
   "$(d981_g "[$D981_GUARDS,$D981_READY_CXL,$(d981_suite lint 2026-12-01T10:00:09Z "$(d981_runs SUCCESS)")]")"
 t ready-ci-an-older-cancel-does-not-supersede-a-cancel red \
@@ -639,6 +643,14 @@ t ready-ci-target-types-at-the-same-indent "no yes" \
   "$(d981_cover $'on:\n  pull_request_target:\n    types:\n    - opened\n' 45 | cut -d/ -f1) $(d981_cover $'on:\n  pull_request_target:\n    types:\n    - synchronize\n' 46 | cut -d/ -f1)"
 t ready-ci-unread-target-types-cover "yes yes" \
   "$(d981_cover $'on:\n  pull_request_target:\n    types: [opened,\n      labeled]\n' 47 | cut -d/ -f1) $(d981_cover $'on:\n  pull_request_target:\n    types: *t\n' 48 | cut -d/ -f1)"
+# Ceremony#659 round 5's types reading: same-indent items with a comment
+# between, a quoted `types` key and a one-line {types: ...} value are read;
+# `types: []` is the default; an alias is unread (pull_request: bounded
+# unknown, graded as bounded; pull_request_target: covered).
+t ready-ci-types-read-as-ceremony-reads-them "no/false no/false no/false yes/false yes/false yes/true" \
+  "$(d981_cover $'on:\n  pull_request_target:\n    types:\n    - opened\n    # note\n    - labeled\n' 50) $(d981_cover $'on:\n  pull_request_target:\n    "types": [opened]\n' 51) $(d981_cover $'on:\n  pull_request_target: {types: [opened]}\n' 52) $(d981_cover $'on:\n  pull_request:\n    types: []\n' 53) $(d981_cover $'on:\n  pull_request_target:\n    types: []\n' 54) $(d981_cover $'on:\n  pull_request:\n    types: *t\n' 55)"
+t ready-ci-an-explicit-key-is-unknown unknown/false "$(d981_cover $'? on\n: [pull_request]\n' 56)"
+t ready-ci-a-bom-before-the-category deploy "$(d981_wf_payload "$(d981_wf_text $'\xef\xbb\xbf# category: deploy\non: [pull_request]\n' 57)" | _ready_ci_files | jq -r '.[0].category')"
 # A labeler on opened is not covered, but its red still turns the head red.
 t ready-ci-an-uncovered-labelers-red-is-red red \
   "$(d981_rci "$(d981_ci "[$D981_GUARDS,$D981_READY_OK,$(d981_suite labeler 2026-12-01T10:00:05Z "$(d981_runs FAILURE)" COMPLETED FAILURE)]")" "$(jq -c '. + [{path:".github/workflows/labeler.yml",category:"",cover:"no",bounded:false,covered:false}]' <<<"$D981_WFS")")"
