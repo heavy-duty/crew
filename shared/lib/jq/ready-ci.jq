@@ -41,14 +41,27 @@
 #   - A status context is pending on PENDING or EXPECTED, green on SUCCESS,
 #     red on anything else.
 #
+#   - The waiver (ceremony's ci:waived): a covered workflow that never
+#     reports (a paths filter) holds as missing until a maintainer waives it.
+#     It counts only when the PR carries the label $wlabel now, the label's
+#     NEWEST application was by a User (never an App or bot) whose login,
+#     compared case-insensitively, is in $maintainers (labels.conf's
+#     `maintainer=`), and it was applied strictly after the head arrived —
+#     the newest of the head commit's date and a force-push to it, the
+#     newest ready moment and the head's first suite — so a new head lapses
+#     it. It waives only missing, and only when at least one covered
+#     workflow reported green and every other word is green: red, pending
+#     and notrun are never waived, nor a head where nothing ran.
+#
 # The head's word: draft | moved (the payload's head is not $head) | red |
-# pending (an unread workflow file or ready moment included) | missing | notrun
-# | green | none (no covered workflow, and nothing else reported). Only green
-# passes; ready-ci.sh reads none as "no CI" after a grace. notrun and missing
-# never expire.
+# pending (an unread workflow file or ready moment included) | notrun |
+# missing, or waived | green | none (no covered workflow, and nothing else
+# reported). green and waived pass; ready-ci.sh reads none as "no CI" after a
+# grace. notrun and missing never expire.
 #
 # Input: the GraphQL payload of ready_ci_signal (shared/lib/ready-ci.sh).
-# Args: $head, $wfs (ready-ci-workflows.jq's array), $skew (seconds).
+# Args: $head, $wfs (ready-ci-workflows.jq's array), $skew (seconds),
+# $maintainers (space-separated, lowercased logins), $wlabel (the label).
 
 def red_conclusion: . as $k | ["FAILURE", "STARTUP_FAILURE", "TIMED_OUT", "CANCELLED"] | index([$k]) != null;
 def hold_conclusion: . as $k | ["ACTION_REQUIRED", "STALE"] | index([$k]) != null;
@@ -77,6 +90,21 @@ def status_grade:
     else "red" end;
 def epoch: try (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null;
 def has($g; $w): ($g | index([$w])) != null;
+# When the head arrived, as near as GitHub says: the head commit's date and
+# any force-push that set it (a push leaves no dated event).
+def arrival($pr; $head):
+  [ ($pr.commits.nodes[0].commit | select((.oid // "") == $head) | .committedDate // empty),
+    ($pr.pushes.nodes[]? | select((.afterCommit.oid // "") == $head) | .createdAt // empty) ]
+  | map(epoch) | map(select(. != null)) | max;
+def waiver_applied($pr; $after):
+  ($maintainers | ascii_downcase | split(" ") | map(select(. != ""))) as $m
+  | ([$pr.labels.nodes[]?.name] | any(. == $wlabel)) as $carried
+  | ([$pr.waivers.nodes[]? | select((.label.name // "") == $wlabel)] | sort_by(.createdAt) | last) as $last
+  | ($last.actor.login // "" | ascii_downcase) as $who
+  | if ($carried | not) or $last == null or $after == null then false
+    elif ($last.actor.__typename // "") != "User" then false
+    elif ([$m[] | select(. == $who)] | length) == 0 then false
+    else ((($last.createdAt // "") | epoch) // 0) > $after end;
 
 .data.repository.pullRequest as $pr
 | ($pr.commits.nodes[0].commit // {}) as $c
@@ -121,13 +149,19 @@ def has($g; $w): ($g | index([$w])) != null;
     | ($coveredfiles | map(.file)) as $reported
     | [$covered[] | . as $p | select(($reported | index([$p])) == null)] as $missing
     | (($cs.totalCount // 0) > ($cs.nodes // [] | length)) as $truncated
+    | ([$since, arrival($pr; $head),
+        ([$cs.nodes[]? | .createdAt // empty | epoch] | map(select(. != null)) | min)]
+       | map(select(. != null)) | max) as $after
     | (($byfile | map(.grade) | index(["red"])) != null
        or ($suites | map(select(.file == null and .grade == "red")) | length) > 0) as $anyred
     | if $anyred or has($g; "red") then "red"
       elif $unread or $since == null then "pending"
       elif has($g; "pending") then "pending"
-      elif ($missing | length) > 0 then (if $truncated then "pending" else "missing" end)
       elif has($g; "notrun") then "notrun"
+      elif ($missing | length) > 0 then
+        if $truncated then "pending"
+        elif ($coveredfiles | any(.grade == "green")) and waiver_applied($pr; $after) then "waived"
+        else "missing" end
       elif has($g; "green") then "green"
       else "none" end
   end

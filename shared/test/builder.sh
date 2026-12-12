@@ -6407,11 +6407,14 @@ t p981-no-request-when-the-signal-is-unknown '' "$(rc981 unknown green)"
 # green or empty grade says.
 t p981-request-after-the-grace 'request:rev-a,label' "$(rc981 expired none)"
 t p981-rollup-red-still-holds '' "$(rc981 green red)"
+# A maintainer's ci:waived over a workflow that never reported proceeds
+# like green (ready-ci.jq names the rules), as ceremony's merge gate does.
+t p981-request-on-a-waiver 'request:rev-a,label' "$(rc981 waived green)"
 # A hold that waits on CI marks the tick busy; a red or draft hold does not.
 rc981_mark() { rm -f "$READY_CI_STATE_DIR/.tick-held-ci"; rc981 "$1" green >/dev/null
   [ -e "$READY_CI_STATE_DIR/.tick-held-ci" ] && echo busy || echo idle; }
-t p981-waiting-on-ci-is-busy "busy busy busy busy idle idle idle" \
-  "$(rc981_mark pending) $(rc981_mark awaiting) $(rc981_mark missing) $(rc981_mark notrun) $(rc981_mark red) $(rc981_mark draft) $(rc981_mark green)"
+t p981-waiting-on-ci-is-busy "busy busy busy busy idle idle idle idle" \
+  "$(rc981_mark pending) $(rc981_mark awaiting) $(rc981_mark missing) $(rc981_mark notrun) $(rc981_mark red) $(rc981_mark draft) $(rc981_mark green) $(rc981_mark waived)"
 # M1: a rollup still running holds before the gate is asked — and is a CI
 # wait too, so the box does not idle-stop while CI visibly runs.
 rm -f "$READY_CI_STATE_DIR/.tick-held-ci" "$READY_CI_STATE_DIR/.ready-ci-seen"

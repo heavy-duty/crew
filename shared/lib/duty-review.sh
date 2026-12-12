@@ -684,6 +684,8 @@ _review_check_evidence_list() {
 # `gh pr view` object read here, which the check evidence handed to the
 # session reuses:
 #   green     CI ran at this head and passed
+#   waived    …except a PR CI workflow that never reported, which a
+#             maintainer's ci:waived label waives (ready-ci.jq)
 #   none      the repository has no PR CI and nothing reported at this head
 #             within the grace, counted from the later of the first sight
 #             and the review request (ready-ci.sh logs it); never the
@@ -695,7 +697,7 @@ _review_check_evidence_list() {
 #             and skipped everything: held, never expired
 #   moved     the PR's head is not the head this tick would review
 #   unknown   a lookup failed
-# Everything but green|none holds the request: nothing is dispatched and
+# Everything but green|none|waived holds the request: nothing is dispatched and
 # nothing is committed to the seen-ledger, so the next tick asks again.
 _review_pickup_state() {
   local repo="$1" num="$2" head="$3" snap
@@ -713,7 +715,7 @@ _review_pickup_state() {
   ready_ci_signal "$repo" "$num" "$head" review
   ready_ci_note_hold "$repo" "$num" "$head"
   case "$READY_CI_WORD" in
-    green|red|pending|missing|notrun|awaiting|draft|moved) REVIEW_PICKUP_STATE="$READY_CI_WORD" ;;
+    green|red|pending|missing|notrun|waived|awaiting|draft|moved) REVIEW_PICKUP_STATE="$READY_CI_WORD" ;;
     expired) REVIEW_PICKUP_STATE=none ;;
   esac
   return 0
@@ -884,7 +886,7 @@ $(printf '%s' "$page" | jq -r --arg me "$ME" --arg sr "$SR" \
     pickup="$REVIEW_PICKUP_STATE"
     REVIEW_SNAPSHOTS["$SR#$N"]="$REVIEW_PICKUP_SNAPSHOT"
     case "$pickup" in
-      green|none) : ;;
+      green|none|waived) : ;;
       unknown)
         warn "review: $SR#$N draft/CI lookup failed; not picking it up this tick"
         sweep_complete=0

@@ -236,7 +236,8 @@ d981_wf_payload() { # name:path... -> the tree payload
   done
   printf '{"data":{"repository":{"object":{"entries":[%s]}}}}' "${out%,}"
 }
-D981_WFP_CREW="$(d981_wf_payload "checks.yml:$D981_REAL/checks.yml" "ci.yml:$D981_REAL/ci.yml" "housekeeping.yml:$D981_REAL/housekeeping.yml")"
+D981_WFP_CREW="$(d981_wf_payload "checks.yml:$D981_REAL/checks.yml" "ci.yml:$D981_REAL/ci.yml" "housekeeping.yml:$D981_REAL/housekeeping.yml" \
+  | jq -c '.data.repository.conf = {text: "# labels\npanel=a,b\nmaintainer=Alice\n"}')"
 D981_WFP_NOCI="$(d981_wf_payload "housekeeping.yml:$D981_REAL/housekeeping.yml")"
 # crew's own: checks.yml (covered, not run on ready_for_review), ci.yml
 # (covered, run on ready_for_review), housekeeping.
@@ -261,17 +262,24 @@ d981_suite() { # workflow-file-stem|app:slug createdAt runs-json [suite-status] 
         else {event:"pull_request", file:{path:(".github/workflows/" + $w + ".yml")}, workflow:{name:(if $nm == "" then null else $nm end)}} end)}'
 }
 D981_READY_EVENTS='["2026-12-01T10:00:00Z"]'
+# The waiver's facts, from the environment: the PR's labels, its ci:waived
+# label events, force-pushes, and the head commit's date.
+D981_LABELS='[]' D981_WAIVERS='[]' D981_PUSHES='[]' D981_COMMITTED=2026-12-01T09:00:00Z
 d981_ci() { # suites-json [contexts-json] [head] [draft] [review-requested-at] [ready-events-json] [created-at|null] [suite-total]
   jq -cn --argjson s "$1" --argjson c "${2:-null}" --arg h "${3:-$D981_HEAD}" --argjson d "${4:-false}" --arg rq "${5:-}" \
     --argjson ev "${6:-$D981_READY_EVENTS}" --arg op "${7:-2026-12-01T08:00:00Z}" --arg tc "${8:-}" \
+    --argjson lb "$D981_LABELS" --argjson wv "$D981_WAIVERS" --argjson pu "$D981_PUSHES" --arg cd "$D981_COMMITTED" \
     '{data:{repository:{pullRequest:{isDraft:$d, createdAt:(if $op == "null" then null else $op end),
+      labels:{nodes:[$lb[] | {name:.}]}, waivers:{nodes:$wv}, pushes:{nodes:$pu},
       ready:{nodes:[$ev[] | {createdAt:.}]},
       requested:{nodes:(if $rq == "" then [] else [{createdAt:$rq}] end)},
-      commits:{nodes:[{commit:{oid:$h, checkSuites:{totalCount:(if $tc != "" then ($tc|tonumber) else ($s|length) end), nodes:$s},
+      commits:{nodes:[{commit:{oid:$h, committedDate:$cd, checkSuites:{totalCount:(if $tc != "" then ($tc|tonumber) else ($s|length) end), nodes:$s},
         status:(if $c == null then null else {contexts:$c} end)}}]}}}}}'
 }
+D981_MAINT="alice bob"   # the repo's maintainer= logins, lowercased
 d981_rci() { # payload [workflows-json]
-  jq -r --arg head "$D981_HEAD" --argjson wfs "${2:-$D981_WFS}" --argjson skew 60 -f "$RCJQ" <<<"$1"
+  jq -r --arg head "$D981_HEAD" --argjson wfs "${2:-$D981_WFS}" --argjson skew 60 \
+    --arg maintainers "$D981_MAINT" --arg wlabel ci:waived -f "$RCJQ" <<<"$1"
 }
 # crew's own shapes: the draft run of ci.yml (every job SKIPPED by its draft
 # gate), the guards of checks.yml (which run on drafts and not again on
@@ -326,7 +334,7 @@ t ready-ci-red-before-missing red "$(d981_g "[$D981_GUARDS,$(d981_suite lint 202
 t ready-ci-pending-before-missing pending "$(d981_g "[$D981_GUARDS,$(d981_suite lint 2026-12-01T10:00:05Z "$(d981_runs QUEUED)")]")"
 # Another workflow's green is not CI's: a covered workflow must report.
 t ready-ci-another-workflows-green-is-not-evidence missing "$(d981_g "[$D981_GUARDS,$(d981_suite lint 2026-12-01T10:00:05Z "$(d981_runs SUCCESS)")]")"
-t ready-ci-missing-before-not-run missing "$(d981_g "[$D981_READY_SKIP]")"
+t ready-ci-not-run-before-missing notrun "$(d981_g "[$D981_READY_SKIP]")"
 # More suites than a page: what is missing may be on the next one.
 t ready-ci-a-truncated-page-holds-what-is-missing pending "$(d981_ci "[$D981_GUARDS]" null "$D981_HEAD" false '' "$D981_READY_EVENTS" '' 150 | d981_rci "$(cat)")"
 # The newest suite of a workflow is its word: a rerun that passed clears an
@@ -411,6 +419,52 @@ t ready-ci-status-failure-is-red red "$(d981_g "[$D981_GUARDS,$D981_READY_OK]" '
 t ready-ci-nothing-at-all "none missing" "$(d981_rci "$(d981_ci '[]')" '[]') $(d981_g '[]')"
 t ready-ci-draft draft "$(d981_g "[$D981_GUARDS]" null "$D981_HEAD" true)"
 t ready-ci-moved-head moved "$(d981_g "[$D981_GUARDS]" null "$D981_OLD")"
+# The waiver (ceremony's ci:waived): a covered workflow that never reports
+# — here ci.yml, paths-filtered — beside guards that passed.
+d981_waiver() { # createdAt actor-type login -> one ci:waived LabeledEvent
+  jq -cn --arg at "$1" --arg ty "$2" --arg lg "$3" '{createdAt:$at, actor:{__typename:$ty, login:$lg}, label:{name:"ci:waived"}}'
+}
+d981_w() { # waivers-json suites-json [labels-json] -> the grade
+  D981_WAIVERS="$1" D981_LABELS="${3:-[\"ci:waived\"]}" d981_g "$2"
+}
+D981_W_OK="[$(d981_waiver 2026-12-01T10:05:00Z User Alice)]"
+t ready-ci-a-maintainers-waiver-passes-a-missing-workflow waived "$(d981_w "$D981_W_OK" "[$D981_GUARDS]")"
+t ready-ci-no-waiver-is-missing missing "$(d981_w '[]' "[$D981_GUARDS]" '[]')"
+t ready-ci-a-non-maintainers-waiver-is-not-one missing "$(d981_w "[$(d981_waiver 2026-12-01T10:05:00Z User mallory)]" "[$D981_GUARDS]")"
+t ready-ci-a-bots-waiver-is-not-one missing "$(d981_w "[$(d981_waiver 2026-12-01T10:05:00Z Bot alice)]" "[$D981_GUARDS]")"
+t ready-ci-an-apps-waiver-is-not-one missing "$(d981_w "[$(d981_waiver 2026-12-01T10:05:00Z App alice)]" "[$D981_GUARDS]")"
+t ready-ci-the-newest-application-decides missing \
+  "$(d981_w "[$(d981_waiver 2026-12-01T10:05:00Z User alice),$(d981_waiver 2026-12-01T10:06:00Z User mallory)]" "[$D981_GUARDS]")"
+t ready-ci-a-removed-label-waives-nothing missing "$(d981_w "$D981_W_OK" "[$D981_GUARDS]" '[]')"
+t ready-ci-no-maintainers-no-waiver missing "$(D981_MAINT='' d981_w "$D981_W_OK" "[$D981_GUARDS]")"
+# Newer than the head's arrival: a waiver from before a force-push to this
+# head, before its commit, or before the ready moment is a waiver of
+# another head — and a new head lapses it.
+t ready-ci-a-label-older-than-a-force-push missing \
+  "$(D981_PUSHES='[{"createdAt":"2026-12-01T10:10:00Z","afterCommit":{"oid":"'"$D981_HEAD"'"}}]' d981_w "$D981_W_OK" "[$D981_GUARDS]")"
+t ready-ci-a-force-push-to-another-head-is-not-this-ones waived \
+  "$(D981_PUSHES='[{"createdAt":"2026-12-01T10:10:00Z","afterCommit":{"oid":"'"$D981_OLD"'"}}]' d981_w "$D981_W_OK" "[$D981_GUARDS]")"
+t ready-ci-a-new-head-lapses-the-waiver missing \
+  "$(D981_COMMITTED=2026-12-01T10:20:00Z d981_w "$D981_W_OK" "[$(d981_suite checks 2026-12-01T10:20:30Z "$(d981_runs SUCCESS)")]")"
+t ready-ci-a-label-before-ready missing "$(d981_w "[$(d981_waiver 2026-12-01T09:30:00Z User alice)]" "[$D981_GUARDS]")"
+t ready-ci-a-label-at-the-instant-is-not-after missing "$(d981_w "[$(d981_waiver 2026-12-01T10:00:00Z User alice)]" "[$D981_GUARDS]")"
+# It waives only missing, over an otherwise green head: never red, pending
+# or notrun, and never a head where nothing ran.
+t ready-ci-a-waiver-over-all-skipped notrun "$(d981_w "$D981_W_OK" "[$D981_GUARDS,$D981_READY_SKIP]")"
+t ready-ci-a-waiver-over-red red "$(d981_w "$D981_W_OK" "[$D981_GUARDS,$(d981_suite lint 2026-12-01T10:00:05Z "$(d981_runs FAILURE)")]")"
+t ready-ci-a-waiver-over-pending pending "$(d981_w "$D981_W_OK" "[$D981_GUARDS,$(d981_suite app:circleci 2026-12-01T10:01:00Z "$(d981_runs IN_PROGRESS)")]")"
+t ready-ci-a-waiver-over-an-apps-skip notrun "$(d981_w "$D981_W_OK" "[$D981_GUARDS,$(d981_suite app:circleci 2026-12-01T10:01:00Z "$(d981_runs SKIPPED)")]")"
+t ready-ci-a-waiver-with-nothing-run missing "$(d981_w "$D981_W_OK" '[]')"
+t ready-ci-a-waiver-over-only-a-draft-run missing "$(d981_w "$D981_W_OK" "[$D981_DRAFT_CI]")"
+t ready-ci-a-waiver-over-only-an-app missing "$(d981_w "$D981_W_OK" "[$(d981_suite app:circleci 2026-12-01T10:01:00Z "$(d981_runs SUCCESS)")]")"
+t ready-ci-a-waiver-over-a-truncated-page pending "$(D981_WAIVERS="$D981_W_OK" D981_LABELS='["ci:waived"]' d981_ci "[$D981_GUARDS]" null "$D981_HEAD" false '' "$D981_READY_EVENTS" '' 150 | d981_rci "$(cat)")"
+# The maintainer= line, read as ceremony's merge gate reads it.
+d981_maint() { local o rc; o="$(printf '%b' "$1" | ready_ci_maintainers)"; rc=$?; printf '%s/%s' "$o" "$rc"; }
+t ready-ci-maintainers-are-the-line "alice bob/0" "$(d981_maint 'panel=x\nmaintainer=Alice  bob\n')"
+t ready-ci-no-maintainer-line "/0" "$(d981_maint 'panel=x\n')"
+t ready-ci-a-doubled-maintainer-line-is-refused "/2" "$(d981_maint 'maintainer=alice\nmaintainer=bob\n')"
+t ready-ci-a-malformed-maintainer-is-refused "/2" "$(d981_maint 'maintainer=alice b_b\n')"
+t ready-ci-a-maintainer-line-must-start-the-line "/0" "$(d981_maint '# maintainer=alice\n')"
 # Pinned against what the rollup alone says: head-checks.jq reads both of the
 # first two shapes green — the hole the suite grading closes.
 D981_SKIP_RUN='{"__typename":"CheckRun","name":"ci-shell","workflowName":"ci","status":"COMPLETED","conclusion":"SKIPPED","startedAt":"2026-12-01T09:01:00Z"}'
@@ -446,6 +500,10 @@ t ready-ci-crews-ci-runs-on-ready '[".github/workflows/ci.yml",".github/workflow
 t ready-ci-the-copies-match-the-live-workflows "$D981_WFS" \
   "$(d981_wf_payload "checks.yml:$ROOT/.github/workflows/checks.yml" "ci.yml:$ROOT/.github/workflows/ci.yml" "housekeeping.yml:$ROOT/.github/workflows/housekeeping.yml" | jq -c -f "$WFJQ")"
 t ready-ci-housekeeping-alone-is-no-pr-ci 'false [] 0/0 1' "$(d981_workflows "$D981_WFP_NOCI")"
+# shellcheck disable=SC2317  # the stub is reached only through the library
+t ready-ci-the-same-read-names-the-maintainers "alice|alice" "$(
+  gh() { printf '%s\n' "$D981_WFP_CREW"; }
+  ready_ci_workflows m/one; a="$READY_CI_MAINTAINERS"; READY_CI_MAINTAINERS=x; ready_ci_workflows m/one; printf '%s|%s' "$a" "$READY_CI_MAINTAINERS")"
 d981_wf_text() { printf '%s' "$1" >"$TMP/review-981-wf-$2.yml"; printf '%s:%s' "w$2.yml" "$TMP/review-981-wf-$2.yml"; }
 d981_wf1() { d981_workflows "$(d981_wf_payload "$(d981_wf_text "$1" "$2")")"; }
 t ready-ci-on-list-form "true [\".github/workflows/w1.yml\"] 0/0 1" "$(d981_wf1 $'on: [push, pull_request]\n' 1)"
@@ -523,6 +581,10 @@ t review-981-pickup-moved-by-the-signal moved "$(d981_pickup "$D981_SN" "$(d981_
 t review-981-pickup-snapshot-failed unknown "$(d981_pickup ERR "$D981_CI_GREEN")"
 t review-981-pickup-ci-read-failed unknown "$(d981_pickup "$D981_SN" ERR)"
 t review-981-pickup-workflow-read-failed unknown "$(d981_pickup "$D981_SN" "$D981_CI_GREEN" ERR)"
+# A waiver passes the pickup, holds nothing, and is said.
+d981_fresh
+t review-981-pickup-waived "waived idle 1" \
+  "$(D981_WAIVERS="[$(d981_waiver 2026-12-01T10:05:00Z User alice)]" D981_LABELS='["ci:waived"]' d981_pickup "$D981_SN" "$(D981_WAIVERS="[$(d981_waiver 2026-12-01T10:05:00Z User alice)]" D981_LABELS='["ci:waived"]' d981_ci "[$D981_GUARDS]")") $(d981_busy) $(grep -c "a maintainer's ci:waived label waives it" "$TMP/review-981-log")"
 # A hold that waits on CI marks the tick busy; a red one does not.
 d981_held() { d981_fresh; d981_pickup "$D981_SN" "$1" >/dev/null; d981_busy; }
 t review-981-a-ci-wait-is-a-busy-tick "busy busy busy idle" \
@@ -722,6 +784,9 @@ d981_drive "$(d981_snap false "$D981_HEAD")" "$D981_CI_QUEUED"
 t review-981-pending-head-is-held held/owed "$(d981_outcome)"
 d981_drive "$(d981_snap false "$D981_HEAD")" "$D981_CI_JUST"
 t review-981-just-readied-head-is-held held/owed "$(d981_outcome)"
+# A maintainer's waiver over the workflow that never reported: reviewed.
+d981_drive "$(d981_snap false "$D981_HEAD")" "$(D981_WAIVERS="[$(d981_waiver 2026-12-01T10:05:00Z User alice)]" D981_LABELS='["ci:waived"]' d981_ci "[$D981_GUARDS]")"
+t review-981-a-waived-head-is-reviewed session/owed "$(d981_outcome)"
 d981_drive "$(d981_snap true "$D981_HEAD")" "$D981_CI_GREEN"
 t review-981-draft-is-held held/owed "$(d981_outcome)"
 d981_drive "$(d981_snap false "$D981_OLD")" "$D981_CI_GREEN"

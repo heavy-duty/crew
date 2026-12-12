@@ -328,7 +328,10 @@ the operator if they surprise:
   reads green off a draft run's SKIPPED jobs). Every default-branch workflow
   with a pull-request trigger (not housekeeping, release, build or deploy)
   must report since the PR was marked ready; one that did not (a paths
-  filter) or that skipped every job holds, never expiring. Only a
+  filter) or that skipped every job holds, never expiring — unless a
+  maintainer (`maintainer=` in labels.conf) labels the PR `ci:waived` after
+  its head arrived, which waives a workflow that never reported over an
+  otherwise green head, as ceremony's merge gate does. Only a
   repository with no PR CI at all reads as "no CI", 900 s after the box
   first saw the head ready (the reviewer: or the review request, if later),
   and is raised for a person (sentinel `no-pr-ci`). A tick that only waits

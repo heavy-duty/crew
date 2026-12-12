@@ -38,8 +38,13 @@ READY_CI_GRACE_SECONDS="${READY_CI_GRACE_SECONDS:-900}"
 # started (ceremony's READY_CI_SKEW_SECONDS).
 READY_CI_SKEW_SECONDS="${READY_CI_SKEW_SECONDS:-60}"
 # Per repository, for this process (one tick): `<has-pr-ci> <workflows-json>`,
-# or `!` when the read failed — a failure is cached too.
+# or `!` when the read failed — a failure is cached too; and the logins of
+# its labels.conf `maintainer=` line, read in the same call.
 declare -gA _READY_CI_WF=()
+declare -gA _READY_CI_MAINT=()
+# The label a maintainer puts on a PR to waive a covered workflow that never
+# reports at its head (ceremony's READY_CI_WAIVER_LABEL).
+READY_CI_WAIVER_LABEL="ci:waived"
 # First-seen lines this tick could not write, kept for the tick.
 declare -gA _READY_CI_MEM=()
 _READY_CI_WRITE_WARNED=""
@@ -48,32 +53,62 @@ _READY_CI_WRITE_WARNED=""
 READY_CI_WORD=""
 READY_CI_WFS=""
 READY_CI_HAS_PR_CI=""
+READY_CI_MAINTAINERS=""
 
 _ready_ci_dir() { printf '%s' "${READY_CI_STATE_DIR:-$DUTY_DIR}"; }
 _ready_ci_now() { printf '%s' "${READY_CI_NOW:-$(date +%s)}"; }
 
+# ready_ci_maintainers — a labels.conf on stdin → its `maintainer=` logins,
+# space-separated, lowercased; empty when there is no line. Read as
+# ceremony's merge gate reads it (lib/conf-setting.sh, ready_ci_waivers):
+# a line starting `maintainer=`, its value split on whitespace; a second
+# such line, or a login that is not [A-Za-z0-9-], is refused (rc 2) rather
+# than guessed — and then nobody can waive.
+ready_ci_maintainers() {
+  local line value="" seen=false login
+  local -a row=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      maintainer=*)
+        [ "$seen" = false ] || return 2
+        seen=true value="${line#maintainer=}" ;;
+    esac
+  done
+  read -r -a row <<<"$value"
+  for login in ${row[@]+"${row[@]}"}; do
+    case "$login" in *[!A-Za-z0-9-]*) return 2 ;; esac
+  done
+  printf '%s\n' "${row[*]-}" | tr '[:upper:]' '[:lower:]'
+}
+
 # ready_ci_workflows REPO — read REPO's default-branch workflow files: set
 # READY_CI_WFS to ready-ci-workflows.jq's array (each file's path, category,
 # whether it is covered CI and whether it runs on ready_for_review) and
-# READY_CI_HAS_PR_CI to true when any file is covered. One GraphQL call,
-# cached per tick, a failed read included. Nonzero when it cannot be read.
+# READY_CI_HAS_PR_CI to true when any file is covered; and
+# READY_CI_MAINTAINERS to its labels.conf's maintainers (ready_ci_maintainers;
+# empty when unreadable, so nobody waives). One GraphQL call, cached per
+# tick, a failed read included. Nonzero when the workflows cannot be read.
 ready_ci_workflows() {
   local repo="$1" payload wfs
   if [ -n "${_READY_CI_WF[$repo]:-}" ]; then
-    [ "${_READY_CI_WF[$repo]}" != '!' ] || { READY_CI_WFS='!'; return 1; }
+    [ "${_READY_CI_WF[$repo]}" != '!' ] || { READY_CI_WFS='!'; READY_CI_MAINTAINERS=""; return 1; }
     READY_CI_HAS_PR_CI="${_READY_CI_WF[$repo]%% *}"; READY_CI_WFS="${_READY_CI_WF[$repo]#* }"
+    READY_CI_MAINTAINERS="${_READY_CI_MAINT[$repo]:-}"
     return 0
   fi
-  _READY_CI_WF[$repo]='!'; READY_CI_WFS='!'
+  _READY_CI_WF[$repo]='!'; READY_CI_WFS='!'; READY_CI_MAINTAINERS=""
   payload="$(gh api graphql -f owner="${repo%%/*}" -f name="${repo##*/}" -f query='
     query($owner:String!,$name:String!){ repository(owner:$owner,name:$name){
       object(expression:"HEAD:.github/workflows"){ ... on Tree { entries { name object { ... on Blob { text } } } } }
+      conf: object(expression:"HEAD:.github/labels.conf"){ ... on Blob { text } }
     } }' 2>/dev/null </dev/null)" || return 1
   jq -e '.data.repository' >/dev/null 2>&1 <<<"$payload" || return 1
   wfs="$(jq -c -f "$READY_CI_LIB_DIR/jq/ready-ci-workflows.jq" 2>/dev/null <<<"$payload")" || return 1
   [ -n "$wfs" ] || return 1
   READY_CI_HAS_PR_CI="$(jq -r 'any(.[]; .covered)' <<<"$wfs")"
   _READY_CI_WF[$repo]="$READY_CI_HAS_PR_CI $wfs"; READY_CI_WFS="$wfs"
+  READY_CI_MAINTAINERS="$(jq -r '.data.repository.conf.text // ""' <<<"$payload" | ready_ci_maintainers)" || READY_CI_MAINTAINERS=""
+  _READY_CI_MAINT[$repo]="$READY_CI_MAINTAINERS"
 }
 
 # _ready_ci_put FILE KEY-AWK-FILTER [LINE] — rewrite FILE without the lines
@@ -148,6 +183,9 @@ _ready_ci_prune() {
 #   missing  a PR CI workflow of the default branch reported nothing since
 #            ready (a paths filter, a run not created yet) — never expires
 #   notrun   CI ran and every job was skipped — never expires
+#   waived   missing, but a maintainer's ci:waived label (after the head
+#            arrived) waives it, and everything that did report passed —
+#            proceeds like green (ready-ci.jq names the rules)
 #   awaiting the repository has no PR CI and nothing reported, within the
 #            grace
 #   expired  …and the grace is over: read as "no CI", logged, and the
@@ -169,11 +207,16 @@ ready_ci_signal() {
   payload="$(gh api graphql -f query='query($owner:String!,$name:String!,$num:Int!){
     repository(owner:$owner,name:$name){ pullRequest(number:$num){
       isDraft createdAt
+      labels(first:100){nodes{name}}
+      waivers: timelineItems(last:100, itemTypes:[LABELED_EVENT]){
+        nodes{ ... on LabeledEvent{createdAt actor{__typename login} label{name}} }}
+      pushes: timelineItems(last:20, itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]){
+        nodes{ ... on HeadRefForcePushedEvent{createdAt afterCommit{oid}} }}
       ready: timelineItems(last:20, itemTypes:[READY_FOR_REVIEW_EVENT, REOPENED_EVENT]){
         nodes{ ... on ReadyForReviewEvent{createdAt} ... on ReopenedEvent{createdAt} }}
       requested: timelineItems(last:1, itemTypes:[REVIEW_REQUESTED_EVENT]){nodes{... on ReviewRequestedEvent{createdAt}}}
       commits(last:1){nodes{commit{
-        oid
+        oid committedDate
         checkSuites(last:100){totalCount nodes{
           status conclusion createdAt app{slug} workflowRun{event file{path} workflow{name}}
           checkRuns(first:100, filterBy:{checkType:LATEST}){totalCount nodes{status conclusion}}
@@ -182,11 +225,16 @@ ready_ci_signal() {
       }}}
     } } }' -f owner="${repo%%/*}" -f name="${repo##*/}" -F num="$num" 2>/dev/null </dev/null)" || return 0
   word="$(jq -r --arg head "$head" --argjson wfs "$READY_CI_WFS" --argjson skew "$READY_CI_SKEW_SECONDS" \
+    --arg maintainers "$READY_CI_MAINTAINERS" --arg wlabel "$READY_CI_WAIVER_LABEL" \
     -f "$READY_CI_LIB_DIR/jq/ready-ci.jq" 2>/dev/null <<<"$payload")" || word=""
   case "$word" in
     draft) READY_CI_WORD=draft; _ready_ci_forget "$repo" "$num"; return 0 ;;
     moved) READY_CI_WORD=moved; return 0 ;;
     green|red|pending|missing|notrun|none) _ready_ci_track "$repo" "$num" "$head" "$word" ;;
+    waived)
+      _ready_ci_track "$repo" "$num" "$head" waived
+      log "$repo#$num: a PR CI workflow did not report at head ${head:0:12}, and a maintainer's $READY_CI_WAIVER_LABEL label waives it; every other check passed (#981)"
+      READY_CI_WORD=waived; return 0 ;;
     *) return 0 ;;
   esac
   [ "$word" = none ] || { READY_CI_WORD="$word"; return 0; }

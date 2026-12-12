@@ -949,7 +949,7 @@ _request_panel() {
   # settles, for at most READY_CI_HOLD_HOURS (ready_ci_note_hold).
   ready_ci_signal "$repo" "$num" "$gql_head"
   case "$READY_CI_WORD" in
-    green|expired) : ;;
+    green|expired|waived) : ;;
     *) ready_ci_note_hold "$repo" "$num" "$gql_head"
        log "$repo#$num: round answered but CI has not run and passed on ready head ${gql_head:0:12} yet (${READY_CI_WORD}) — holding request (#981)"; return 0 ;;
   esac
