@@ -1,0 +1,279 @@
+# category: test
+name: ci
+# crew's CI (#979): the engine's loop and the floor's browser walk, which were
+# two workflows, ci-shell and ci-floor. Their verdicts keep their names,
+# `ci-shell` and `ci-floor`; the release and scope guards are checks.yml.
+#
+# The trigger is ci-shell's native `paths:` filter, which already named every
+# floor path. The walk's own, narrower filter is .github/ci/floor-wake.sh,
+# path for path, read by the shell loop's `plan` job — no filter job of its
+# own (#138). A change the walk does not need shows `ci-floor` as skipped, as
+# its filtered workflow showed nothing.
+on:
+  pull_request:
+    # Naming types replaces GitHub's defaults; ready_for_review is what makes
+    # the draft gate below wake at the head the panel will review (#136).
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths: ['shared/**', 'cli/**', 'drill/**', 'fleet-floor/**', 'examples/**', 'install.sh', 'dist/**', '.ceremony/**', '.github/ci/**', '.github/workflows/ci.yml']
+  push:
+    branches: [main]
+    paths: ['shared/**', 'cli/**', 'drill/**', 'fleet-floor/**', 'examples/**', 'install.sh', 'dist/**', '.ceremony/**', '.github/ci/**', '.github/workflows/ci.yml']
+  schedule:
+    # Mondays 04:17 UTC — both loops on main, whatever the week's PRs ran;
+    # what bounds a wrong map rule to one week.
+    - cron: '17 4 * * 1'
+  # Both loops by hand on a candidate: `gh workflow run ci.yml --ref X.Y.Z-rcN`,
+  # recorded in the candidate's drill record.
+  workflow_dispatch:
+
+# A newer push to a PR cancels its older run. A push to main, the schedule and
+# a dispatch never cancel one another: before the fold an engine push could not
+# reach a running floor walk (ci-floor had its own group, and a push to main
+# woke it only for the floor's own paths), and each such run reads only its
+# own range, so a cancelled walk would not be owed again until the weekly run.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  SHELLCHECK_VERSION: v0.10.0
+
+jobs:
+  # --- the engine's loop (#756) ----------------------------------------------
+  # A pull request runs only the suites its changed paths need
+  # (.github/ci/suites.map through .github/ci/plan.sh), one job per suite, so
+  # the wall time is the longest suite and not their sum. A push to main and
+  # the weekly schedule run every suite. `ci-shell` is the one verdict readers
+  # look for; it reds if any leg did.
+  plan:
+    name: plan
+    # Draft pushes are checkpoints, not proposals. Pushes have no PR payload.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    outputs:
+      full: ${{ steps.plan.outputs.full }}
+      suites: ${{ steps.plan.outputs.suites }}
+      floor: ${{ steps.floor.outputs.floor }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            .github/ci/plan.sh --pr "${{ github.repository }}" "${{ github.event.pull_request.number }}"
+          else
+            .github/ci/plan.sh --all
+          fi
+      # Whether the floor's browser walk is owed too: ci-floor.yml's filters.
+      - id: floor
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+          FORCED: ${{ github.event.forced }}
+        run: |
+          case "$EVENT" in
+            pull_request) .github/ci/floor-wake.sh --pr "$GITHUB_REPOSITORY" "$PR" ;;
+            push) .github/ci/floor-wake.sh --push "$GITHUB_REPOSITORY" "$BEFORE" "$AFTER" "$FORCED" ;;
+            *) .github/ci/floor-wake.sh --all ;;
+          esac
+
+  lint:
+    name: lint
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: bash -n (syntax)
+        run: |
+          set -e
+          # shared/lib/*.sh and shared/test/*.sh do not descend, so each module
+          # directory is named: an unlisted one is silently unchecked (#507).
+          for f in install.sh dist/*.sh shared/bin/*.sh shared/lib/*.sh shared/lib/common/*.sh shared/install.sh shared/test/*.sh shared/test/common/*.sh cli/crew drill/*.sh fleet-floor/build.sh fleet-floor/server/probe.sh \
+                   fleet-floor/test/run.sh fleet-floor/test/stub-box .github/ci/*.sh; do
+            bash -n "$f"
+          done
+      # A pinned shellcheck from the cache; on a miss, fetched and checksummed
+      # by .github/ci/fetch-shellcheck.sh. Never apt-get on the hot path.
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        id: shellcheck-cache
+        with:
+          path: ~/.local/bin/shellcheck
+          key: shellcheck-${{ env.SHELLCHECK_VERSION }}-linux-x86_64
+      - if: steps.shellcheck-cache.outputs.cache-hit != 'true'
+        run: .github/ci/fetch-shellcheck.sh
+      - run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: shellcheck
+        # Full analysis, the files in parallel by memory — the why is at the
+        # top of the script.
+        run: .github/ci/shellcheck.sh
+      - name: the plan's own contract (offline)
+        run: .github/ci/plan.test.sh
+      - name: the floor filter's own contract (offline)
+        run: .github/ci/floor-wake.test.sh
+
+  suite:
+    name: ${{ matrix.suite }}
+    needs: plan
+    if: needs.plan.outputs.suites != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(needs.plan.outputs.suites) }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      # The namespace checks (services, bus, mechanic-service) run as a user
+      # namespace's root. ubuntu-latest's AppArmor refuses unprivileged user
+      # namespaces, and they SKIPPED on every run before this step (#1012).
+      # A throwaway runner VM: lifting the restriction touches nothing else.
+      - name: allow unprivileged user namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          # Fails rather than warns: the namespace checks must not silently stop running.
+          if unshare -r -m true; then echo "user and mount namespaces: available"
+          else echo "::error title=user namespaces::still unavailable after the sysctl — the namespace checks would skip"; exit 1; fi
+      - run: .github/ci/run-suite.sh "${{ matrix.suite }}"
+
+  ci-shell:
+    name: ci-shell
+    needs: [plan, lint, suite]
+    # Reads every leg, including a skipped matrix (a docs-only change) and a
+    # cancelled one; the draft gate above makes plan skip, and this with it.
+    if: ${{ !cancelled() && needs.plan.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: every leg green
+        run: |
+          echo "plan: ${{ needs.plan.result }} (full=${{ needs.plan.outputs.full }})"
+          echo "lint: ${{ needs.lint.result }}"
+          echo "suite: ${{ needs.suite.result }}"
+          case "${{ needs.plan.result }}/${{ needs.lint.result }}/${{ needs.suite.result }}" in
+            success/success/success|success/success/skipped) echo "ci-shell: green" ;;
+            *) echo "::error::ci-shell: a leg is not green"; exit 1 ;;
+          esac
+
+  # --- the floor's browser walk (#902) ----------------------------------------
+  # fleet-floor/test/run.sh is four independent parts: a pull request runs the
+  # parts its changed paths need (fleet-floor/test/parts.map, through `run.sh
+  # --print-parts`), one job per part. A push to main, the schedule and a
+  # dispatch run every part. The static checks run once, in their own job.
+  # `ci-floor` is the one verdict readers and the board look for.
+  floor-plan:
+    name: floor plan
+    needs: plan
+    # Woken by plan's floor-wake read; plan's own draft gate covers this one.
+    if: needs.plan.outputs.floor == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      parts: ${{ steps.plan.outputs.parts }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          # Any doubt is every part: the API failing, or more files than the
+          # API lists (then we do not know what we did not see). A renamed
+          # file counts by both its names.
+          all=1
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            if files="$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files?per_page=100" \
+                          --jq '.[] | .filename, (.previous_filename // empty)')"; then
+              if [ "$(printf '%s\n' "$files" | sed '/^$/d' | wc -l)" -lt 300 ]; then all=0; fi
+            fi
+          fi
+          if [ "$all" -eq 1 ]; then
+            parts="$(fleet-floor/test/run.sh --print-parts)"
+          else
+            printf '%s\n' "$files"
+            parts="$(printf '%s\n' "$files" | fleet-floor/test/run.sh --print-parts --paths-from -)"
+          fi
+          json="$(printf '%s\n' "$parts" | sed '/^$/d' | jq -R . | jq -cs .)"
+          echo "parts=$json"
+          echo "parts=$json" >>"$GITHUB_OUTPUT"
+
+  static:
+    name: static
+    needs: plan
+    if: needs.plan.outputs.floor == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      # Floor-only PRs must not escape the shell gates that covered these files
+      # before the split.
+      - name: bash -n (floor syntax)
+        run: |
+          set -e
+          for f in fleet-floor/build.sh fleet-floor/server/probe.sh fleet-floor/test/run.sh fleet-floor/test/*.sh fleet-floor/test/floor/*.sh fleet-floor/test/stub-box; do
+            bash -n "$f"
+          done
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        id: shellcheck-cache
+        with:
+          path: ~/.local/bin/shellcheck
+          key: shellcheck-${{ env.SHELLCHECK_VERSION }}-linux-x86_64
+      - if: steps.shellcheck-cache.outputs.cache-hit != 'true'
+        run: .github/ci/fetch-shellcheck.sh
+      - run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: shellcheck (floor)
+        run: |
+          shellcheck -x fleet-floor/build.sh fleet-floor/server/probe.sh fleet-floor/test/*.sh fleet-floor/test/floor/*.sh fleet-floor/test/stub-box
+      - name: python syntax (collector)
+        run: python3 -m py_compile fleet-floor/server/floor.py fleet-floor/server/floor/*.py
+      - name: the built pages are up to date
+        run: |
+          fleet-floor/build.sh
+          # build.sh writes all three; any of them stale is a stale build (#932).
+          git diff --exit-code -- fleet-floor/index.html fleet-floor/phone/index.html fleet-floor/assets/manifest.json \
+            || { echo "::error::the built pages are stale — run fleet-floor/build.sh and commit index.html, phone/index.html and assets/manifest.json"; exit 1; }
+          # A new output must be committed too, not only built.
+          test -z "$(git status --porcelain -- fleet-floor/index.html fleet-floor/phone fleet-floor/assets/manifest.json)" \
+            || { echo "::error::build.sh wrote a file that is not committed"; git status --porcelain -- fleet-floor; exit 1; }
+
+  part:
+    name: floor ${{ matrix.part }}
+    needs: floor-plan
+    if: needs.floor-plan.outputs.parts != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.floor-plan.outputs.parts) }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: fleet-floor tests (one part)
+        run: |
+          npm install --no-save playwright-core >/dev/null
+          for c in "$CHROME_PATH" /usr/bin/google-chrome /usr/bin/google-chrome-stable /usr/bin/chromium-browser /usr/bin/chromium; do
+            [ -n "$c" ] && [ -x "$c" ] && { export PW_CHROME="$c"; break; }
+          done
+          echo "browser: ${PW_CHROME:-<none found>}"
+          FLOOR_TEST_REQUIRE_BROWSER=1 fleet-floor/test/run.sh --part "${{ matrix.part }}"
+
+  ci-floor:
+    name: ci-floor
+    needs: [plan, floor-plan, static, part]
+    # Reads every leg, including a skipped matrix (a change no part covers)
+    # and a cancelled one. It skips only when the draft gate skipped plan or
+    # plan read that the walk is not owed — never when plan itself failed: a
+    # walk nobody evaluated must not read as one that had nothing to do.
+    if: ${{ !cancelled() && needs.plan.result != 'skipped' && (needs.plan.result != 'success' || needs.plan.outputs.floor == 'true') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: every leg green
+        run: |
+          echo "plan: ${{ needs.plan.result }} (floor=${{ needs.plan.outputs.floor }})"
+          echo "floor plan: ${{ needs.floor-plan.result }} (parts=${{ needs.floor-plan.outputs.parts }})"
+          echo "static: ${{ needs.static.result }}"
+          echo "part: ${{ needs.part.result }}"
+          case "${{ needs.plan.result }}/${{ needs.floor-plan.result }}/${{ needs.static.result }}/${{ needs.part.result }}" in
+            success/success/success/success|success/success/success/skipped) echo "ci-floor: green" ;;
+            *) echo "::error::ci-floor: a leg is not green"; exit 1 ;;
+          esac

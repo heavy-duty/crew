@@ -44,8 +44,21 @@ reasons_of() { wake_reasons "$1" "$2" o/r "$rows" | sort | paste -sd'|' -; }
 t reasons-builder-sees-the-unassigned-ready-issue-and-its-own-pr \
   "attention#o/r#13 2026-10-23T09:00:00Z|pr#o/r#20 2026-10-23T11:00:00Z|ready#o/r#12 2026-10-23T10:00:00Z" \
   "$(reasons_of builder dan-claude-bot)"
-t reasons-reviewer-sees-the-request-and-the-attention "attention#o/r#13 2026-10-23T09:00:00Z|review#o/r#21 2026-10-23T07:00:00Z" \
+# PR 21 requests dan-claude-bot but is a DRAFT: no review is owed on a draft
+# (#981), so the reviewer wakes for the attention item alone.
+t reasons-reviewer-sees-the-attention-not-the-draft-request "attention#o/r#13 2026-10-23T09:00:00Z" \
   "$(reasons_of reviewer dan-claude-bot)"
+# #981: a draft is never reviewed, so it wakes no reviewer. The coarse check
+# column is left to the box's pickup gate: a superseded cancelled run reads
+# `red` here while the head is green.
+t reasons-981-ready-request-wakes-the-reviewer "review#o/r#40 2026-10-23T07:00:00Z" \
+  "$(wake_reasons reviewer rv o/r 'P 40 2026-10-23T07:00:00Z au 0 rv ok ok - -')"
+t reasons-981-draft-request-wakes-no-reviewer "" \
+  "$(wake_reasons reviewer rv o/r 'P 41 2026-10-23T07:00:00Z au 1 rv ok ok - -')"
+t reasons-981-coarse-red-is-the-boxs-call "review#o/r#42 2026-10-23T07:00:00Z" \
+  "$(wake_reasons reviewer rv o/r 'P 42 2026-10-23T07:00:00Z au 0 rv ok red - -')"
+t reasons-981-the-author-still-wakes-on-a-red-draft "pr#o/r#43 2026-10-23T07:00:00Z" \
+  "$(wake_reasons builder au o/r 'P 43 2026-10-23T07:00:00Z au 1 rv ok red - -')"
 t reasons-triage-sees-the-whole-board-and-the-untriaged-issue "board#o/r -|triage#o/r#14 2026-10-23T08:00:00Z" "$(reasons_of triage nobody)"
 # The precise reason (#763 round 3): an untriaged issue — needs-triage, or a
 # stray with no queue label that is not an epic — is triage's own item, read
@@ -152,8 +165,70 @@ t ctx-a-pr-rests-on-its-merge-state-and-checks "conflict/red" "$(wake_reason_ctx
 t ctx-a-short-row-reads-as-unknown "-/-" "$(wake_reason_ctx me "$HT_CTX_ROWS" 'pr#o/r#8')"
 t ctx-a-ready-issue-rests-on-the-members-own-prs "7,8" "$(wake_reason_ctx me "$HT_CTX_ROWS" 'ready#o/r#5')"
 t ctx-no-pr-of-mine-is-nothing "-" "$(wake_reason_ctx nobody "$HT_CTX_ROWS" 'ready#o/r#5')"
-t ctx-other-reasons-rest-on-nothing "-" "$(wake_reason_ctx me "$HT_CTX_ROWS" 'review#o/r#9')"
+# #981: a review# rests on the reviewer's own grade, the last column — not
+# the coarse check column, which counts housekeeping's cancelled runs.
+HT_CTX_RV=$'P 10 2026-10-23T10:00:00Z me 0 rv ok red - - pending\nP 11 2026-10-23T10:00:00Z me 0 rv ok ok'
+t ctx-981-a-review-rests-on-the-reviewers-grade "pending" "$(wake_reason_ctx rv "$HT_CTX_RV" 'review#o/r#10')"
+t ctx-981-a-short-row-review-rests-on-nothing "-" "$(wake_reason_ctx rv "$HT_CTX_RV" 'review#o/r#11')"
+# A pr# rests on the gate's grade too: the builder's gate holds the panel
+# request on it, so a stopped builder is woken when CI settles.
+t ctx-981-a-pr-rests-on-the-gates-grade-too "ok/red/pending" "$(wake_reason_ctx me "$HT_CTX_RV" 'pr#o/r#10')"
+t ctx-981-a-pr-with-no-grade-is-as-before "ok/ok" "$(wake_reason_ctx me "$HT_CTX_RV" 'pr#o/r#11')"
+t ctx-other-reasons-rest-on-nothing "-" "$(wake_reason_ctx me "$HT_CTX_ROWS" 'attention#o/r#5')"
 # The board read carries both, from gh's own fields.
+# #981: the reviewer's column, through wake_board_rows' own --jq program:
+# graded only on a ready PR waiting on a review request.
+# shellcheck disable=SC2317  # the stub is reached only through the library
+ht981_col() { # column pr-json -> that column of its row
+  ( HT981_PR="$2"
+    wake_gh() { local a prev="" q=""; for a in "$@"; do [ "$prev" = --jq ] && q="$a"; prev="$a"; done
+      [ "$1" != pr ] || jq -r "$q" <<<"[$HT981_PR]"; }
+    wake_board_rows o/r | awk -v c="$1" '$1 == "P" { print $c }' )
+}
+ht981_pr() { # draft requests-json rollup-json [updatedAt]
+  jq -cn --argjson d "$1" --argjson q "$2" --argjson r "$3" --arg u "${4:-T}" '{number:40,updatedAt:$u,author:{login:"au"},isDraft:$d,
+    reviewRequests:$q,mergeable:"MERGEABLE",statusCheckRollup:$r,labels:[],body:""}'
+}
+ht981_run() { # workflow name status conclusion [startedAt]
+  jq -cn --arg w "$1" --arg n "$2" --arg s "$3" --arg c "$4" --arg t "${5:-}" \
+    '{__typename:"CheckRun",workflowName:$w,name:$n,status:$s,conclusion:(if $c == "" then null else $c end),startedAt:(if $t == "" then null else $t end)}'
+}
+HT981_Q='[{"login":"rv"}]'
+HT981_SKIP="$(ht981_run ci ci-shell COMPLETED SKIPPED 2026-12-01T09:00:00Z)"
+HT981_GUARD="$(ht981_run checks guards COMPLETED SUCCESS 2026-12-01T09:00:00Z)"
+HT981_QUEUED="$(ht981_run ci ci-shell QUEUED '')"
+HT981_PASS="$(ht981_run ci ci-shell COMPLETED SUCCESS 2026-12-01T10:00:00Z)"
+HT981_FAIL="$(ht981_run ci ci-shell COMPLETED FAILURE 2026-12-01T10:00:00Z)"
+HT981_HKX="$(ht981_run housekeeping labels COMPLETED CANCELLED 2026-12-01T10:00:00Z)"
+HT981_HKRUN="$(ht981_run housekeeping labels IN_PROGRESS '' 2026-12-01T10:00:00Z)"
+ht981_rv() { ht981_col 11 "$(ht981_pr "${2:-false}" "${3:-$HT981_Q}" "$1")"; }
+t board-981-queued-run-is-pending pending "$(ht981_rv "[$HT981_SKIP,$HT981_GUARD,$HT981_QUEUED]")"
+t board-981-passed-run-is-green green "$(ht981_rv "[$HT981_SKIP,$HT981_GUARD,$HT981_PASS]")"
+t board-981-failed-run-is-red red "$(ht981_rv "[$HT981_GUARD,$HT981_FAIL]")"
+t board-981-a-superseded-cancel-is-not-red green \
+  "$(ht981_rv "[$(ht981_run ci ci-shell COMPLETED CANCELLED 2026-12-01T09:59:00Z),$HT981_PASS]")"
+t board-981-status-pending pending "$(ht981_rv '[{"__typename":"StatusContext","context":"ext","state":"PENDING"}]')"
+t board-981-status-expected pending "$(ht981_rv '[{"__typename":"StatusContext","context":"ext","state":"EXPECTED"}]')"
+t board-981-skipped-only-is-not-run notrun "$(ht981_rv "[$HT981_SKIP]")"
+t board-981-housekeeping-is-not-ci "notrun notrun" "$(ht981_rv "[$HT981_HKRUN]") $(ht981_rv "[$HT981_HKX]")"
+# The coarse column reads housekeeping's cancelled run red; the reviewer's
+# grade does not (the LOW the reviewer's context once read).
+t board-981-coarse-red-is-not-the-reviewers "red green" \
+  "$(ht981_col 8 "$(ht981_pr false "$HT981_Q" "[$HT981_GUARD,$HT981_HKX]")") $(ht981_rv "[$HT981_GUARD,$HT981_HKX]")"
+# Every ready PR is graded: the builder's own gate holds its panel request
+# on the same grade before any review is requested.
+t board-981-a-ready-pr-without-requests-is-graded pending "$(ht981_rv "[$HT981_QUEUED]" false '[]')"
+# Red first: a failed check beside a running one is the builder's work.
+t board-981-red-before-pending red "$(ht981_rv "[$HT981_GUARD,$HT981_FAIL,$(ht981_run checks lint QUEUED '')]")"
+# A head where nothing ran reads `none` once it is older than the gate's
+# grace (the box has stopped waiting), so the context moves and a stopped
+# box is woken for it; a fresh one still reads notrun.
+t board-981-not-run-past-the-grace-is-none "none notrun" \
+  "$(ht981_col 11 "$(ht981_pr false "$HT981_Q" "[$HT981_SKIP]" 2020-01-01T00:00:00Z)") $(ht981_col 11 "$(ht981_pr false "$HT981_Q" "[$HT981_SKIP]" "$(date -u +%Y-%m-%dT%H:%M:%SZ)")")"
+t board-981-the-grace-is-the-gates "notrun" \
+  "$(READY_CI_GRACE_SECONDS=999999999 ht981_col 11 "$(ht981_pr false "$HT981_Q" "[$HT981_SKIP]" 2020-01-01T00:00:00Z)")"
+t board-981-a-draft-no-grade - "$(ht981_rv "[$HT981_QUEUED]" true)"
+t board-981-the-check-column-is-red-or-ok ok "$(ht981_col 8 "$(ht981_pr false "$HT981_Q" "[$HT981_QUEUED]")")"
 t board-read-asks-for-merge-state-and-checks 1 "$(grep -c 'json number,updatedAt,author,isDraft,reviewRequests,mergeable,statusCheckRollup' "$ROOT/shared/lib/host/wake.sh")"
 # The attention label is the conf's too.
 t attention-a-renamed-label-is-read 1 "$(LABEL_ATTENTION=atencion wake_reasons builder me o/r 'I 9 2026-10-23T10:00:00Z atencion me' | grep -c '^attention#o/r#9 ')"
@@ -779,6 +854,32 @@ capture tick
 t labels-a-renamed-ready-is-not-a-stray-for-triage 0 "$(grep -c 'triage#o/r#18' <<<"$OUT")"
 t labels-the-triage-box-is-not-started-for-it 0 "$(calls 'start gamma')"
 t labels-a-renamed-ready-is-the-builders-queue 1 "$(grep -c 'alpha: starting why=ready#o/r#18' <<<"$OUT")"
+
+# (4b) #981: a review request rests on the head's CI. The reviewer's box
+# holds a request until CI at the head has run and passed, and CI finishing
+# moves no updatedAt: a reviewer set aside as `passed` on a red head (a red
+# hold is idle; a CI wait is not) must be woken when it goes green, by the
+# context, as a pr# is.
+echo stopped >"$STATE/alpha.state"; echo running >"$STATE/beta.state"; echo stopped >"$STATE/gamma.state"
+printf '0\n' >"$STATE/beta.idle"; ht_record beta codex-bot '' 0
+rm -f "$CONF/store/wake"/beta.*; : >"$STATE/calls"
+ht_board '' 'P 40 2026-10-23T18:00:00Z someone 0 codex-bot ok red - - red' ''
+capture tick
+t review-981-the-request-wakes-the-reviewer 1 "$(grep -c 'beta: woke (running) why=review#o/r#40' <<<"$OUT")"
+t review-981-the-wake-rests-on-the-reviewers-grade 1 "$(grep -c '^review#o/r#40 2026-10-23T18:00:00Z 0 red$' "$CONF/store/wake/beta.woken")"
+# Its ticks buy nothing (the box holds the red head); an unrelated move.
+printf '2\n' >"$STATE/beta.idle"; ht_record beta codex-bot '' 2
+ht_board 'I 41 2026-10-23T18:05:00Z blocked -' 'P 40 2026-10-23T18:00:00Z someone 0 codex-bot ok red - - red' ''
+: >"$STATE/calls"
+capture tick
+t review-981-the-held-request-is-set-aside 1 "$(grep -c 'beta: veto review#o/r#40:passed' <<<"$OUT")"
+# CI goes green at the same updatedAt: a changed context, so a new reason.
+ht_board 'I 41 2026-10-23T18:05:00Z blocked -' 'P 40 2026-10-23T18:00:00Z someone 0 codex-bot ok ok - - green' ''
+: >"$STATE/calls"
+capture tick
+t review-981-green-re-wakes-the-reviewer 1 "$(grep -cE 'beta: (woke \(running\)|starting) why=review#o/r#40' <<<"$OUT")"
+t review-981-green-is-not-passed 0 "$(grep -c 'beta: veto review#o/r#40:passed' <<<"$OUT")"
+echo stopped >"$STATE/beta.state"; rm -f "$CONF/store/wake"/beta.*
 
 # (5) the builder's coarse reasons (#763 round 5): an open PR of its own with
 # no round owed, and a ready issue it cannot take while that PR holds its

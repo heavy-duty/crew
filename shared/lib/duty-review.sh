@@ -35,6 +35,12 @@
 # shellcheck disable=SC2016  # single-quoted GraphQL/jq programs with $vars are intended
 
 REVIEW_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=shared/lib/ready-ci.sh
+source "$REVIEW_LIB_DIR/ready-ci.sh"
+# The `gh pr view` object the pickup gate graded, per `repo#num`, for this
+# tick: the check evidence handed to the session is rendered from it rather
+# than from a second read.
+declare -gA REVIEW_SNAPSHOTS=()
 
 # reclaim_detached_review_worktrees — remove throwaway worktrees left by a
 # review session that ended before its own cleanup. This runs before any
@@ -654,7 +660,8 @@ _review_check_evidence_from_payload() {
 
 _review_check_evidence() {
   local repo="$1" num="$2" snapshot current_head
-  if ! snapshot="$(gh pr view "$num" -R "$repo" \
+  snapshot="${REVIEW_SNAPSHOTS["$repo#$num"]:-}"
+  if [ -z "$snapshot" ] && ! snapshot="$(gh pr view "$num" -R "$repo" \
     --json number,isDraft,reviewRequests,updatedAt,headRefOid,statusCheckRollup 2>/dev/null)"; then
     printf -- '- %s#%s: check evidence unavailable; verify it independently.\n' "$repo" "$num"
     return 0
@@ -668,6 +675,50 @@ _review_check_evidence_list() {
   for evidence_n in $prs; do
     _review_check_evidence "$repo" "$evidence_n"
   done
+}
+
+# _review_pickup_state REPO NUM HEAD — may a review start on this PR now
+# (#981)? A review is spent only on a READY head at which CI has actually run
+# and passed (ready-ci.sh). Sets REVIEW_PICKUP_STATE to one word (a global:
+# this logs, and the log is stdout), and REVIEW_PICKUP_SNAPSHOT to the
+# `gh pr view` object read here, which the check evidence handed to the
+# session reuses:
+#   green     CI ran at this head and passed
+#   waived    …except a PR CI workflow that never reported, which a
+#             maintainer's ci:waived label waives (ready-ci.jq)
+#   none      the repository has no PR CI and nothing reported at this head
+#             within the grace, counted from the later of the first sight
+#             and the review request (ready-ci.sh logs it); never the
+#             rollup's word, which may be a stale green
+#   draft     the PR went back to draft since the pulls page was read
+#   awaiting  …that grace is still running
+#   red|pending  CI at the head failed, or has not finished
+#   missing|notrun  a PR CI workflow has not reported since ready, or ran
+#             and skipped everything: held, never expired
+#   moved     the PR's head is not the head this tick would review
+#   unknown   a lookup failed
+# Everything but green|none|waived holds the request: nothing is dispatched and
+# nothing is committed to the seen-ledger, so the next tick asks again.
+_review_pickup_state() {
+  local repo="$1" num="$2" head="$3" snap
+  REVIEW_PICKUP_STATE=unknown
+  REVIEW_PICKUP_SNAPSHOT=""
+  snap="$(gh pr view "$num" -R "$repo" \
+    --json number,isDraft,reviewRequests,updatedAt,headRefOid,statusCheckRollup 2>/dev/null)" || return 0
+  REVIEW_PICKUP_SNAPSHOT="$snap"
+  if jq -e '.isDraft == true' >/dev/null 2>&1 <<<"$snap"; then
+    REVIEW_PICKUP_STATE=draft; return 0
+  fi
+  if [ "$(jq -r '.headRefOid // ""' 2>/dev/null <<<"$snap")" != "$head" ]; then
+    REVIEW_PICKUP_STATE=moved; return 0
+  fi
+  ready_ci_signal "$repo" "$num" "$head" review
+  ready_ci_note_hold "$repo" "$num" "$head"
+  case "$READY_CI_WORD" in
+    green|red|pending|missing|notrun|waived|awaiting|draft|moved) REVIEW_PICKUP_STATE="$READY_CI_WORD" ;;
+    expired) REVIEW_PICKUP_STATE=none ;;
+  esac
+  return 0
 }
 
 # _mark_addressing REPO NUM — after MY verdict lands, evaluate the
@@ -735,6 +786,7 @@ _mark_addressing() {
 duty_review() {
   local candidates="" page SR sweep_complete=1 acted_prs=""
   local -A candidate_heads=() park_states=() park_results=() park_reasons=() park_digests=()
+  REVIEW_SNAPSHOTS=()
   # The registry is the scope. Object endpoints only — one authoritative
   # pulls page per carried repo, never the lagging search index.
   while IFS= read -r SR; do
@@ -796,7 +848,7 @@ $(printf '%s' "$page" | jq -r --arg me "$ME" --arg sr "$SR" \
     return 0
   fi
 
-  local _created updated N owner name fields head mine_oid mine_at mine_state req_at head_now body decision
+  local _created updated N owner name fields head mine_oid mine_at mine_state req_at head_now body decision pickup
   local queue item queue_items=""
   while read -r _created updated SR N; do
     [ -z "${N:-}" ] && continue
@@ -827,6 +879,24 @@ $(printf '%s' "$page" | jq -r --arg me "$ME" --arg sr "$SR" \
     # a re-request over my STANDING verdict must branch on whether that verdict
     # is an APPROVED (auto-approvable) or a live block (a real re-review is owed).
     read -r head mine_oid mine_at mine_state req_at <<<"$fields"
+    # THE PICKUP GATE (#981): never a draft, never a red or pending head.
+    # Ahead of every decision below, the auto-approve included: an approval
+    # is a review too, and it is only ever given at a green ready head.
+    _review_pickup_state "$SR" "$N" "$head"
+    pickup="$REVIEW_PICKUP_STATE"
+    REVIEW_SNAPSHOTS["$SR#$N"]="$REVIEW_PICKUP_SNAPSHOT"
+    case "$pickup" in
+      green|none|waived) : ;;
+      unknown)
+        warn "review: $SR#$N draft/CI lookup failed; not picking it up this tick"
+        sweep_complete=0
+        continue
+        ;;
+      *)
+        log "review: $SR#$N held at ${head:0:12} ($pickup) — a review starts only on a ready head with green CI (#981)"
+        continue
+        ;;
+    esac
     candidate_heads["$SR#$N"]="$head"
     review_park_inspect "$SR" "$N" "$head"
     park_states["$SR#$N"]="$REVIEW_PARK_STATE"

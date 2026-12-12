@@ -54,6 +54,11 @@ if out="$(python3 "$ROOT/fleet-floor/test/enginedown.py" 2>&1)"; then r=ok; else
 t enginedown-suite ok "$r"
 t enginedown-suite-ran-its-assertions 1 "$(grep -c '^enginedown: passed [1-9][0-9]*, failed 0$' <<<"$out")"
 
+# --- the CI gate's alerts (#981; sentinel.py ci_alerts, shared/lib/ready-ci.sh) ------
+if out="$(python3 "$ROOT/fleet-floor/test/cialerts.py" 2>&1)"; then r=ok; else r=FAILED; printf '%s\n' "$out" | grep -v '^ok ' ; fi
+t cialerts-suite ok "$r"
+t cialerts-suite-ran-its-assertions 1 "$(grep -c '^cialerts: passed [1-9][0-9]*, failed 0$' <<<"$out")"
+
 # --- the tick's door ------------------------------------------------------------------
 HOST_STATE_DIR="$TMP/state"
 HOST_JOB_LOG="$TMP/host-maintenance.log"

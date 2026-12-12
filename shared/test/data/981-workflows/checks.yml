@@ -1,0 +1,103 @@
+# category: guard
+name: checks
+# The release and scope guards (#979): the ceremony's release gates and the
+# scope map, which were two workflows, release-guards and scope-coverage, and
+# are one job. Its check keeps release-guards' name, `guards`; scope-coverage
+# is now steps of it.
+#
+# On EVERY pull request and push to main, drafts included, with NO paths
+# filter: the subjects they guard are release furniture (CHANGELOG.md,
+# changelog.d/, VERSION, drills/, the .ceremony/ mirror, the callers) and the
+# whole tracked tree, which ci.yml's filter does not name, so a filter would
+# leave them silent on exactly the change they must catch (crew#84,
+# crew#500). That is also why they are not jobs in ci.yml: its native filter
+# is what keeps a docs PR off the engine suite and the browser walk. They are
+# cheap — each reads the tree and returns.
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+# A newer push to a PR cancels its older run; a push to main never cancels
+# another, each being the verdict on its own commit.
+concurrency:
+  group: checks-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+jobs:
+  guards:
+    name: guards
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          # changelog-monotonic, changelog-assembled and stamps-only compare
+          # against the merge base and the candidate tags; a checkout that
+          # cannot resolve them is a hard failure, never a skip.
+          fetch-depth: 0
+      # The pins below and housekeeping.yml's and release.yml's must always
+      # name the SAME ceremony tag. Each guard's war story — why it exists,
+      # what it refuses — lives with its implementation upstream.
+      # changelog-armed: a -dev tree keeps its fragments in changelog.d/, a
+      # release tree has consumed them into a stamped section.
+      - uses: heavy-duty/ceremony/actions/changelog-armed@0.7.14
+      # changelog-monotonic: no shipped release heading deleted or duplicated.
+      - uses: heavy-duty/ceremony/actions/changelog-monotonic@0.7.14
+      # changelog-assembled: a release's stamped section exactly matches the
+      # fragments it consumed. Vacuous on non-release PRs.
+      - uses: heavy-duty/ceremony/actions/changelog-assembled@0.7.14
+      # drill-recorded: a release version carries drills/<version>.md.
+      - uses: heavy-duty/ceremony/actions/drill-recorded@0.7.14
+      # runner-isolated: no pull_request-triggered workflow runs unreviewed
+      # branch code on a self-hosted runner. crew runs only ubuntu-latest.
+      - uses: heavy-duty/ceremony/actions/runner-isolated@0.7.14
+      # docs-sync: the .ceremony/ doctrine mirror is byte-identical to the pin
+      # read from release.yml.
+      - uses: heavy-duty/ceremony/actions/docs-sync@0.7.14
+      # sha-pinned (#581): every third-party action and reusable workflow is
+      # pinned to a full commit SHA; first-party refs stay release-tagged.
+      - uses: heavy-duty/ceremony/actions/sha-pinned@0.7.14
+      # stamps-only: crew's own gate on the rc ladder — a final release tree
+      # differs from its last candidate by stamps only (#506). It needs exactly
+      # the deep checkout above; if that ever loses its depth, the guard
+      # REFUSES with the unresolvable tag named, never passes.
+      - name: bash -n (stamps-only suite)
+        run: bash -n .github/stamps-only.test.sh
+      # The pinned shellcheck serves both halves, so it is fetched after a red
+      # release gate too.
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        if: ${{ !cancelled() }}
+        id: shellcheck-cache
+        with:
+          path: ~/.local/bin/shellcheck
+          key: shellcheck-v0.10.0-linux-x86_64
+      - if: ${{ !cancelled() && steps.shellcheck-cache.outputs.cache-hit != 'true' }}
+        run: .github/ci/fetch-shellcheck.sh
+      - if: ${{ !cancelled() }}
+        run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: shellcheck (stamps-only suite)
+        run: shellcheck -x .github/stamps-only.test.sh
+      - name: python syntax (stamps-only)
+        run: python3 -m py_compile .github/stamps-only.py
+      - name: stamps-only contract tests (offline — whole ladders, the refusals, the could-not-look)
+        run: .github/stamps-only.test.sh
+      - name: a final release tree differs from its last candidate by stamps only
+        run: .github/stamps-only.py
+      # scope-coverage (#500): every tracked path matches a scope:* row in
+      # .github/labeler.yml, or is declared in .github/scope-coverage.allow
+      # with a reason. `!cancelled()` runs it after a red release gate too.
+      - name: bash -n (scope-coverage suite)
+        if: ${{ !cancelled() }}
+        run: bash -n .github/scope-coverage.test.sh
+      - name: shellcheck (scope-coverage suite)
+        if: ${{ !cancelled() }}
+        run: shellcheck -x .github/scope-coverage.test.sh
+      - name: python syntax (scope-coverage)
+        if: ${{ !cancelled() }}
+        run: python3 -m py_compile .github/scope-coverage.py
+      - name: scope-coverage contract tests (offline — fixture trees, the refusals, the glob dialect)
+        if: ${{ !cancelled() }}
+        run: .github/scope-coverage.test.sh
+      - name: every tracked path matches a scope row
+        if: ${{ !cancelled() }}
+        run: .github/scope-coverage.py

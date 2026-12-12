@@ -36,6 +36,10 @@ genuinely crew's.
      PR is a draft** — your WIP saves are free. Marking the PR ready for review
      runs it at that head, with no further push needed, so the round's
      green-check precondition is met by the act of marking ready (#136).
+     Marking ready is the submission (#981): mark ready when the scope is
+     done and local tests pass, and never push to a ready PR. Return it to
+     draft first (`gh pr ready <N> --undo`), push, then mark ready again.
+     The panel is asked only once the ready head's CI is green.
    - `checks.yml` (`guard`) — one job, `guards`: the ceremony guards
      (`changelog-armed`, `changelog-monotonic`, `changelog-assembled`,
      `drill-recorded`, `runner-isolated`, `docs-sync`, `sha-pinned`), run as

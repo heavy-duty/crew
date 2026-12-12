@@ -24,7 +24,7 @@ wake_store() { store_py "$@"; }
 # and 1 when any read failed (an unreadable board is "no change": the next
 # tick reads again, and nothing starts on a guess).
 #   I <num> <updatedAt> <labels,csv|-> <assignees,csv|->
-#   P <num> <updatedAt> <author> <draft 0|1> <requested,csv|-> <conflict|ok|unknown> <red|ok> <labels,csv|-> <closes|->
+#   P <num> <updatedAt> <author> <draft 0|1> <requested,csv|-> <conflict|ok|unknown> <red|ok> <labels,csv|-> <closes|-> <review-ci|->
 # The PR's own labels and the first issue its body closes ride last (#936):
 # the scheduler reads a PR's priority off them at no extra call.
 # A PR's merge state and whether its checks are red ride its row (#763
@@ -35,6 +35,15 @@ wake_store() { store_py "$@"; }
 # triage's coarse reason for nothing (#763 round 7). `unknown` is GitHub
 # still computing; the host tick reads it as the PR's last known state
 # (cli/crew tick_merge_settle), so a recompute after main moves flaps nothing.
+# The last column is the CI gate's (#981): on a ready PR, the head's CI
+# graded as the boxes' gate grades it (ready-ci.jq, as near as the rollup
+# can: housekeeping dropped, the newest entry per check, a cancelled one only
+# where nothing else ran) — red | pending | notrun | green, and `none` once a
+# notrun head is older than the gate's grace (READY_CI_GRACE_SECONDS, from
+# the PR's updatedAt: never before the box's own grace ran out); `-` on a
+# draft, so a draft's CI moves no board. CI finishing, and a grace running
+# out, change no `updatedAt`: this is what wakes a builder or a reviewer
+# that stopped while its gate held a request for CI.
 #   D <num> <updatedAt>
 wake_board_rows() {
   local repo="$1" owner name issues prs discs err
@@ -48,7 +57,7 @@ wake_board_rows() {
     || { wake_read_failed issues "$err"; return 1; }
   prs="$(wake_gh pr list -R "$repo" --state open --limit 100 \
     --json number,updatedAt,author,isDraft,reviewRequests,mergeable,statusCheckRollup,labels,body \
-    --jq '.[] | "P \(.number) \(.updatedAt) \(.author.login // "-") \(if .isDraft then 1 else 0 end) \(([.reviewRequests[]?.login // .reviewRequests[]?.name // empty] | join(",")) | if . == "" then "-" else . end) \(if .mergeable == "CONFLICTING" then "conflict" elif .mergeable == "MERGEABLE" then "ok" else "unknown" end) \([.statusCheckRollup[]? | ((.conclusion // .state // "") | ascii_upcase)] as $c | if any($c[]; . == "FAILURE" or . == "ERROR" or . == "CANCELLED" or . == "TIMED_OUT" or . == "ACTION_REQUIRED" or . == "STARTUP_FAILURE") then "red" else "ok" end) \(([.labels[]?.name] | join(",")) | if . == "" then "-" else . end) \((.body // "") | (first(capture("(?i)\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#(?<n>[0-9]+)")) | .n) // "-")"' 2>"$err")" \
+    --jq '.[] | "P \(.number) \(.updatedAt) \(.author.login // "-") \(if .isDraft then 1 else 0 end) \(([.reviewRequests[]?.login // .reviewRequests[]?.name // empty] | join(",")) | if . == "" then "-" else . end) \(if .mergeable == "CONFLICTING" then "conflict" elif .mergeable == "MERGEABLE" then "ok" else "unknown" end) \([.statusCheckRollup[]? | ((.conclusion // .state // "") | ascii_upcase)] as $c | if any($c[]; . == "FAILURE" or . == "ERROR" or . == "CANCELLED" or . == "TIMED_OUT" or . == "ACTION_REQUIRED" or . == "STARTUP_FAILURE") then "red" else "ok" end) \(([.labels[]?.name] | join(",")) | if . == "" then "-" else . end) \((.body // "") | (first(capture("(?i)\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#(?<n>[0-9]+)")) | .n) // "-") \(if .isDraft then "-" else ([.statusCheckRollup[]? | select((.workflowName // "") != "housekeeping") | {k: ((.workflowName // "") + "/" + (.name // .context // "")), s: ((.status // "") | ascii_upcase), c: ((.conclusion // .state // "") | ascii_upcase), t: (.startedAt // "~")}] | group_by(.k) | map((map(select(.c != "CANCELLED")) | if length > 0 then . else null end) as $nc | ($nc // .) | max_by(.t) | if (.c == "" and .s != "COMPLETED") or .c == "PENDING" or .c == "EXPECTED" then "pending" elif .c == "SUCCESS" then "green" elif .c == "SKIPPED" or .c == "NEUTRAL" then "notrun" else "red" end) | if index("red") != null then "red" elif index("pending") != null then "pending" elif index("green") != null then "green" else "notrun" end) as $g | if $g == "notrun" and (now - (.updatedAt | try fromdateiso8601 catch now)) >= '"${READY_CI_GRACE_SECONDS:-900}"' then "none" else $g end end)"' 2>"$err")" \
     || { wake_read_failed "pull requests" "$err"; return 1; }
   discs="$(wake_gh api graphql -f owner="$owner" -f name="$name" -f query='
     query($owner:String!,$name:String!){ repository(owner:$owner,name:$name){
@@ -120,8 +129,15 @@ wake_reasons() {
         case " $roles " in *" builder "*)
           [ -n "$login" ] && [ "$a" = "$login" ] && echo "pr#$repo#$num $ts" ;;
         esac
+        # A draft is never reviewed (#981), so it wakes no reviewer. The
+        # check column is NOT read here: it is coarse (any failed generation
+        # of any check, housekeeping's included), so a head whose cancelled
+        # run was superseded by a green one reads `red` and would strand the
+        # request. The box's pickup gate (duty-review.sh) grades the head
+        # with ready-ci.jq and holds a red, pending or not-yet-run one.
         case " $roles " in *" reviewer "*)
-          [ -n "$login" ] && case ",$c," in *",$login,"*) echo "review#$repo#$num $ts" ;; esac ;;
+          [ -n "$login" ] && [ "$b" = 0 ] \
+            && case ",$c," in *",$login,"*) echo "review#$repo#$num $ts" ;; esac ;;
         esac ;;
     esac
   done <<<"$rows"
@@ -133,7 +149,9 @@ wake_reasons() {
 # beside its timestamp, as one token: the host's `passed` set-aside
 # (cli/crew tick_passed) holds a reason only while this is unchanged (#763
 # round 6). A `pr#` rests on the PR's merge state and checks — a rebase owed
-# or a red head is new work at the same `updatedAt`. A `ready#` rests on the
+# or a red head is new work at the same `updatedAt`, and on the CI gate's
+# grade when the PR is ready (#981: its gate holds the panel request until
+# CI settles). A `review#` rests on that grade alone. A `ready#` rests on the
 # member's own open PRs on that board: the builder passes on a ready issue
 # because a PR holds its slot, and that PR merging or closing frees it. Every
 # other reason rests on nothing more: `-`.
@@ -141,7 +159,11 @@ wake_reason_ctx() {
   local login="$1" rows="$2" reason="$3" kind item num
   kind="${reason%%#*}"; item="${reason#*#}"; num="${item##*#}"
   case "$kind" in
-    pr) awk -v n="$num" '$1 == "P" && $2 == n { print ($7 == "" ? "-" : $7) "/" ($8 == "" ? "-" : $8); f = 1 } END { if (!f) print "-" }' <<<"$rows" ;;
+    pr) awk -v n="$num" '$1 == "P" && $2 == n { print ($7 == "" ? "-" : $7) "/" ($8 == "" ? "-" : $8) (($11 == "" || $11 == "-") ? "" : "/" $11); f = 1 } END { if (!f) print "-" }' <<<"$rows" ;;
+    # A review request rests on the head's CI as the gate grades it (#981):
+    # the box holds it until CI ran and passed, so a grade change is a new
+    # reason, never one already passed.
+    review) awk -v n="$num" '$1 == "P" && $2 == n { print ($11 == "" ? "-" : $11); f = 1 } END { if (!f) print "-" }' <<<"$rows" ;;
     ready) awk -v me="$login" '$1 == "P" && me != "" && $4 == me { printf "%s%s", (n++ ? "," : ""), $2 } END { print (n ? "" : "-") }' <<<"$rows" ;;
     *) echo - ;;
   esac
