@@ -1188,6 +1188,35 @@ WT_KEYED_RES=(
 )
 WT_TOKEN_RE_I="$(IFS='|'; printf '%s' "${WT_KEYED_RES[*]}")"
 
+# WT_SCAN_GIT — how every scan runs git (#1006 r4). A repository's own
+# config is the session's to write, and some of it changes what log and diff
+# print: log.showRoot=false hides a root commit's whole diff, a diff prefix
+# or diff.relative renames or drops paths, a color or an output encoding
+# rewrites the bytes, mailmap rewrites authors. Each is pinned here, beside
+# the flags the commands pass (--no-renames, --text, --no-textconv,
+# --no-ext-diff, --no-color). A replace ref is what a scan must not see
+# through either: a push sends the real objects, never a replacement, so a
+# `refs/replace/<commit>` must not show a clean one. Grafts are left as git
+# reads them (a push walks them too), and the push gate blocks a repository
+# that has any (#1006 r5).
+WT_SCAN_GIT=(env GIT_NO_REPLACE_OBJECTS=1 git
+  -c core.quotepath=off -c core.attributesFile=/dev/null -c core.useReplaceRefs=false
+  -c log.showRoot=true -c log.mailmap=false -c log.follow=false -c log.showSignature=false
+  -c diff.noprefix=false -c diff.mnemonicPrefix=false -c diff.srcPrefix=a/ -c diff.dstPrefix=b/
+  -c diff.relative=false -c diff.renames=false -c color.ui=never -c color.diff=never
+  -c i18n.logOutputEncoding=UTF-8 -c advice.graftFileDeprecated=false)
+
+# _wt_tag_commit SHORT — stdin is a commit object as git stores it (`git
+# cat-file commit`); prints its lines tagged for _wt_scan_tagged: the author
+# and committer idents, every other header (an extra header, a signature),
+# and the message, whatever encoding the object claims (#1006 r5).
+_wt_tag_commit() {
+  LC_ALL=C awk -v s="$1" 'h == 0 && /^$/ { h = 1; next }
+    h { print "commit message " s "\t" $0; next }
+    /^(author|committer) / { print "author or committer " s "\t" $0; next }
+    { print "commit header " s "\t" $0 }'
+}
+
 # _wt_secret_path PATH — 0 when PATH (repo-relative) is a place secrets live.
 _wt_secret_path() {
   local p="${1,,}" b
@@ -1237,11 +1266,21 @@ _wt_value_fake() {
 # placeholder. Each match is weighed on its own: one real token on a line is
 # a hit, whatever placeholder or label sits beside it.
 _wt_line_secret() {
-  local line="$1" m rest re matched
+  local m
   while IFS= read -r m; do
     [ -n "$m" ] || continue
     _wt_token_fake "$m" || return 0
-  done < <(LC_ALL=C grep -oaE -- "$WT_TOKEN_RE" <<<"$line")
+  done < <(LC_ALL=C grep -oaE -- "$WT_TOKEN_RE" <<<"$1")
+  _wt_line_keyed_secret "$1"
+}
+
+# _wt_line_keyed_secret LINE [name] — 0 when LINE holds a value one of the
+# WT_KEYED_RES shapes keys by a name, and the value is not plainly a
+# placeholder. With `name` (a ref or file name), the value must also look
+# like a secret: 8 or more characters with a digit, an upper- and a
+# lower-case letter, so `user_password=reset-flow` is a branch (#1006 r5).
+_wt_line_keyed_secret() {
+  local line="$1" mode="${2:-}" m rest re matched
   local had_nocase=0
   shopt -q nocasematch && had_nocase=1
   shopt -s nocasematch
@@ -1252,7 +1291,7 @@ _wt_line_secret() {
       # shape's trailing group is its delimiter, so take the one before.
       case "$re" in aws*) m="${BASH_REMATCH[1]}" ;; *) m="${BASH_REMATCH[${#BASH_REMATCH[@]}-1]}" ;; esac
       matched="${BASH_REMATCH[0]}" # the check below runs its own =~
-      if ! _wt_value_fake "$m"; then
+      if ! _wt_value_fake "$m" && { [ "$mode" != name ] || _wt_name_value_real "$m"; }; then
         [ "$had_nocase" -eq 1 ] || shopt -u nocasematch
         return 0
       fi
@@ -1264,33 +1303,49 @@ _wt_line_secret() {
 }
 
 # _wt_scan_tagged FILE — FILE holds `TAG<tab>LINE` lines; prints each TAG
-# with a line that holds a real token, once.
+# with a line that holds a real token, once. The lines are read byte for byte
+# (LC_ALL=C, in the loop's own subshell): under a UTF-8 locale bash's `read`
+# drops a line that ends in an incomplete multibyte sequence, which is about
+# every other line of a binary file (#1006 r3). A last line with no newline
+# is read too.
 _wt_scan_tagged() {
   local f line
   { LC_ALL=C grep -aE -- "	.*($WT_TOKEN_RE)" "$1"; LC_ALL=C grep -aiE -- "	.*($WT_TOKEN_RE_I)" "$1"; } 2>/dev/null \
-    | sort -u | while IFS=$'\t' read -r f line; do
-        _wt_line_secret "$line" && printf '%s\n' "$f"
-      done | sort -u
+    | LC_ALL=C sort -u | {
+        LC_ALL=C
+        while IFS=$'\t' read -r f line || [ -n "$f$line" ]; do
+          _wt_line_secret "$line" && printf '%s\n' "$f"
+        done
+      } | LC_ALL=C sort -u
 }
 
 # _wt_secret_hits PATH SPEC… — what a push from PATH would publish, read for
-# secrets. A SPEC is `A..B` (the diff between two trees or commits) or
+# secrets. A SPEC is `A..B` (the diff between two trees or commits),
 # `log:SHA` (every commit of SHA no remote ref has, merges against their first
-# parent, so a stash's index and untracked commits are read too). Prints one
-# line per hit, naming the path and never the content; prints "unscanned …"
-# and counts as a hit when git could not answer. rc 0 hits (said) · 1 clean.
+# parent, so a stash's index and untracked commits are read too), or
+# `revs:FILE` (the commits FILE's revisions name, one per line as
+# `git rev-list --stdin` reads them: the push gate's `SHA` and `^SHA` lines,
+# #1006). Prints one line per hit, naming the path and never the content;
+# prints "unscanned …" and counts as a hit when git could not answer.
+# rc 0 hits (said) · 1 clean.
 _wt_secret_hits() {
-  local path="$1" spec hits="" names f line m tagged; shift
+  local path="$1" spec hits="" names f line m tagged revin; shift
   # The box's own attributes and textconv never decide what is read.
-  local -a g=(git -C "$path" -c core.quotepath=off -c core.attributesFile=/dev/null)
+  local -a g=("${WT_SCAN_GIT[@]}" -C "$path")
   for spec in "$@"; do
-    local -a range=()
+    local -a range=() msgs=()
+    revin=/dev/null
     case "$spec" in
-      log:*) range=(log --no-renames --diff-merges=first-parent --format= "${spec#log:}" --not --remotes) ;;
+      log:*) range=(log --no-renames --diff-merges=first-parent --format= "${spec#log:}" --not --remotes)
+        msgs=(rev-list "${spec#log:}" --not --remotes) ;;
+      revs:*) revin="${spec#revs:}"
+        [ -r "$revin" ] || { hits="${hits}unscanned: no revision list"$'\n'; continue; }
+        range=(log --no-renames --diff-merges=first-parent --format= --stdin)
+        msgs=(rev-list --stdin) ;;
       *..*) range=(diff-tree -r --no-renames "${spec%%..*}" "${spec#*..}") ;;
       *) continue ;;
     esac
-    if ! names="$("${g[@]}" "${range[@]}" --diff-filter=A --name-only 2>/dev/null)"; then
+    if ! names="$("${g[@]}" "${range[@]}" --diff-filter=A --name-only 2>/dev/null <"$revin")"; then
       hits="${hits}unscanned: git could not list what $spec adds"$'\n'; continue
     fi
     while IFS= read -r f; do
@@ -1301,7 +1356,7 @@ _wt_secret_hits() {
     # only inside a file's header block (from `diff --git` to its first
     # `@@`), so an added line that itself starts with "++ " is still read.
     tagged="$(mktemp "${TMPDIR:-/tmp}/wt-secret.XXXXXX")" || { hits="${hits}unscanned: no scratch file"$'\n'; continue; }
-    if ! (set -o pipefail; "${g[@]}" "${range[@]}" -p --text --no-textconv --no-color --no-ext-diff 2>/dev/null \
+    if ! (set -o pipefail; "${g[@]}" "${range[@]}" -p --text --no-textconv --no-color --no-ext-diff 2>/dev/null <"$revin" \
       | LC_ALL=C awk '/^diff --git /{ h = 1; next }
              h && /^\+\+\+ /{ f = substr($0, 5); sub(/^b\//, "", f); next }
              h && /^@@/{ h = 0; next }
@@ -1312,24 +1367,327 @@ _wt_secret_hits() {
     while IFS= read -r f; do
       [ -n "$f" ] && hits="${hits}token-shaped content in: $f"$'\n'
     done < <(_wt_scan_tagged "$tagged")
-    # A commit's message is published with it: read it too (#993 r4).
-    case "$spec" in
-      log:*)
-        local sha
-        : >"$tagged"
-        while IFS= read -r sha; do
-          [ -n "$sha" ] || continue
-          "${g[@]}" log -1 --format=%B "$sha" 2>/dev/null | sed "s/^/commit message ${sha:0:12}	/" >>"$tagged"
-        done < <("${g[@]}" rev-list "${spec#log:}" --not --remotes 2>/dev/null)
-        while IFS= read -r f; do
-          [ -n "$f" ] && hits="${hits}token-shaped content in: $f"$'\n'
-        done < <(_wt_scan_tagged "$tagged")
-        ;;
-    esac
+    # A commit's message is published with it: read it too (#993 r4), as git
+    # stores it — every header and ident with it, in no output encoding
+    # (#1006 r5).
+    if [ "${#msgs[@]}" -gt 0 ]; then
+      local sha
+      : >"$tagged"
+      while IFS= read -r sha; do
+        [ -n "$sha" ] || continue
+        "${g[@]}" cat-file commit "$sha" 2>/dev/null | _wt_tag_commit "${sha:0:12}" >>"$tagged"
+      done < <("${g[@]}" "${msgs[@]}" 2>/dev/null <"$revin")
+      while IFS= read -r f; do
+        [ -n "$f" ] && hits="${hits}token-shaped content in: $f"$'\n'
+      done < <(_wt_scan_tagged "$tagged")
+    fi
     rm -f "$tagged"
   done
   [ -n "$hits" ] || return 1
   printf '%s' "$hits" | sort -u
+  return 0
+}
+
+# --- the push gate (#1006) ----------------------------------------------------
+#
+# The gate above guarded only the engine's own wip/ pushes. A builder's
+# session pushes its PR branch itself, to the bot's fork — often PUBLIC — and
+# that push went out unread. So every git a session runs carries crew's hooks
+# (run_session's GIT_CONFIG_* core.hooksPath, shared/bin/push-gate.sh), and
+# the pre-push hook asks this function about the push before git sends it.
+#
+# WHAT IT READS is everything the push would publish: every commit of every
+# ref pushed that the TARGET does not already hold — not only the tip, so a
+# token committed and then deleted in a later commit is still found — with
+# the same content half and placeholder rules as above, and beside them what
+# a push carries that is not a diff: the ref names, every commit's author and
+# committer and message, every name a commit touches, and each annotated
+# tag's whole object, down a chain of tags. A Git LFS pointer is blocked too:
+# git-lfs uploads its content on its own, out of this gate's sight.
+#
+# CONTENT DECIDES, NOT NAMES (#1006 r2). A token in content is a secret. A
+# secret-SHAPED PATH alone is not: `.npmrc`, `scripts/credentials-check.sh`
+# and PEM certificates are everyday files in a repository. Its content is
+# read like any other; holding no token it passes, except the names that are
+# nothing but a secret by convention (_wt_high_risk_name: every .env* but a
+# template, .netrc, .pgpass, a private key or a keystore, …), which are
+# BLOCKED — asked about, not taken for a secret: their secret often has no
+# token shape (a database password, a DER key). Names are read as git
+# stores them (-z), never as it quotes them for a terminal. A ref or file name is weighed by
+# _wt_name_secret: the `sk-` shape there needs a real key's length and mix,
+# so `fix/sk-learn-compatibility-pin` is a branch, not a key.
+#
+# WHAT IT TRUSTS as already published is only what a remote holds, fetched
+# fresh before every read into the gate's own ref namespace
+# (refs/crew-push-gate/cache/: `t-<key>` per target URL, `up` for the
+# upstream; --prune, so it mirrors the remote exactly after every fetch, and
+# it keeps the objects referenced so the next push fetches only what is new):
+# the push target's own branches and tags (git hands the hook its URL), and
+# the upstream the engine recorded (`crew.fork-upstream`), fetched from
+# https://github.com/<owner>/<name> — owner and name start alphanumeric, so
+# `../evil` is never asked. (A `url.<base>.insteadOf` in the session's own
+# git config can still point that URL elsewhere: same-user config, out of the
+# gate's reach, like --no-verify.) Everything reachable from those tips is
+# subtracted, so upstream history a clone never had is never read as the
+# builder's. Local refs/remotes/* are never trusted: a session can write one
+# onto any commit. When what a remote holds cannot be established — a fetch
+# fails, or the commits to read reach a shallow clone's boundary — the push is
+# refused as UNKNOWN, never as a secret.
+#
+# _wt_push_gate_hits PATH URL — stdin is the pre-push hook's own lines
+# (`<local ref> <local sha> <remote ref> <remote sha>`). Prints one line per
+# hit, never the secret: a secret hit (`token-shaped …`), or `blocked: …` (a
+# high-risk file with no token in it), `unknown: …` (what the remote holds
+# could not be established) or `lfs: …`. rc 0 hits (said) · 1 clean, or
+# nothing pushed.
+_wt_shown_url() { sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@#\1#' <<<"$1"; }
+
+# _wt_name_value_real VALUE — 0 when a value in a NAME looks like a secret,
+# not words: 8 or more characters, with a digit, an upper- and a lower-case
+# letter. Its own shopt: the caller may have nocasematch on.
+_wt_name_value_real() {
+  local v="$1" r=1 had_nocase=0
+  shopt -q nocasematch && had_nocase=1
+  shopt -u nocasematch
+  if [ "${#v}" -ge 8 ] && [[ "$v" =~ [0-9] ]] && [[ "$v" =~ [A-Z] ]] && [[ "$v" =~ [a-z] ]]; then r=0; fi
+  [ "$had_nocase" -eq 0 ] || shopt -s nocasematch
+  return "$r"
+}
+
+# _wt_name_secret NAME — 0 when a ref or file NAME holds a token. As
+# _wt_line_secret, except where a name reads like words: the `sk-` shape
+# needs a 32-character body, and a keyed shape (`x/_password=…`) a value,
+# that _wt_name_value_real takes for a secret.
+_wt_name_secret() {
+  local m body
+  while IFS= read -r m; do
+    [ -n "$m" ] || continue
+    if [[ "$m" =~ ^[^A-Za-z0-9_-]?sk-([A-Za-z0-9_-]+)$ ]]; then
+      body="${BASH_REMATCH[1]}"
+      if [ "${#body}" -lt 32 ] || ! _wt_name_value_real "$body"; then continue; fi
+    fi
+    _wt_token_fake "$m" || return 0
+  done < <(LC_ALL=C grep -oaE -- "$WT_TOKEN_RE" <<<"$1")
+  _wt_line_keyed_secret "$1" name
+}
+
+# _wt_high_risk_name PATH — 0 for the names that are a secret by convention:
+# every .env* but a template (as _wt_secret_path exempts them), as the file
+# or any directory on its path (`.env.d/app.conf`, `.env/prod`, #1006 r4),
+# the files tools keep a password in, and private keys and keystores
+# (#1006 r3).
+_wt_high_risk_name() {
+  local p="${1,,}" b rest c
+  b="${p##*/}"
+  case "/$p" in */.kube/config) return 0 ;; esac
+  rest="$p"
+  while :; do
+    c="${rest%%/*}"
+    case "$c" in .env.example|.env.sample|.env.template) ;; .env*) return 0 ;; esac
+    [ "${rest#*/}" != "$rest" ] || break
+    rest="${rest#*/}"
+  done
+  case "$b" in
+    .netrc|.pgpass|.pypirc|.git-credentials|credentials.json) return 0 ;;
+    id_rsa|id_dsa|id_ecdsa|id_ed25519|*.key|*.p8|*.ppk|*.p12|*.pfx|*.jks|*.keystore|*.kdbx) return 0 ;;
+  esac
+  return 1
+}
+
+# _wt_gate_allow_globs — PUSH_GATE_ALLOW_NAMES' globs, one per line, blank
+# space trimmed. rc 1 (and nothing printed) when one of them matches every
+# path (`*`, `**`, `/*`, …): such a list is ignored whole, not trusted.
+_wt_gate_allow_globs() {
+  local gl out=""
+  local -a globs=()
+  IFS=, read -ra globs <<<"${PUSH_GATE_ALLOW_NAMES:-}"
+  for gl in ${globs[@]+"${globs[@]}"}; do
+    gl="${gl#"${gl%%[![:space:]]*}"}"; gl="${gl%"${gl##*[![:space:]]}"}"
+    [ -n "$gl" ] || continue
+    [[ "$gl" =~ ^[*/]+$ ]] && return 1
+    out="${out}${gl}"$'\n'
+  done
+  printf '%s' "$out"
+}
+
+# _wt_gate_allowed PATH — 0 when the operator's PUSH_GATE_ALLOW_NAMES (a
+# fleet.conf key, comma-separated globs over the repo-relative path; `*`
+# crosses `/`; case ignored, as _wt_high_risk_name ignores it) names PATH.
+# It lifts the high-risk NAME block only: PATH's content is read for tokens
+# like any other. The hook sets the list from the box's conf, not from a
+# variable the session sets.
+_wt_gate_allowed() {
+  local gl list
+  list="$(_wt_gate_allow_globs)" || return 1
+  while IFS= read -r gl; do
+    [ -n "$gl" ] || continue
+    # shellcheck disable=SC2053 # the glob is the point
+    [[ "${1,,}" == ${gl,,} ]] && return 0
+  done <<<"$list"
+  return 1
+}
+
+# _wt_shown_path PATH — PATH on one line: a newline or tab in a name is
+# written as \n or \t, so a hit stays one line.
+_wt_shown_path() { local p="${1//$'\n'/\\n}"; printf '%s' "${p//$'\t'/\\t}"; }
+
+# _wt_gate_fetch PATH URL NS — mirror URL's branches and tags into NS, in at
+# most WT_GATE_FETCH_TIMEOUT seconds (300).
+#
+# A timeout must take the fetch's whole process group with it: git hands the
+# transfer to a helper (git-remote-https, ssh), and with `timeout
+# --foreground` only git itself is signalled — the helper lives on, holding
+# the connection (#1006 r3). Without --foreground, timeout makes itself the
+# leader of a process group of its own (its pid is the group's id) and
+# signals the group; but it exits as soon as git does, so a helper that
+# ignores TERM outlives it, and timeout's own --kill-after never fires. So
+# once timeout returns, whatever is left in its group is sent TERM, given a
+# second, then KILL (#1006 r4). The trade-off: a group of its own is not the
+# terminal's, so a person's Ctrl-C at a terminal reaches git and the hook,
+# not the fetch. So the group is used whenever stderr is not a terminal — a
+# session, the engine — and --foreground only for a person at one, who can
+# Ctrl-C (and whose fetch is then git's alone to end).
+_wt_gate_fetch() {
+  local secs="${WT_GATE_FETCH_TIMEOUT:-300}" pid rc
+  [[ "$secs" =~ ^[1-9][0-9]{0,4}$ ]] || secs=300
+  local -a fetch=(git -C "$1" -c gc.auto=0 -c maintenance.auto=false
+    fetch -q --prune --no-tags --no-write-fetch-head --no-recurse-submodules
+    "$2" "+refs/heads/*:$3/heads/*" "+refs/tags/*:$3/tags/*")
+  if [ -t 2 ]; then
+    GIT_TERMINAL_PROMPT=0 timeout --foreground --kill-after=10 "$secs" "${fetch[@]}" </dev/null >/dev/null 2>&1
+    return
+  fi
+  GIT_TERMINAL_PROMPT=0 timeout "$secs" "${fetch[@]}" </dev/null >/dev/null 2>&1 &
+  pid=$!
+  wait "$pid"; rc=$?
+  if kill -0 -- "-$pid" 2>/dev/null; then
+    kill -TERM -- "-$pid" 2>/dev/null
+    sleep 1
+    kill -KILL -- "-$pid" 2>/dev/null
+  fi
+  return "$rc"
+}
+
+# _wt_gate_sweep PATH — the gate's refs outside its cache (a run before #1006
+# r2 kept per-run refs; one killed mid-run left them) go.
+_wt_gate_sweep() {
+  git -C "$1" for-each-ref --format='delete %(refname)' refs/crew-push-gate/ 2>/dev/null \
+    | grep -v '^delete refs/crew-push-gate/cache/' | git -C "$1" update-ref --stdin 2>/dev/null
+  return 0
+}
+
+_wt_push_gate_hits() {
+  local path="$1" url="$2" lref lsha rref up sha typ revs raw hits="" tagged f p ns_t ns_u="" shown shallow obj graft enc
+  local -a pushed=() refnames=()
+  local -a g=("${WT_SCAN_GIT[@]}" -C "$path" -c gc.auto=0 -c maintenance.auto=false)
+  shown="$(_wt_shown_url "$url")"
+  while read -r lref lsha rref _; do
+    [ -n "${lsha:-}" ] || continue
+    [[ "$lsha" =~ ^0+$ ]] && continue # a delete publishes nothing
+    pushed+=("$lsha"); refnames+=("$lref" "$rref")
+  done
+  [ "${#pushed[@]}" -gt 0 ] || return 1
+  _wt_gate_sweep "$path"
+  ns_t="refs/crew-push-gate/cache/t-$(printf '%s' "$url" | cksum | cut -d' ' -f1)"
+  revs="$(mktemp "${TMPDIR:-/tmp}/wt-push-gate.XXXXXX")" || { echo "unknown: no scratch file"; return 0; }
+  tagged="$(mktemp "${TMPDIR:-/tmp}/wt-push-gate.XXXXXX")" || { rm -f "$revs"; echo "unknown: no scratch file"; return 0; }
+  # What the target holds, and what the upstream holds.
+  _wt_gate_fetch "$path" "$url" "$ns_t" \
+    || hits="unknown: could not establish what $shown already holds (its fetch failed)"
+  up="$("${g[@]}" config --get crew.fork-upstream 2>/dev/null || true)"
+  if [ -z "$hits" ] && [[ "$up" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+    ns_u="refs/crew-push-gate/cache/up"
+    _wt_gate_fetch "$path" "https://github.com/$up.git" "$ns_u" \
+      || hits="unknown: could not establish what upstream $up already has (its fetch failed)"
+  fi
+  if [ -z "$hits" ]; then
+    printf '%s\n' "${pushed[@]}" >"$revs"
+    "${g[@]}" for-each-ref --format='^%(objectname)' "$ns_t/" ${ns_u:+"$ns_u/"} >>"$revs" 2>/dev/null
+    # A shallow clone's boundary hides its parents: what lies below it is unknown.
+    shallow="$("${g[@]}" rev-parse --git-path shallow 2>/dev/null)"
+    if [ -s "$shallow" ] && [ "$("${g[@]}" rev-list --stdin <"$revs" 2>/dev/null | grep -cFxf "$shallow")" -gt 0 ]; then
+      hits="unknown: could not establish what $shown already has below this shallow clone's boundary (git fetch --unshallow, then push again)"
+    fi
+    # A grafts file rewrites history as git walks it, for the push and for
+    # this read alike: what it hides cannot be told apart (#1006 r5).
+    graft="${GIT_GRAFT_FILE:-$("${g[@]}" rev-parse --git-path info/grafts 2>/dev/null)}"
+    case "$graft" in /*|"") ;; *) graft="$path/$graft" ;; esac
+    if [ -z "$hits" ] && [ -s "$graft" ]; then
+      hits="unknown: this repository has a grafts file, which changes what history a push walks (git replace --convert-graft-file, or remove it; then push again)"
+    fi
+  fi
+  if [ -z "$hits" ]; then
+    raw="$(_wt_secret_hits "$path" "revs:$revs")"
+    # A secret-shaped path is weighed by its content (read just above), not
+    # by its name: _wt_secret_hits' own path lines are dropped.
+    while IFS= read -r f; do
+      case "$f" in
+        ""|"secret-shaped path: "*) ;;
+        *) hits="${hits:+$hits$'\n'}$f" ;;
+      esac
+    done <<<"$raw"
+    # Every name the pushed commits add, as git stores it (-z: no quoting):
+    # one that is a secret by convention, with no token found in it, is
+    # asked about.
+    while IFS= read -r -d '' p; do
+      if [ -z "$p" ] || ! _wt_high_risk_name "$p" || _wt_gate_allowed "$p"; then continue; fi
+      grep -qxF -- "token-shaped content in: $p" <<<"$raw" && continue
+      hits="${hits:+$hits$'\n'}blocked: a file that is a secret by its name, with no token in it: $(_wt_shown_path "$p")"
+    done < <("${g[@]}" log --stdin --no-renames --diff-merges=combined --diff-filter=A --format= --name-only -z <"$revs" 2>/dev/null)
+    # The names a push publishes: its refs, every name a commit touches.
+    for f in "${refnames[@]}"; do
+      ! _wt_name_secret "$f" || { hits="${hits:+$hits$'\n'}token-shaped ref name"; break; }
+    done
+    while IFS= read -r -d '' f; do
+      [ -n "$f" ] && _wt_name_secret "$f" && { hits="${hits:+$hits$'\n'}token-shaped file name"; break; }
+    done < <("${g[@]}" log --stdin --no-renames --diff-merges=combined --format= --name-only -z <"$revs" 2>/dev/null)
+    # Who made every commit, and its message, are read as git stores them
+    # (_wt_secret_hits, _wt_tag_commit). A commit that declares a message
+    # encoding other than UTF-8 is blocked: its bytes are not what a reader
+    # of it sees, and not what this gate can match a token in (#1006 r5).
+    : >"$tagged"
+    while IFS= read -r sha; do
+      [ -n "$sha" ] || continue
+      enc="$("${g[@]}" cat-file commit "$sha" 2>/dev/null | LC_ALL=C sed -n '/^$/q; s/^encoding //p' | head -1)"
+      case "${enc,,}" in
+        ""|utf-8|utf8) ;;
+        *) hits="${hits:+$hits$'\n'}encoding: commit ${sha:0:12} declares its message in ${enc//[^A-Za-z0-9_.:-]/?}, not UTF-8" ;;
+      esac
+    done < <("${g[@]}" rev-list --stdin <"$revs" 2>/dev/null)
+    # Every annotated tag's whole object, down the chain.
+    for sha in "${pushed[@]}"; do
+      obj="$sha"
+      while typ="$("${g[@]}" cat-file -t "$obj" 2>/dev/null)" && [ "$typ" = tag ]; do
+        "${g[@]}" cat-file tag "$obj" 2>/dev/null | sed "s/^/tag ${obj:0:12}	/" >>"$tagged"
+        obj="$("${g[@]}" cat-file tag "$obj" 2>/dev/null | sed -n '1s/^object //p')"
+        [ -n "$obj" ] || break
+      done
+      [ -n "$typ" ] || hits="${hits:+$hits$'\n'}unknown: $sha is not in this repository"
+    done
+    while IFS= read -r f; do
+      [ -n "$f" ] && hits="${hits:+$hits$'\n'}token-shaped content in: $f"
+    done < <(_wt_scan_tagged "$tagged")
+    # Git LFS content goes up through git-lfs, which this gate cannot read.
+    # A merge is read as a combined diff (#1006 r5): only a line new to
+    # every parent counts (as many leading `+` as parents), so merging main
+    # in does not re-flag the pointers main already has.
+    while IFS= read -r f; do
+      [ -n "$f" ] && hits="${hits:+$hits$'\n'}lfs: a Git LFS pointer in $f"
+    done < <("${g[@]}" log --stdin --no-renames --diff-merges=combined --format= -p --text --no-textconv --no-color --no-ext-diff <"$revs" 2>/dev/null \
+      | LC_ALL=C awk '/^diff --(git|cc|combined) /{ h = 1; n = 1; next }
+             h && /^\+\+\+ /{ f = substr($0, 5); sub(/^b\//, "", f); next }
+             h && /^@@/{ h = 0; match($0, /^@+/); n = RLENGTH - 1; if (n < 1) n = 1
+                         p = ""; for (i = 0; i < n; i++) p = p "+"; next }
+             h { next }
+             substr($0, 1, n) == p && substr($0, n + 1) ~ /^version https:\/\/git-lfs\.github\.com\/spec\// { print f }' | sort -u)
+  fi
+  rm -f "$revs" "$tagged"
+  [ -n "$hits" ] || return 1
+  # A path in a hit can itself be the secret: such a line is said redacted.
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    if _wt_name_secret "${f#*: }"; then printf '%s\n' "${f%%:*}: (redacted: a token-shaped name)"; else printf '%s\n' "$f"; fi
+  done <<<"$hits" | sort -u
   return 0
 }
 

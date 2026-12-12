@@ -875,6 +875,53 @@ _session_resume_preamble() {
   esac
 }
 
+# _session_push_gate_env — sets _SESSION_GATE_ENV, the environment that puts
+# every git a session runs on crew's hooks (#1006): a core.hooksPath given as
+# GIT_CONFIG_COUNT/KEY/VALUE, which outranks every config file (a repo's own
+# hooksPath included — push-gate.sh chains to it) and reaches any git binary
+# the session calls. The pre-push hook is the secrets gate. Appended after any
+# GIT_CONFIG_* entries the engine itself was given, never over them.
+#
+# The hooks directory is laid down or VERIFIED first (push-gate.sh --install:
+# read-only, exactly the gate's links). rc 0 sound · 2 it had been changed (a
+# hook installer in an earlier session, or a hand): repaired, and what was
+# found is in _SESSION_GATE_REPORT · 1 it could not be laid down. On anything
+# but 0 the caller refuses the session: it never launches one whose pushes
+# could go out unread, and a change to the gate is a thing to look at.
+# The gate ships beside the engine's lib/ (bin/ in an install, shared/bin/ in
+# a checkout); found from this file, so a session never asks PATH for it.
+# Resolved once: a copy of this file sourced from elsewhere (the suite's
+# mutants) keeps the engine's gate.
+[ -x "${_SESSION_GATE_SCRIPT:-}" ] \
+  || _SESSION_GATE_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../bin" 2>/dev/null && pwd -P)/push-gate.sh"
+push_gate_dir() { printf '%s\n' "$DUTY_DIR/.push-gate/hooks"; }
+_session_push_gate_env() {
+  local dir n="${GIT_CONFIG_COUNT:-0}" rc=0
+  _SESSION_GATE_ENV=()
+  _SESSION_GATE_REPORT=""
+  dir="$(push_gate_dir)"
+  [ -x "$_SESSION_GATE_SCRIPT" ] || { _SESSION_GATE_REPORT="no gate script at $_SESSION_GATE_SCRIPT"; return 1; }
+  _SESSION_GATE_REPORT="$(bash "$_SESSION_GATE_SCRIPT" --install "$dir" 2>&1)" || rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
+  [[ "$n" =~ ^[0-9]+$ ]] || n=0
+  _SESSION_GATE_ENV=("GIT_CONFIG_COUNT=$((n + 1))" "GIT_CONFIG_KEY_$n=core.hooksPath" "GIT_CONFIG_VALUE_$n=$dir")
+}
+
+# push_gate_tick_check — every duty tick verifies the gate's hooks before any
+# session, and says once, loudly, when they had been changed or are missing.
+push_gate_tick_check() {
+  local rc=0
+  _session_push_gate_env || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    2) warn "push gate: ${_SESSION_GATE_REPORT:-its hooks had been changed} (#1006)"
+       alert "🚨 $(hostname): crew's push gate hooks had been changed — ${_SESSION_GATE_REPORT:-?}" ;;
+    *) warn "push gate: its hooks could not be laid down — ${_SESSION_GATE_REPORT:-?}; no session runs until they are (#1006)"
+       alert "🚨 $(hostname): crew's push gate hooks could not be laid down — no session runs: ${_SESSION_GATE_REPORT:-?}" ;;
+  esac
+  return "$rc"
+}
+
 # run_session KIND KEY DIR TIMEOUT PROMPT — the only way a duty launches the
 # box CLI. Adds what every hand-rolled variant lacked somewhere: a timeout (a
 # hung session used to hold the flock forever, invisibly), captured exit
@@ -893,6 +940,14 @@ run_session() {
   # before, resolve what it is bought with (#469).
   _session_cli_cmd "$kind"
   _session_structured_cmd
+  if ! _session_push_gate_env; then
+    warn "session $kind $key not launched: crew's push gate hooks were not sound — ${_SESSION_GATE_REPORT:-?} (#1006)"
+    alert "🚨 $(hostname): $kind session not launched — crew's push gate hooks were not sound: ${_SESSION_GATE_REPORT:-?}"
+    log "SESSION SKIP kind=$kind key=$key reason=push-gate"
+    RUN_SESSION_RC=75
+    RUN_SESSION_LOG=""
+    return 0
+  fi
   # D4 — THE RESUME DECISION LIVES HERE, NOT IN THE DUTY LANES. Everything it
   # needs is already an argument to this function: `kind`, `key` and `dir`. So
   # every lane — build, review, triage, mention, hygiene, attention — gets both
@@ -971,7 +1026,7 @@ $prompt"
   # diagnostics remain on that prose surface. The restored result is appended
   # after the CLI exits, so neither accounting nor diagnostics erase the other.
   ( cd "$dir" && _session_oom_arm && env -u DUTY_LOCKED -u NOTIFY_LOCKED -u DUTY_SNAPSHOT \
-      DUTY_SESSION_STAMP="$session_stamp" \
+      DUTY_SESSION_STAMP="$session_stamp" "${_SESSION_GATE_ENV[@]}" \
       timeout -k "$OPERATING_LIMIT_SESSION_KILL_GRACE_SECONDS" "$tmo" \
         "${_SESSION_CLI_CMD[@]}" "$prompt" ) </dev/null >"$cli_log" 2>&"$cli_stderr_fd" &
   _SESSION_DISPATCH_PID=$!

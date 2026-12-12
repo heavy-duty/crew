@@ -29,8 +29,16 @@ SUITES=(common common/logging common/operating-limits common/conf common/checkou
         triage builder review hygiene reaper release model-prices conf cli-lifecycle cli-reset cli-store cli-fleets cli-world box-entry service drill drill-provision drill-creds drill-backup vitals boot-gate host-tick host-sched
         credentials pool engine harness
         rehearsal-legs rehearsal-notify host-engine drill-install builder-flow cli-host install-manifest bus cli-backup cli-disk
-        maintain services mechanic-service)
+        maintain services mechanic-service push-gate)
 PASS=0 FAIL=0
+
+# A suite runs the same inside a session as in CI (#1006): a session's
+# GIT_CONFIG_* (crew's push gate hooks) never reaches the fixtures' git.
+# A suite whose DUTY_DIR saw run_session holds the gate's read-only hooks
+# directory, which is why the suites' traps `chmod -R u+w` before `rm -rf`.
+unset GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
+while IFS= read -r _lib_gitvar; do unset "$_lib_gitvar"; done < <(compgen -e | grep -E '^GIT_CONFIG_(KEY|VALUE)_[0-9]+$')
+unset _lib_gitvar
 
 t() {  # t <name> <expected> <actual>
   if [ "$2" = "$3" ]; then

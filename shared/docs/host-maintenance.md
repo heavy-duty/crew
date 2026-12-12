@@ -436,6 +436,102 @@ or the floor's **Credentials** overlay, which runs the same shell
   already stopped cannot be read, and the reset says the checkpoint's
   credentials came back.
 
+## A session's pushes — the secrets gate (#1006)
+
+Every session a member runs carries crew's git hooks: `run_session` sets
+`core.hooksPath` through `GIT_CONFIG_COUNT`/`KEY`/`VALUE`, which outranks
+every config file and reaches any `git` binary the session calls, to
+`~/duty/.push-gate/hooks`. That directory and its files are read-only (0555)
+plain files, never links, each calling `bin/push-gate.sh`. Every other hook
+chains to the repository's own (its `core.hooksPath`, husky's say, or
+`.git/hooks`).
+
+- **Verified before every session and every duty tick.** A hook installer
+  run inside a session (lefthook, `git lfs install`, simple-git-hooks, husky
+  v4) writes into the hooks path and is refused there: its install fails
+  inside a session, by design. Anything that changed the
+  directory anyway is moved aside to `~/duty/.push-gate/displaced/<time>/`,
+  kept and reported, and the hooks are laid down again. The tick warns and
+  alerts. A session that finds the change is not launched (`SESSION SKIP …
+  reason=push-gate`, `RUN_SESSION_RC=75`, alerted); the next one runs.
+- **What a push is read for.** Before git sends anything, the pre-push hook
+  reads every commit of every pushed ref that the target does not already
+  hold, not only the tip: every added line against the `wip/` gate's token
+  shapes (#993), and beside the diff the ref names, every commit's author,
+  committer and message, every file name a commit touches, and each
+  annotated tag's whole object down a chain of tags. A Git LFS pointer is
+  blocked: git-lfs uploads its content outside the gate.
+- **Content decides, not names.** A token in content refuses the push as a
+  secret. A secret-shaped path (`.npmrc`, `*credentials*.sh`, a `*.pem`
+  certificate) whose content holds no token passes, except the names that
+  are a secret by convention, whose secret often has no token shape (a
+  database password, a DER key): every `.env*` but `.env.example`,
+  `.env.sample` and `.env.template`, as a file or as any directory on the
+  path (`.env.d/app.conf`); `.netrc`, `.pgpass`, `.pypirc`,
+  `.git-credentials`, `credentials.json`, `.kube/config`; `id_rsa`,
+  `id_dsa`, `id_ecdsa`, `id_ed25519`, `*.key`, `*.p8`, `*.ppk`, `*.p12`,
+  `*.pfx`, `*.jks`, `*.keystore`, `*.kdbx`. Those are `PUSH BLOCKED`, asking
+  the session to confirm the file holds none. Names are read as git stores
+  them, never as it quotes them, and binary content byte for byte. In a
+  ref or file name the `sk-` shape needs a real key's length and mix, so
+  `fix/sk-learn-compatibility-pin` passes; a refused ref name is fixed by
+  pushing under another name.
+- **What counts as already published.** The target's branches and tags, and
+  the upstream's (`crew.fork-upstream`, fetched from
+  `https://github.com/<owner>/<name>`, which a session's own
+  `url.<base>.insteadOf` could still redirect), fetched fresh before every
+  push into the gate's cache (`refs/crew-push-gate/cache/`, `--prune`, kept
+  so the next push fetches only what is new; never published: a push of it,
+  as source or target, `--mirror` included, is blocked). A fetch gets five
+  minutes; outside a terminal it runs in a process group of its own, so a
+  timeout kills its remote helper too. Everything reachable from them is
+  subtracted, so upstream history is never read as the builder's. Local
+  `refs/remotes/*` are never trusted. When that cannot be established (a
+  fetch fails, or the commits to read reach a shallow clone's boundary) the
+  push is refused as unknown, with advice that says so, never as a secret.
+- **On a hit.** The push is refused, the tree and commits stay, and the
+  session is told the path, never the secret. A `PUSH REFUSED check=…` line
+  lands in `duty.log` (a name that is itself token-shaped is redacted), and
+  the sentinel opens a `push-refused` finding (needs a human) that stays open
+  until it is dismissed in Needs you; a refusal after that opens it again.
+  Anything else that stops a push (a high-risk name with no token, LFS,
+  unknown, the gate's own refs, a future check) is a `PUSH BLOCKED` line and
+  opens no finding.
+- **More checks.** The pre-push hook runs `PRE_PUSH_CHECKS` in order, each in
+  its own subshell: rc 0 passes, any other rc stops the push as `PUSH
+  BLOCKED`; stdout is why, then advice. Only the secrets check refuses as a
+  secret.
+- **The allow list is the operator's.** There is none in the repository,
+  since a session could write one. A high-risk name that is not a secret
+  (`.env.development`, `locales/*.key`) is let through by
+  `PUSH_GATE_ALLOW_NAMES` in the fleet's `fleet.conf`: comma-separated globs
+  over the repo-relative path (`*` crosses `/`, case ignored; a glob that
+  matches every path, `*` or `**`, makes the gate ignore the whole list and
+  say so). It lifts the name block only; the content is still read. The
+  gate reads it from the box's conf, not from a variable the session sets;
+  the conf's location follows `DUTY_DIR`/`HOME`, which a session can change
+  (unenforceable, see #1024). The BLOCKED message names the key.
+  A false refusal on content is fixed in the shared rules.
+- **A session's git config changes nothing the gate reads.** Every scan pins
+  the config that changes what log and diff print (`log.showRoot`, diff
+  prefixes, `diff.relative`, colour, output encoding, mailmap, …) and reads
+  through no replace ref, since a push sends the real objects. A repository
+  with a grafts file is blocked as unknown. Commits are read as git stores
+  them (every header, ident and the message), and one that declares a
+  message encoding other than UTF-8 is blocked. A merge's names and LFS
+  pointers count only where they differ from every parent.
+- **A local bare remote loses its receive-side hooks.** A push to a
+  repository on the box's own disk runs its `pre-receive`, `update` and
+  `post-receive` from the gate's directory too, which has none.
+- **What it does not stop.** The session has a shell, runs as the user that
+  owns the hooks and the script, and holds its own GitHub token. `git push
+  --no-verify`, `git -c core.hooksPath=…`, unsetting the environment, a
+  `chmod`, an edit to the engine, `gh api` (the git data and contents
+  endpoints), a comment, a gist, or any other network call get around it,
+  and it can write or erase `duty.log` lines. The gate stops the accident, a
+  hook installer and a plain `git push`. Moving every push to the host
+  (crew#1024) is the enforcement.
+
 ## The credential pool — set once, carried by the system (#774)
 
 `crew login` sets one member's credential. The **pool** sets a credential once

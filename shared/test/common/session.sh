@@ -11,7 +11,7 @@ HERE="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=shared/test/lib.sh
 source "$HERE/lib.sh"
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+trap 'chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT
 unset CREW_CONFIG_DIR CREW_EXPECT_OPERATOR_CONFIG
 export XDG_CONFIG_HOME="$TMP/xdg-empty"
 mkdir -p "$XDG_CONFIG_HOME"

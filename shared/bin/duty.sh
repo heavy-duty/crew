@@ -116,6 +116,8 @@ DUTY_TICK_ID="$(date -u '+%Y%m%dT%H%M%SZ')-$$"
 # moment ago by this one" (#478).
 session_reconcile_orphans
 reclaim_detached_review_worktrees
+# The push gate's hooks (#1006): verified, and repaired, before any session.
+push_gate_tick_check || true
 
 # --- Once-per-boot sanity gate. The kernel boot id changes on every reboot;
 # the first tick after a restart probes auth and disk and prunes worktrees

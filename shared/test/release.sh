@@ -475,7 +475,7 @@ t past-the-cap-the-next-tick-buys-nothing 0 "$(sessions)"
 rel_reset
 printf 'r\n' >"$ORIGIN/apps/site/r.txt"; gq add -A; gq commit -q -m "feat(site): r (#9)"
 OUT="$(SIM_REFUSE=1 GH_PRS="" RELEASE_QUIET_S=0 RELEASE_TRACKS="$SITE_TRACK" rel_run)"
-t a-refused-session-is-said-as-the-lanes 1 "$(grep -c 'release: acme/site — the session was refused by its lane (budget or breaker); not a try, the cut waits for the lane' <<<"$OUT")"
+t a-refused-session-is-said-as-the-lanes 1 "$(grep -c 'release: acme/site — the session was refused by its lane (budget, breaker or push gate); not a try, the cut waits for the lane' <<<"$OUT")"
 t a-refused-session-is-not-a-try 0 "$(find "$DUTY_DIR" -maxdepth 1 -name '.release-tried-*' | wc -l | tr -d ' ')"
 OUT="$(SIM_REFUSE=1 GH_PRS="" RELEASE_QUIET_S=0 RELEASE_TRACKS="$SITE_TRACK" rel_run)"
 OUT="$(SIM_REFUSE=1 GH_PRS="" RELEASE_QUIET_S=0 RELEASE_TRACKS="$SITE_TRACK" rel_run)"

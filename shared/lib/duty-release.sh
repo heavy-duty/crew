@@ -532,12 +532,12 @@ _release_gate() {
 # tick cuts it again until RELEASE_MAX_TRIES.
 _release_after() {
   local slug="$1" repo="$2" path="$3" branch="$4" head="$5" track_id="$6" num tried tried_n=0
-  # A session the lane REFUSED — its budget spent, its terminal breaker tripped
-  # — never ran (run_session returns with RUN_SESSION_RC=75), so it is not a
+  # A session the lane REFUSED — its budget spent, its terminal breaker
+  # tripped, or crew's push gate hooks not sound (#1006) — never ran (run_session returns with RUN_SESSION_RC=75), so it is not a
   # try: counting it would refuse the track after two quiet refusals and lose
   # the cut until another merge lands. The lane's own veto says why, once.
   if [ "${RUN_SESSION_RC:-1}" = 75 ]; then
-    log "release: $repo — the session was refused by its lane (budget or breaker); not a try, the cut waits for the lane"
+    log "release: $repo — the session was refused by its lane (budget, breaker or push gate); not a try, the cut waits for the lane"
     return 1
   fi
   num="$(_release_open_prs_json "$repo" \
