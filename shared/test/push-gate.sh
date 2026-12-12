@@ -107,6 +107,35 @@ t tampered-gate-restored "ok 555" "$(pg_hook_ok pre-push) $(stat -c %a "$PG_HOOK
 t tampered-gate-no-stranger 16 "$(find "$PG_HOOKS" -mindepth 1 | wc -l)"
 pg_out="$(run_session build fixture/after "$PG_SW" 10 prompt)"
 t after-repair-session-runs 1 "$(grep -c 'SESSION START kind=build key=fixture/after' <<<"$pg_out")"
+# Odd names are moved aside whole, and nothing else with them.
+chmod u+w "$PG_HOOKS"; : >"$PG_HOOKS/my hook"; : >"$PG_HOOKS/*"; chmod 0555 "$PG_HOOKS"
+PG_REP="$(bash "$PG_GATE" --install "$PG_HOOKS")"; rc=$?
+t odd-names-repaired 2 "$rc"
+PG_ASIDE2="$(dirname "$(find "$DUTY_DIR/.push-gate/displaced" -name 'my hook' | head -1)")"
+t odd-names-moved-whole "2 yes yes" "$(find "$PG_ASIDE2" -mindepth 1 | wc -l) $([ -e "$PG_ASIDE2/my hook" ] && echo yes) $([ -e "$PG_ASIDE2/*" ] && echo yes)"
+t odd-names-gate-whole "16 555" "$(find "$PG_HOOKS" -mindepth 1 | wc -l) $(stat -c %a "$PG_HOOKS")"
+t odd-names-said 1 "$(grep -cF 'my\ hook' <<<"$PG_REP")"
+# A repair that fails part-way still leaves the directory read-only.
+chmod u+w "$PG_HOOKS"; : >"$PG_HOOKS/stray"; chmod 0555 "$PG_HOOKS"
+mv "$DUTY_DIR/.push-gate/displaced" "$TMP/displaced.keep"; : >"$DUTY_DIR/.push-gate/displaced"
+bash "$PG_GATE" --install "$PG_HOOKS" >/dev/null; rc=$?
+t failed-repair-says-so 1 "$rc"
+t failed-repair-stays-read-only 555 "$(stat -c %a "$PG_HOOKS")"
+rm -f "$DUTY_DIR/.push-gate/displaced"; mv "$TMP/displaced.keep" "$DUTY_DIR/.push-gate/displaced"
+bash "$PG_GATE" --install "$PG_HOOKS" >/dev/null
+# Empty set-asides go at the next install; full ones stay.
+mkdir -p "$DUTY_DIR/.push-gate/displaced/empty-one"
+bash "$PG_GATE" --install "$PG_HOOKS" >/dev/null
+t empty-displaced-removed no "$([ -e "$DUTY_DIR/.push-gate/displaced/empty-one" ] && echo yes || echo no)"
+t full-displaced-kept yes "$([ -e "$PG_ASIDE2/my hook" ] && echo yes || echo no)"
+# The install sweeps the gate's stale refs in the box's main clones.
+git init -q "$DUTY_DIR/work/r"; git -C "$DUTY_DIR/work/r" commit -q --allow-empty -m x
+git -C "$DUTY_DIR/work/r" update-ref refs/crew-push-gate/99-1/t/heads/x HEAD
+git -C "$DUTY_DIR/work/r" update-ref refs/crew-push-gate/cache/up/heads/main HEAD
+bash "$PG_GATE" --install "$PG_HOOKS" >/dev/null
+t install-sweeps-stale-gate-refs "refs/crew-push-gate/cache/up/heads/main" "$(git -C "$DUTY_DIR/work/r" for-each-ref --format='%(refname)' refs/crew-push-gate/)"
+t fetch-dies-with-its-hook 1 "$(grep -c 'timeout --foreground 300 git' "$SHARED/lib/duty-builder.sh")"
+t release-names-the-push-gate 1 "$(grep -c 'refused by its lane (budget, breaker or push gate)' "$SHARED/lib/duty-release.sh")"
 # The duty tick verifies too, and says so.
 chmod u+w "$PG_HOOKS"; rm -f "$PG_HOOKS/commit-msg"; chmod 0555 "$PG_HOOKS"
 : >"$PG_ALERTS"
@@ -163,7 +192,31 @@ pg_push "$R" -u fork build/1-clean
 t clean-push-goes 0 "$PG_RC"
 t clean-push-lands yes "$(pg_has "$R.git" build/1-clean)"
 t clean-push-records-nothing 0 "$(pg_lines 'PUSH REFUSED')"
-t clean-push-leaves-no-private-refs 0 "$(git -C "$R" for-each-ref refs/crew-push-gate/ | wc -l)"
+t clean-push-keeps-only-its-cache 0 "$(git -C "$R" for-each-ref --format='%(refname)' refs/crew-push-gate/ | grep -cv '^refs/crew-push-gate/cache/')"
+t clean-push-caches-the-target yes "$([ "$(git -C "$R" for-each-ref refs/crew-push-gate/cache/ | wc -l)" -gt 0 ] && echo yes || echo no)"
+# Stale refs outside the cache (a hook killed mid-run) are swept at the next push.
+git -C "$R" update-ref refs/crew-push-gate/123-4/t/heads/x HEAD
+pg_commit "$R" more.sh more
+pg_push "$R" fork build/1-clean
+t stale-gate-refs-swept-at-push 0 "$(git -C "$R" for-each-ref refs/crew-push-gate/123-4/ | wc -l)"
+# The cache mirrors the remote: a branch deleted there leaves it.
+git -C "$R.git" update-ref -d refs/heads/build/1-clean
+pg_push "$R" fork HEAD:refs/heads/third
+t cache-prunes-what-the-remote-dropped 0 "$(git -C "$R" for-each-ref --format='%(refname)' refs/crew-push-gate/cache/ | grep -c '/heads/build/1-clean$')"
+# The gate's own namespace is never published: a --mirror is blocked.
+git init -q --bare "$TMP/mirror.git"
+pg_push "$R" --mirror "$TMP/mirror.git"
+t mirror-blocked 1 "$PG_RC"
+t mirror-says-its-own-refs 1 "$(grep -c 'push BLOCKED by check_own_refs — this push would publish the push gate' <<<"$PG_ERR")"
+t mirror-nothing-pushed 0 "$(git -C "$TMP/mirror.git" for-each-ref | wc -l)"
+# Paths and names that only look like secrets: content decides.
+pg_commit "$R" .npmrc 'engine-strict=true'
+mkdir -p "$R/scripts"; pg_commit "$R" scripts/credentials-check.sh 'echo checking' 'add check'
+mkdir -p "$R/fixtures"; pg_commit "$R" fixtures/test.key 'not a key at all' 'add fixture'
+pg_commit "$R" .env.test 'A=1' 'test env'
+pg_push "$R" fork HEAD:refs/heads/fix/sk-learn-compatibility-pin
+t secret-shaped-paths-with-clean-content-go 0 "$PG_RC"
+t sk-like-branch-name-goes yes "$(pg_has "$R.git" fix/sk-learn-compatibility-pin)"
 
 # --- a token anywhere in the unpushed history is refused ------------------------
 R="$(pg_repo history)"
@@ -233,6 +286,13 @@ t ref-name-refused 1 "$PG_RC"
 t ref-name-never-printed 0 "$(grep -cF "$PG_TOKEN" <<<"$PG_ERR")"
 t ref-name-redacted-in-the-record 0 "$(grep -cF "$PG_TOKEN" "$DUTY_DIR/duty.log")"
 t ref-name-record-says-redacted 1 "$(grep -c 'refs=(redacted): ' "$DUTY_DIR/duty.log")"
+t ref-name-advice-renames 1 "$(grep -c 'push under another name' <<<"$PG_ERR")"
+t ref-name-advice-no-rewrite 0 "$(grep -c 'rewrite' <<<"$PG_ERR")"
+# A real key of the sk- shape in a branch name is still one.
+PG_SK="sk""-proj-$(pg_rand 20)Ab1$(pg_rand 20)"
+pg_push "$R" fork "build/3-names:refs/heads/fix/$PG_SK"
+t sk-key-branch-name-refused 1 "$PG_RC"
+t sk-key-branch-name-is-a-secret 1 "$(grep -c 'push REFUSED by check_secrets — token-shaped ref name' <<<"$PG_ERR")"
 R="$(pg_repo fname)"
 git -C "$R" checkout -qb build/3-fname
 pg_commit "$R" "k-$PG_TOKEN.txt" fine 'add a file'
@@ -248,7 +308,7 @@ git -C "$R" checkout -qb build/3-dname
 mkdir -p "$R/d-$PG_TOKEN"; pg_commit "$R" "d-$PG_TOKEN/.env.local" A=1 'add env'
 pg_push "$R" fork build/3-dname
 t path-hit-refused 1 "$PG_RC"
-t path-hit-redacted 1 "$(grep -c 'secret-shaped path: (redacted: a token-shaped name)' <<<"$PG_ERR")"
+t path-hit-redacted 1 "$(grep -c 'blocked: (redacted: a token-shaped name)' <<<"$PG_ERR")"
 t path-hit-never-printed 0 "$(grep -cF "$PG_TOKEN" <<<"$PG_ERR")"
 R="$(pg_repo author)"
 git -C "$R" checkout -qb build/3-author
@@ -295,9 +355,21 @@ R="$(pg_repo envfile)"
 git -C "$R" checkout -qb build/5-env
 pg_commit "$R" .env.local A=1
 git -C "$R" rm -q .env.local; git -C "$R" commit -qm 'drop env'
+PG_BEFORE="$(pg_lines 'PUSH REFUSED')"
 pg_push "$R" fork build/5-env
-t env-file-in-history-refused 1 "$PG_RC"
-t env-file-named 1 "$(grep -c 'secret-shaped path: .env.local' <<<"$PG_ERR")"
+t env-file-no-token-blocked 1 "$PG_RC"
+t env-file-no-token-says-so 1 "$(grep -c 'push BLOCKED by check_secrets — blocked: a file that is a secret by its name, with no token in it: .env.local' <<<"$PG_ERR")"
+t env-file-no-token-advice 1 "$(grep -c 'confirm it holds none' <<<"$PG_ERR")"
+t env-file-no-token-not-a-secret "$PG_BEFORE" "$(pg_lines 'PUSH REFUSED')"
+R="$(pg_repo dotenv)"
+git -C "$R" checkout -qb build/5-dotenv
+pg_commit "$R" .env 'A=1'
+pg_push "$R" fork build/5-dotenv
+t dotenv-no-token-blocked 1 "$(grep -c 'push BLOCKED by check_secrets — blocked: .*: .env$' <<<"$PG_ERR")"
+pg_commit "$R" .env "GH=$PG_TOKEN"
+pg_push "$R" fork build/5-dotenv
+t dotenv-token-refused 1 "$(grep -c 'push REFUSED by check_secrets — token-shaped content in: .env' <<<"$PG_ERR")"
+t dotenv-token-recorded-as-secret 1 "$(grep -c 'PUSH REFUSED check=check_secrets .*refs=refs/heads/build/5-dotenv: token-shaped content in: .env' "$DUTY_DIR/duty.log")"
 R="$(pg_repo envexample)"
 git -C "$R" checkout -qb build/5-example
 pg_commit "$R" .env.example A=
@@ -348,7 +420,7 @@ pg_commit "$TMP/tip" mine.txt mine
 pg_push "$TMP/tip" fork build/7-tip
 t target-tip-not-local-subtracted 0 "$PG_RC"
 t target-tip-not-local-lands yes "$(pg_has "$TMP/tipfork.git" build/7-tip)"
-t target-tip-private-refs-gone 0 "$(git -C "$TMP/tip" for-each-ref refs/crew-push-gate/ | wc -l)"
+t target-tip-only-cache-refs 0 "$(git -C "$TMP/tip" for-each-ref --format='%(refname)' refs/crew-push-gate/ | grep -cv '^refs/crew-push-gate/cache/')"
 # To a fork that has none of it, the upstream's tips are what subtract it.
 git init -q --bare "$TMP/tipfork2.git"
 git -C "$TMP/tip" remote add fork2 "$TMP/tipfork2.git"
@@ -413,7 +485,7 @@ t chain-local-hookspath-pre-commit-ran ran "$(cat "$TMP/pre-commit.ran" 2>/dev/n
 mkdir -p "$TMP/eng/bin"; ln -s "$SHARED/lib" "$TMP/eng/lib"
 awk '/^PRE_PUSH_CHECKS=/{
        print "check_exits() { exit 0; }"
-       print "check_ready() { echo \"PR #7 is ready for review: no push onto it\"; echo \"Convert it to draft first.\"; return 1; }"
+       print "check_ready() { echo \"PR #7 is ready for review: no push onto it\"; echo \"Convert it to draft first.\"; return 3; }"
        print "PRE_PUSH_CHECKS=(check_secrets check_exits check_ready)"; next }
      { print }' "$SHARED/bin/push-gate.sh" >"$TMP/eng/bin/push-gate.sh"
 chmod +x "$TMP/eng/bin/push-gate.sh"
@@ -424,10 +496,10 @@ PG_BEFORE="$(pg_lines 'PUSH REFUSED')"
 PG_RC=0; PG_ERR="$(cd "$R" && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0="$TMP/eng-hooks" git push fork build/10-ready 2>&1 >/dev/null)" || PG_RC=$?
 t second-check-refuses 1 "$PG_RC"
 t second-check-nothing-pushed no "$(pg_has "$R.git" build/10-ready)"
-t second-check-says-why 1 "$(grep -c 'REFUSED by check_ready — PR #7 is ready for review' <<<"$PG_ERR")"
+t second-check-says-why 1 "$(grep -c 'push BLOCKED by check_ready — PR #7 is ready for review' <<<"$PG_ERR")"
 t second-check-advice 1 "$(grep -c '^  Convert it to draft first.$' <<<"$PG_ERR")"
 t second-check-blocked-line 1 "$(grep -c 'PUSH BLOCKED check=check_ready ' "$DUTY_DIR/duty.log")"
-t second-check-no-secrets-line "$PG_BEFORE" "$(pg_lines 'PUSH REFUSED')"
+t second-check-rc3-is-no-secret "$PG_BEFORE" "$(pg_lines 'PUSH REFUSED')"
 
 # --- the sentinel raises it, from the real line, through the real ingestion -------
 PG_FLEET="$TMP/fleet"; mkdir -p "$PG_FLEET/store" "$TMP/state/sentinel"

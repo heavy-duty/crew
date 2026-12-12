@@ -1351,18 +1351,33 @@ _wt_secret_hits() {
 # WHAT IT READS is everything the push would publish: every commit of every
 # ref pushed that the TARGET does not already hold — not only the tip, so a
 # token committed and then deleted in a later commit is still found — with
-# the same two halves and placeholder rules as above, and beside them what a
-# push carries that is not a diff: the ref names, every commit's author and
+# the same content half and placeholder rules as above, and beside them what
+# a push carries that is not a diff: the ref names, every commit's author and
 # committer and message, every name a commit touches, and each annotated
-# tag's whole object, down a chain of tags. A Git LFS pointer is refused too:
+# tag's whole object, down a chain of tags. A Git LFS pointer is blocked too:
 # git-lfs uploads its content on its own, out of this gate's sight.
 #
+# CONTENT DECIDES, NOT NAMES (#1006 r2). A token in content is a secret. A
+# secret-SHAPED PATH alone is not: `.npmrc`, `scripts/credentials-check.sh`
+# and key fixtures are everyday files in a repository. Its content is read
+# like any other; holding no token it passes, except the few names that are
+# nothing but a secret by convention (.env, .env.local, .env.production,
+# id_rsa, id_ed25519, *.p12, *.pfx, credentials.json), which are BLOCKED —
+# asked about, not taken for a secret. A ref or file name is weighed by
+# _wt_name_secret: the `sk-` shape there needs a real key's length and mix,
+# so `fix/sk-learn-compatibility-pin` is a branch, not a key.
+#
 # WHAT IT TRUSTS as already published is only what a remote holds, fetched
-# fresh into a private ref namespace for this one run (and deleted after):
+# fresh before every read into the gate's own ref namespace
+# (refs/crew-push-gate/cache/: `t-<key>` per target URL, `up` for the
+# upstream; --prune, so it mirrors the remote exactly after every fetch, and
+# it keeps the objects referenced so the next push fetches only what is new):
 # the push target's own branches and tags (git hands the hook its URL), and
-# the upstream the engine recorded (`crew.fork-upstream`), fetched only from
-# https://github.com/<owner>/<name>, so pointing it at a local repository that
-# holds the secret exempts nothing. Everything reachable from those tips is
+# the upstream the engine recorded (`crew.fork-upstream`), fetched from
+# https://github.com/<owner>/<name> — owner and name start alphanumeric, so
+# `../evil` is never asked. (A `url.<base>.insteadOf` in the session's own
+# git config can still point that URL elsewhere: same-user config, out of the
+# gate's reach, like --no-verify.) Everything reachable from those tips is
 # subtracted, so upstream history a clone never had is never read as the
 # builder's. Local refs/remotes/* are never trusted: a session can write one
 # onto any commit. When what a remote holds cannot be established — a fetch
@@ -1371,12 +1386,53 @@ _wt_secret_hits() {
 #
 # _wt_push_gate_hits PATH URL — stdin is the pre-push hook's own lines
 # (`<local ref> <local sha> <remote ref> <remote sha>`). Prints one line per
-# hit, never the secret: a secret hit as _wt_secret_hits says it, or
-# `unknown: …` (what the remote holds could not be established) or `lfs: …`.
-# rc 0 hits (said) · 1 clean, or nothing pushed.
+# hit, never the secret: a secret hit (`token-shaped …`), or `blocked: …` (a
+# high-risk file with no token in it), `unknown: …` (what the remote holds
+# could not be established) or `lfs: …`. rc 0 hits (said) · 1 clean, or
+# nothing pushed.
 _wt_shown_url() { sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@#\1#' <<<"$1"; }
+
+# _wt_name_secret NAME — 0 when a ref or file NAME holds a token. As
+# _wt_line_secret, except the `sk-` shape, which reads like words in a name:
+# there it needs a 32-character body with a digit, an upper- and a lower-case
+# letter, as every real key of that shape has.
+_wt_name_secret() {
+  local m body
+  while IFS= read -r m; do
+    [ -n "$m" ] || continue
+    if [[ "$m" =~ ^[^A-Za-z0-9_-]?sk-([A-Za-z0-9_-]+)$ ]]; then
+      body="${BASH_REMATCH[1]}"
+      if [ "${#body}" -lt 32 ] || ! [[ "$body" =~ [0-9] ]] || ! [[ "$body" =~ [A-Z] ]] || ! [[ "$body" =~ [a-z] ]]; then continue; fi
+    fi
+    _wt_token_fake "$m" || return 0
+  done < <(LC_ALL=C grep -oaE -- "$WT_TOKEN_RE" <<<"$1")
+  return 1
+}
+
+# _wt_high_risk_name PATH — 0 for the names that are a secret by convention.
+_wt_high_risk_name() {
+  local b="${1##*/}"; b="${b,,}"
+  case "$b" in .env|.env.local|.env.production|id_rsa|id_ed25519|*.p12|*.pfx|credentials.json) return 0 ;; esac
+  return 1
+}
+
+# _wt_gate_fetch PATH URL NS — mirror URL's branches and tags into NS.
+_wt_gate_fetch() {
+  GIT_TERMINAL_PROMPT=0 timeout --foreground 300 git -C "$1" -c gc.auto=0 -c maintenance.auto=false \
+    fetch -q --prune --no-tags --no-write-fetch-head --no-recurse-submodules \
+    "$2" "+refs/heads/*:$3/heads/*" "+refs/tags/*:$3/tags/*" </dev/null >/dev/null 2>&1
+}
+
+# _wt_gate_sweep PATH — the gate's refs outside its cache (a run before #1006
+# r2 kept per-run refs; one killed mid-run left them) go.
+_wt_gate_sweep() {
+  git -C "$1" for-each-ref --format='delete %(refname)' refs/crew-push-gate/ 2>/dev/null \
+    | grep -v '^delete refs/crew-push-gate/cache/' | git -C "$1" update-ref --stdin 2>/dev/null
+  return 0
+}
+
 _wt_push_gate_hits() {
-  local path="$1" url="$2" lref lsha rref up sha typ revs hits="" tagged f ns shown shallow obj
+  local path="$1" url="$2" lref lsha rref up sha typ revs raw hits="" tagged f p ns_t ns_u="" shown shallow obj
   local -a pushed=() refnames=()
   local -a g=(git -C "$path" -c core.quotepath=off -c core.attributesFile=/dev/null -c gc.auto=0 -c maintenance.auto=false)
   shown="$(_wt_shown_url "$url")"
@@ -1386,23 +1442,22 @@ _wt_push_gate_hits() {
     pushed+=("$lsha"); refnames+=("$lref" "$rref")
   done
   [ "${#pushed[@]}" -gt 0 ] || return 1
-  ns="refs/crew-push-gate/$$-$RANDOM"
+  _wt_gate_sweep "$path"
+  ns_t="refs/crew-push-gate/cache/t-$(printf '%s' "$url" | cksum | cut -d' ' -f1)"
   revs="$(mktemp "${TMPDIR:-/tmp}/wt-push-gate.XXXXXX")" || { echo "unknown: no scratch file"; return 0; }
   tagged="$(mktemp "${TMPDIR:-/tmp}/wt-push-gate.XXXXXX")" || { rm -f "$revs"; echo "unknown: no scratch file"; return 0; }
   # What the target holds, and what the upstream holds.
-  if ! GIT_TERMINAL_PROMPT=0 timeout 300 "${g[@]}" fetch -q --no-tags --no-write-fetch-head --no-recurse-submodules \
-      "$url" "+refs/heads/*:$ns/t/heads/*" "+refs/tags/*:$ns/t/tags/*" </dev/null >/dev/null 2>&1; then
-    hits="unknown: could not establish what $shown already holds (its fetch failed)"
-  fi
+  _wt_gate_fetch "$path" "$url" "$ns_t" \
+    || hits="unknown: could not establish what $shown already holds (its fetch failed)"
   up="$("${g[@]}" config --get crew.fork-upstream 2>/dev/null || true)"
-  if [ -z "$hits" ] && [[ "$up" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] \
-    && ! GIT_TERMINAL_PROMPT=0 timeout 300 "${g[@]}" fetch -q --no-tags --no-write-fetch-head --no-recurse-submodules \
-      "https://github.com/$up.git" "+refs/heads/*:$ns/u/heads/*" "+refs/tags/*:$ns/u/tags/*" </dev/null >/dev/null 2>&1; then
-    hits="unknown: could not establish what upstream $up already has (its fetch failed)"
+  if [ -z "$hits" ] && [[ "$up" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+    ns_u="refs/crew-push-gate/cache/up"
+    _wt_gate_fetch "$path" "https://github.com/$up.git" "$ns_u" \
+      || hits="unknown: could not establish what upstream $up already has (its fetch failed)"
   fi
   if [ -z "$hits" ]; then
     printf '%s\n' "${pushed[@]}" >"$revs"
-    "${g[@]}" for-each-ref --format='^%(objectname)' "$ns/" >>"$revs" 2>/dev/null
+    "${g[@]}" for-each-ref --format='^%(objectname)' "$ns_t/" ${ns_u:+"$ns_u/"} >>"$revs" 2>/dev/null
     # A shallow clone's boundary hides its parents: what lies below it is unknown.
     shallow="$("${g[@]}" rev-parse --git-path shallow 2>/dev/null)"
     if [ -s "$shallow" ] && [ "$("${g[@]}" rev-list --stdin <"$revs" 2>/dev/null | grep -cFxf "$shallow")" -gt 0 ]; then
@@ -1410,12 +1465,28 @@ _wt_push_gate_hits() {
     fi
   fi
   if [ -z "$hits" ]; then
-    hits="$(_wt_secret_hits "$path" "revs:$revs")"
+    raw="$(_wt_secret_hits "$path" "revs:$revs")"
+    # A secret-shaped path is weighed by its content (read just above): a
+    # token in it is already a hit; clean, only a high-risk name is asked about.
+    while IFS= read -r f; do
+      case "$f" in
+        "") ;;
+        "secret-shaped path: "*)
+          p="${f#secret-shaped path: }"
+          grep -qxF -- "token-shaped content in: $p" <<<"$raw" && continue
+          _wt_high_risk_name "$p" && hits="${hits:+$hits$'\n'}blocked: a file that is a secret by its name, with no token in it: $p" ;;
+        *) hits="${hits:+$hits$'\n'}$f" ;;
+      esac
+    done <<<"$raw"
     # The names a push publishes: its refs, every name a commit touches.
-    printf 'ref name\t%s\n' "${refnames[@]}" >"$tagged"
-    "${g[@]}" log --stdin --no-renames --format= --name-only <"$revs" 2>/dev/null | sed '/^$/d; s/^/file name\t/' >>"$tagged"
+    for f in "${refnames[@]}"; do
+      ! _wt_name_secret "$f" || { hits="${hits:+$hits$'\n'}token-shaped ref name"; break; }
+    done
+    while IFS= read -r f; do
+      [ -n "$f" ] && _wt_name_secret "$f" && { hits="${hits:+$hits$'\n'}token-shaped file name"; break; }
+    done < <("${g[@]}" log --stdin --no-renames --format= --name-only <"$revs" 2>/dev/null | sort -u)
     # Who made every commit.
-    "${g[@]}" log --stdin --format='author or committer %h%x09%an <%ae> %cn <%ce>' <"$revs" 2>/dev/null >>"$tagged"
+    "${g[@]}" log --stdin --format='author or committer %h%x09%an <%ae> %cn <%ce>' <"$revs" 2>/dev/null >"$tagged"
     # Every annotated tag's whole object, down the chain.
     for sha in "${pushed[@]}"; do
       obj="$sha"
@@ -1439,13 +1510,12 @@ _wt_push_gate_hits() {
              h { next }
              /^\+version https:\/\/git-lfs\.github\.com\/spec\// { print f }' | sort -u)
   fi
-  "${g[@]}" for-each-ref --format='delete %(refname)' "$ns/" 2>/dev/null | "${g[@]}" update-ref --stdin 2>/dev/null
   rm -f "$revs" "$tagged"
   [ -n "$hits" ] || return 1
-  # A name can itself be the secret: a hit line that holds one is redacted.
+  # A path in a hit can itself be the secret: such a line is said redacted.
   while IFS= read -r f; do
     [ -n "$f" ] || continue
-    if _wt_line_secret "$f"; then printf '%s\n' "${f%%:*}: (redacted: a token-shaped name)"; else printf '%s\n' "$f"; fi
+    if _wt_name_secret "${f#*: }"; then printf '%s\n' "${f%%:*}: (redacted: a token-shaped name)"; else printf '%s\n' "$f"; fi
   done <<<"$hits" | sort -u
   return 0
 }

@@ -65,7 +65,8 @@ hook_body() {
 
 # gate_install DIR — see the header. Prints what it found and moved.
 gate_install() {
-  local dir="$1" h e bad=0 moved="" aside=""
+  local dir="$1" h e bad=0 aside="" duty
+  local -a moved=()
   if [ ! -e "$dir" ]; then
     mkdir -p "$dir" || return 1
     dir="$(cd "$dir" && pwd -P)" || return 1
@@ -77,6 +78,17 @@ gate_install() {
   fi
   if [ ! -d "$dir" ] || [ -L "$dir" ]; then echo "push gate: $dir is not a directory"; return 1; fi
   dir="$(cd "$dir" && pwd -P)" || return 1
+  duty="$(dirname "$(dirname "$dir")")"
+  # Old empty set-asides go; one that holds anything is the operator's.
+  find "$(dirname "$dir")/displaced" -mindepth 1 -maxdepth 1 -type d -empty -delete 2>/dev/null
+  rmdir "$(dirname "$dir")/displaced" 2>/dev/null
+  # The gate's refs outside its cache, in the box's main clones (worktrees
+  # share their refs): a hook killed mid-run, or a run before #1006 r2.
+  for e in "$duty"/work/*/; do
+    [ -d "$e" ] || continue
+    git -C "$e" for-each-ref --format='delete %(refname)' refs/crew-push-gate/ 2>/dev/null \
+      | grep -v '^delete refs/crew-push-gate/cache/' | git -C "$e" update-ref --stdin 2>/dev/null
+  done
   [ "$(stat -c %a "$dir")" = 555 ] || bad=1
   # hook_sound NAME — DIR's file for NAME is exactly the gate's.
   hook_sound() {
@@ -87,22 +99,32 @@ gate_install() {
   while IFS= read -r -d '' e; do
     e="${e##*/}"
     case " ${PUSH_GATE_HOOKS[*]} " in *" $e "*) hook_sound "$e" && continue ;; esac
-    bad=1; moved="$moved $e"
+    bad=1; moved+=("$e")
   done < <(find "$dir" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
   [ "$bad" -eq 1 ] || return 0
-  chmod u+w "$dir" || return 1
-  if [ -n "$moved" ]; then
-    aside="$(dirname "$dir")/displaced/$(date -u +%Y%m%dT%H%M%SZ)-$$"
-    mkdir -p "$aside" || return 1
-    for e in $moved; do mv -f "$dir/$e" "$aside/$e" || return 1; done
-  fi
-  for h in "${PUSH_GATE_HOOKS[@]}"; do
-    hook_sound "$h" && continue
-    rm -f "$dir/$h" && hook_body "$h" "$dir" >"$dir/$h" && chmod 0555 "$dir/$h" || return 1
-  done
-  chmod 0555 "$dir" || return 1
-  echo "push gate: $dir had been changed —${moved:+ moved aside to $aside:$moved;} hooks and modes restored"
-  return 2
+  # The repair, in a subshell whose every way out — a failure included —
+  # leaves the directory read-only again.
+  (
+    trap 'chmod 0555 "$dir" 2>/dev/null' EXIT
+    chmod u+w "$dir" || exit 1
+    if [ "${#moved[@]}" -gt 0 ]; then
+      aside="$(dirname "$dir")/displaced/$(date -u +%Y%m%dT%H%M%SZ)-$$"
+      mkdir -p "$aside" || exit 1
+      for e in "${moved[@]}"; do mv -f -- "$dir/$e" "$aside/$e" || exit 1; done
+    fi
+    for h in "${PUSH_GATE_HOOKS[@]}"; do
+      hook_sound "$h" && continue
+      rm -f "$dir/$h" && hook_body "$h" "$dir" >"$dir/$h" && chmod 0555 "$dir/$h" || exit 1
+    done
+    if [ "${#moved[@]}" -gt 0 ]; then
+      printf 'push gate: %s had been changed — moved aside to %s:' "$dir" "$aside"
+      printf ' %q' "${moved[@]}"
+      printf '; hooks and modes restored\n'
+    else
+      printf 'push gate: %s had been changed — hooks and modes restored\n' "$dir"
+    fi
+    exit 2
+  )
 }
 
 case "${1:-}" in
@@ -175,7 +197,7 @@ stop() {
     "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$tag" "$check" "$(shown "${REMOTE:-?}")" "$(shown "${URL:-?}")" \
     "$(shown_refs)" "$why" >>"$DUTY_DIR/duty.log" 2>/dev/null || true
   {
-    echo "crew push gate: push REFUSED by $check — $why"
+    echo "crew push gate: push ${tag#PUSH } by $check — $why"
     echo "  Nothing was sent; your tree and commits are as they were. The refusal is recorded for the operator."
     [ "$#" -eq 0 ] || printf '  %s\n' "$@"
   } >&2
@@ -187,35 +209,59 @@ stop() {
 # --- the checks ------------------------------------------------------------------
 # THE CONTRACT. A check is a function given the hook's arguments, with git's
 # pre-push lines on stdin, run in a subshell of its own (an `exit` in it ends
-# only that check). rc 0 passes. Any other rc refuses the push: rc 3 refuses
-# it as a SECRET (`PUSH REFUSED`, the push-refused finding), every other
-# non-zero as `PUSH BLOCKED`. Its stdout's first line is why, every further
-# line advice for the session; a check that refuses saying nothing is still
-# a refusal. PRE_PUSH_CHECKS runs them in order, and the first refusal stops
-# the push: a new check is a function here and one more name in the list.
+# only that check). rc 0 passes; any other rc stops the push as `PUSH
+# BLOCKED` — logged, told, no secrets finding. Only check_secrets refuses as a
+# SECRET (its rc 3: `PUSH REFUSED`, the push-refused finding); no other check
+# can. Its stdout's first line is why, every further line advice for the
+# session; a check that refuses saying nothing still refuses.
+# PRE_PUSH_CHECKS runs them in order, and the first refusal stops the push: a
+# new check is a function here and one more name in the list.
 
-# check_secrets — nothing secret-shaped in what the push would publish.
+# check_own_refs — the gate's own namespace (refs/crew-push-gate/, its cache
+# of what remotes hold) is never published, by `--mirror` or by name.
+check_own_refs() {
+  local r
+  while read -r _ _ r _; do
+    case "$r" in refs/crew-push-gate/*)
+      echo "this push would publish the push gate's own refs (refs/crew-push-gate/)"
+      echo "Push branches and tags by name, never --mirror."
+      return 1 ;;
+    esac
+  done
+  return 0
+}
+
+# check_secrets — nothing secret-shaped in what the push would publish. The
+# one check that refuses as a SECRET (rc 3); see the contract above.
 check_secrets() {
   local hits secret
   declare -F _wt_push_gate_hits >/dev/null || { echo "this engine has no push gate"; echo "Tell the operator."; return 1; }
   hits="$(_wt_push_gate_hits . "$URL")" || return 0
-  secret="$(grep -vE '^(unknown|unscanned|lfs):' <<<"$hits")"
+  secret="$(grep -vE '^(unknown|unscanned|lfs|blocked):' <<<"$hits")"
+  paste -sd';' - <<<"$hits" | sed 's/;/; /g'
   if [ -n "$secret" ]; then
-    paste -sd';' - <<<"$hits" | sed 's/;/; /g'
-    echo "What a push publishes is every commit the remote does not have, not only the last, with its author, message and names:"
-    echo "take the secret out of each of those commits (rewrite the unpushed history; a secret file belongs in .gitignore), then push again."
+    if grep -q '^token-shaped ref name$' <<<"$secret"; then
+      echo "A ref name is published as it is: push under another name (git push <remote> HEAD:refs/heads/<new-name>); the commits themselves need no change."
+    fi
+    if grep -qv '^token-shaped ref name$' <<<"$secret"; then
+      echo "What a push publishes is every commit the remote does not have, not only the last, with its author, message and names:"
+      echo "take the secret out of each of those commits (rewrite the unpushed history; a secret file belongs in .gitignore), then push again."
+    fi
     return 3
   fi
-  paste -sd';' - <<<"$hits" | sed 's/;/; /g'
+  if grep -q '^blocked:' <<<"$hits"; then
+    echo "That file is a secret by its name, though no token was found in it: confirm it holds none. A real one belongs in .gitignore; a template is named like .env.example. Then push again."
+  fi
   if grep -q '^lfs:' <<<"$hits"; then
     echo "Git LFS content is uploaded by git-lfs, outside this gate: commit the file without LFS, or ask the operator."
-  else
+  fi
+  if grep -qE '^(unknown|unscanned):' <<<"$hits"; then
     echo "This is not a secret and nothing needs rewriting: the gate could not tell what the remote already has. Fix what it names, then push again."
   fi
   return 1
 }
 
-PRE_PUSH_CHECKS=(check_secrets)
+PRE_PUSH_CHECKS=(check_own_refs check_secrets)
 
 for check in "${PRE_PUSH_CHECKS[@]}"; do
   out="$( ("$check" "$@") <"$IN" )"; rc=$?
@@ -223,7 +269,7 @@ for check in "${PRE_PUSH_CHECKS[@]}"; do
   [ -n "$out" ] || out="refused (rc $rc) without a reason"
   why="$(head -1 <<<"$out")"
   mapfile -t advice < <(tail -n +2 <<<"$out")
-  if [ "$rc" -eq 3 ]; then tag="PUSH REFUSED"; else tag="PUSH BLOCKED"; fi
+  if [ "$check" = check_secrets ] && [ "$rc" -eq 3 ]; then tag="PUSH REFUSED"; else tag="PUSH BLOCKED"; fi
   stop "$tag" "$check" "$why" ${advice[@]+"${advice[@]}"}
 done
 chain "$@" <"$IN"

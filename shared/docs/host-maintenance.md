@@ -447,24 +447,36 @@ chains to the repository's own (its `core.hooksPath`, husky's say, or
 `.git/hooks`).
 
 - **Verified before every session and every duty tick.** A hook installer
-  run inside a session (lefthook, `git lfs install`, simple-git-hooks) writes
-  into the hooks path and is refused there. Anything that changed the
+  run inside a session (lefthook, `git lfs install`, simple-git-hooks, husky
+  v4) writes into the hooks path and is refused there: its install fails
+  inside a session, by design. Anything that changed the
   directory anyway is moved aside to `~/duty/.push-gate/displaced/<time>/`,
   kept and reported, and the hooks are laid down again. The tick warns and
   alerts. A session that finds the change is not launched (`SESSION SKIP …
   reason=push-gate`, `RUN_SESSION_RC=75`, alerted); the next one runs.
 - **What a push is read for.** Before git sends anything, the pre-push hook
   reads every commit of every pushed ref that the target does not already
-  hold, not only the tip, with the same rules as the `wip/` gate (#993): new
-  secret-shaped paths and token-shaped added lines. Beside the diff it reads
-  the ref names, every commit's author, committer and message, every file
-  name a commit touches, and each annotated tag's whole object down a chain
-  of tags. A Git LFS pointer is refused too: git-lfs uploads its content
-  outside the gate.
+  hold, not only the tip: every added line against the `wip/` gate's token
+  shapes (#993), and beside the diff the ref names, every commit's author,
+  committer and message, every file name a commit touches, and each
+  annotated tag's whole object down a chain of tags. A Git LFS pointer is
+  blocked: git-lfs uploads its content outside the gate.
+- **Content decides, not names.** A token in content refuses the push as a
+  secret. A secret-shaped path (`.npmrc`, `*credentials*`, `*.key`,
+  `.env.test`) whose content holds no token passes, except the names that
+  are a secret by convention (`.env`, `.env.local`, `.env.production`,
+  `id_rsa`, `id_ed25519`, `*.p12`, `*.pfx`, `credentials.json`): those are
+  `PUSH BLOCKED`, asking the session to confirm the file holds none. In a
+  ref or file name the `sk-` shape needs a real key's length and mix, so
+  `fix/sk-learn-compatibility-pin` passes; a refused ref name is fixed by
+  pushing under another name.
 - **What counts as already published.** The target's branches and tags, and
-  the upstream's (`crew.fork-upstream`, fetched only from
-  `https://github.com/<owner>/<name>`), fetched for the run into a private
-  ref namespace and deleted after. Everything reachable from them is
+  the upstream's (`crew.fork-upstream`, fetched from
+  `https://github.com/<owner>/<name>`, which a session's own
+  `url.<base>.insteadOf` could still redirect), fetched fresh before every
+  push into the gate's cache (`refs/crew-push-gate/cache/`, `--prune`, kept
+  so the next push fetches only what is new; never published: a push of it,
+  `--mirror` included, is blocked). Everything reachable from them is
   subtracted, so upstream history is never read as the builder's. Local
   `refs/remotes/*` are never trusted. When that cannot be established (a
   fetch fails, or the commits to read reach a shallow clone's boundary) the
@@ -474,11 +486,13 @@ chains to the repository's own (its `core.hooksPath`, husky's say, or
   lands in `duty.log` (a name that is itself token-shaped is redacted), and
   the sentinel opens a `push-refused` finding (needs a human) that stays open
   until it is dismissed in Needs you; a refusal after that opens it again.
-  Any other check's refusal (LFS, unknown, a future check) is a `PUSH
-  BLOCKED` line and opens no finding.
+  Anything else that stops a push (a high-risk name with no token, LFS,
+  unknown, the gate's own refs, a future check) is a `PUSH BLOCKED` line and
+  opens no finding.
 - **More checks.** The pre-push hook runs `PRE_PUSH_CHECKS` in order, each in
-  its own subshell: rc 0 passes, rc 3 refuses as a secret, any other
-  non-zero refuses as `PUSH BLOCKED`; stdout is why, then advice.
+  its own subshell: rc 0 passes, any other rc stops the push as `PUSH
+  BLOCKED`; stdout is why, then advice. Only the secrets check refuses as a
+  secret.
 - **No allow list.** There is none in the repository, since a session could
   write one. A false refusal is fixed in the shared rules.
 - **A local bare remote loses its receive-side hooks.** A push to a
