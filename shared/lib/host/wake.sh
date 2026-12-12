@@ -120,8 +120,15 @@ wake_reasons() {
         case " $roles " in *" builder "*)
           [ -n "$login" ] && [ "$a" = "$login" ] && echo "pr#$repo#$num $ts" ;;
         esac
+        # A draft is never reviewed (#981), so it wakes no reviewer. The
+        # check column is NOT read here: it is coarse (any failed generation
+        # of any check, housekeeping's included), so a head whose cancelled
+        # run was superseded by a green one reads `red` and would strand the
+        # request. The box's pickup gate (duty-review.sh) grades the head
+        # with head-checks.jq and holds a red or pending one.
         case " $roles " in *" reviewer "*)
-          [ -n "$login" ] && case ",$c," in *",$login,"*) echo "review#$repo#$num $ts" ;; esac ;;
+          [ -n "$login" ] && [ "$b" = 0 ] \
+            && case ",$c," in *",$login,"*) echo "review#$repo#$num $ts" ;; esac ;;
         esac ;;
     esac
   done <<<"$rows"

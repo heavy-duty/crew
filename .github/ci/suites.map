@@ -18,6 +18,7 @@
 # checks.yml's guards job, is its check, and it runs on every PR.
 VERSION	artifact,install-lifecycle,install-manifest,cli-lifecycle,cli-reset,cli-host,host-engine,boot-gate,release,drill,drill-install,common/identity
 drills/*	none
+shared/bin/ready-push-check.sh	ready-push-check,builder
 shared/test/lib.sh	full
 shared/test/run.sh	full
 .github/ci/*	full

@@ -320,6 +320,11 @@ the operator if they surprise:
   queues a real review at an unchanged head, whatever the flag says (#151).
 - **Draft PRs never wake reviewers** (three boxes used to review a
   deliberately-requested draft; doctrine says drafts are panel-invisible).
+- **A review starts only on a ready head with green CI** (#981). The host
+  wakes no reviewer for a draft, and the reviewer's pickup gate holds a
+  draft, red or pending head without a session or a ledger
+  entry, auto-approve included. A builder never pushes to a ready PR: it
+  returns it to draft first (`gh pr ready --undo`).
 - **Ready issues with an assignee don't wake builders** (they're mid-claim
   or a board anomaly; anomalies get a NOTE log line for hygiene).
 - **Gate exit codes are unified**: 0 = present (now or already), 1 = hard

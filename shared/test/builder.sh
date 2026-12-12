@@ -541,6 +541,24 @@ for p in build.txt resume.txt; do
   if grep -qiE 'signal[^.]*then[^.]*mark the PR ready-for-review' "$SHARED/prompts/$p"; then r1=signal-first; else r1=WRONG-ORDER; fi
   t "signal-before-ready-$p" signal-first "$r1"
 done
+# #981, the draft <-> ready cycle in every builder prompt that can push. The
+# round rules ride build, resume and ci-red; rebase carries its own. Each says
+# a ready PR is returned to draft BEFORE a push, by the builder, by name.
+RR981="$(PROMPTS_DIR="$SHARED/prompts" render_prompt fragment-round-rules.txt TRIAGE=t BENCH=b MARK_ADDRESSING=a MARK_ANSWERED=m ROUND_CAP=-)"
+t p981-round-rules-never-push-to-ready 1 "$(grep -c 'NEVER PUSH TO A READY PR' <<<"$RR981")"
+# shellcheck disable=SC2016  # a literal backtick, not an expansion
+t p981-round-rules-undo-before-push 1 "$(grep -c 'FIRST return it to draft yourself with `gh pr ready <N> -R <repo> --undo`, then push' <<<"$RR981")"
+t p981-round-rules-ready-when-tests-pass 1 "$(grep -c 'mark ready only when the scope is complete and the tests you can run locally pass' <<<"$RR981")"
+t p981-round-rules-before-and-after-ceremony-645 1 "$(grep -c 'once heavy-duty/ceremony#645 ships, ceremony converts both' <<<"$RR981")"
+t p981-build-opens-draft 1 "$(grep -c 'gh pr create --draft' "$SHARED/prompts/build.txt")"
+t p981-build-never-pushes-after-the-flip 1 "$(grep -c 'never push to it; to change it, return it to draft first' "$SHARED/prompts/build.txt")"
+# shellcheck disable=SC2016  # a literal backtick, not an expansion
+t p981-ci-red-undo-before-fix 1 "$(PROMPTS_DIR="$SHARED/prompts" render_prompt ci-red.txt NUM=7 REPO=o/r | grep -c 'gh pr ready 7 -R o/r --undo` FIRST, then push')"
+t p981-ci-red-drafted-infra-marks-ready 1 "$(grep -c 'is marking it ready again with no code change' "$SHARED/prompts/ci-red.txt")"
+t p981-rebase-undo-first 1 "$(PROMPTS_DIR="$SHARED/prompts" render_prompt rebase.txt NUM=7 REPO=o/r | grep -c 'gh pr ready 7 -R o/r --undo')"
+t p981-resume-stranded-undo-first 1 "$(grep -c 'a ready PR is never pushed to (#981): FIRST return it to draft' "$SHARED/prompts/resume.txt")"
+t p981-resume-red-draft 1 "$(grep -c "A draft whose head check is RED was returned to draft" "$SHARED/prompts/resume.txt")"
+
 # End-to-end of the covered transition: a PR flipped ready with the signal
 # already at its head → the engine requests (die-after-ready is safe). The
 # die-before-ready arm is a still-draft PR, excluded by my_open
@@ -4611,10 +4629,13 @@ t redraft-panel-fallback-contract fallback-owned "$r1"
 
 # The engine owns only the ready -> draft edge. Ready-for-review remains the
 # builder's judgement, and draft exclusion is shared by request and handoff.
+# `gh pr ready --undo` is the ready -> draft edge, named in ready-push-check.sh's
+# refusal (#981); only a mark-READY is the engine overstepping.
+ready_marks="$(grep -Rn 'markPullRequestReadyForReview\|gh pr ready' \
+  "$SHARED/lib" "$SHARED/bin" "$ROOT/cli" | grep -v -- '--undo')"
 if ! grep -q 'convertPullRequestToDraft' "$SHARED/lib/duty-review.sh" \
   && grep -q 'convertPullRequestToDraft' "$SHARED/lib/duty-builder.sh" \
-  && ! grep -Rq 'markPullRequestReadyForReview\|gh pr ready' \
-       "$SHARED/lib" "$SHARED/bin" "$ROOT/cli"; then
+  && [ -z "$ready_marks" ]; then
   r1=one-way
 else
   r1=ENGINE-MARKS-READY
@@ -4794,6 +4815,11 @@ d533_tick() (
       else
         printf '%s - - - 2026-08-30T06:30:00Z\n' "$D533_HEAD"
       fi
+      return 0
+    fi
+    if [ "$1 $2" = "pr view" ]; then  # a ready head with green CI (#981)
+      jq -cn --arg h "$D533_HEAD" --argjson n "$D533_NUM" \
+        '{number:$n,isDraft:false,reviewRequests:[],updatedAt:"T",headRefOid:$h,statusCheckRollup:[]}'
       return 0
     fi
     return 3

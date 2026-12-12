@@ -44,8 +44,21 @@ reasons_of() { wake_reasons "$1" "$2" o/r "$rows" | sort | paste -sd'|' -; }
 t reasons-builder-sees-the-unassigned-ready-issue-and-its-own-pr \
   "attention#o/r#13 2026-10-23T09:00:00Z|pr#o/r#20 2026-10-23T11:00:00Z|ready#o/r#12 2026-10-23T10:00:00Z" \
   "$(reasons_of builder dan-claude-bot)"
-t reasons-reviewer-sees-the-request-and-the-attention "attention#o/r#13 2026-10-23T09:00:00Z|review#o/r#21 2026-10-23T07:00:00Z" \
+# PR 21 requests dan-claude-bot but is a DRAFT: no review is owed on a draft
+# (#981), so the reviewer wakes for the attention item alone.
+t reasons-reviewer-sees-the-attention-not-the-draft-request "attention#o/r#13 2026-10-23T09:00:00Z" \
   "$(reasons_of reviewer dan-claude-bot)"
+# #981: a draft is never reviewed, so it wakes no reviewer. The coarse check
+# column is left to the box's pickup gate: a superseded cancelled run reads
+# `red` here while the head is green.
+t reasons-981-ready-request-wakes-the-reviewer "review#o/r#40 2026-10-23T07:00:00Z" \
+  "$(wake_reasons reviewer rv o/r 'P 40 2026-10-23T07:00:00Z au 0 rv ok ok - -')"
+t reasons-981-draft-request-wakes-no-reviewer "" \
+  "$(wake_reasons reviewer rv o/r 'P 41 2026-10-23T07:00:00Z au 1 rv ok ok - -')"
+t reasons-981-coarse-red-is-the-boxs-call "review#o/r#42 2026-10-23T07:00:00Z" \
+  "$(wake_reasons reviewer rv o/r 'P 42 2026-10-23T07:00:00Z au 0 rv ok red - -')"
+t reasons-981-the-author-still-wakes-on-a-red-draft "pr#o/r#43 2026-10-23T07:00:00Z" \
+  "$(wake_reasons builder au o/r 'P 43 2026-10-23T07:00:00Z au 1 rv ok red - -')"
 t reasons-triage-sees-the-whole-board-and-the-untriaged-issue "board#o/r -|triage#o/r#14 2026-10-23T08:00:00Z" "$(reasons_of triage nobody)"
 # The precise reason (#763 round 3): an untriaged issue — needs-triage, or a
 # stray with no queue label that is not an epic — is triage's own item, read

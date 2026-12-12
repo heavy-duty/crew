@@ -165,6 +165,10 @@ d601_drive() (
       return 0
     fi
     if [ "$1" = issue ] && [ "$2" = edit ]; then return 1; fi
+    if [ "$1 $2" = "pr view" ]; then  # a ready head with green CI (#981)
+      jq -cn --arg h "$D601_HEAD" '{number:7,isDraft:false,reviewRequests:[],updatedAt:"T",headRefOid:$h,statusCheckRollup:[]}'
+      return 0
+    fi
     return 3
   }
   ensure_checkout() { mkdir -p "$2/.git"; }
@@ -206,6 +210,118 @@ t review-session-removes-its-mutation-copy gone \
   "$([ ! -e "$D601/trees/fx__repo/mutation-7" ] && printf gone || printf PRESENT)"
 t completed-session-exact-head-verdict-settles \
   'fx/repo#7 2026-08-30T07:00:00Z' "$(cat "$D601/.seen-review")"
+
+# --- #981: a review starts only on a READY head whose CI is GREEN -----------
+# The builder marks a PR ready to submit it and CI runs on that ready head; the
+# panel reads what CI passed. A draft, a red head or a pending one is never
+# picked up: no session, no auto-approve, nothing committed to the ledger, so
+# the request is asked again on the next tick. (The green session below leaves
+# its request owed too: the fixture lands no verdict, so #671's bound applies.)
+D981="$TMP/review-981"
+D981_HEAD="9898989898989898989898989898989898989898"
+D981_OLD="8787878787878787878787878787878787878787"
+d981_snap() { # draft rollup-json head
+  jq -cn --argjson d "$1" --argjson r "$2" --arg h "$3" \
+    '{number:9,isDraft:$d,reviewRequests:[],updatedAt:"T",headRefOid:$h,statusCheckRollup:$r}'
+}
+D981_GREEN='[{"__typename":"CheckRun","name":"ci","workflowName":"ci","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-01T00:00:00Z"}]'
+D981_RED='[{"__typename":"CheckRun","name":"ci","workflowName":"ci","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-12-01T00:00:00Z"}]'
+D981_PEND='[{"__typename":"CheckRun","name":"ci","workflowName":"ci","status":"IN_PROGRESS","conclusion":null,"startedAt":"2026-12-01T00:00:00Z"}]'
+# shellcheck disable=SC2317  # the stub is reached only through the library
+d981_pickup() ( # snapshot|ERR -> the gate's word
+  local d981_in="$1"
+  gh() { [ "$d981_in" != ERR ] || return 1; printf '%s\n' "$d981_in"; }
+  _review_pickup_state fx/repo 9 "$D981_HEAD"
+)
+t review-981-pickup-green green "$(d981_pickup "$(d981_snap false "$D981_GREEN" "$D981_HEAD")")"
+t review-981-pickup-no-checks none "$(d981_pickup "$(d981_snap false '[]' "$D981_HEAD")")"
+t review-981-pickup-draft draft "$(d981_pickup "$(d981_snap true "$D981_GREEN" "$D981_HEAD")")"
+t review-981-pickup-red red "$(d981_pickup "$(d981_snap false "$D981_RED" "$D981_HEAD")")"
+t review-981-pickup-pending pending "$(d981_pickup "$(d981_snap false "$D981_PEND" "$D981_HEAD")")"
+t review-981-pickup-moved moved "$(d981_pickup "$(d981_snap false "$D981_GREEN" "$D981_OLD")")"
+t review-981-pickup-lookup-failed unknown "$(d981_pickup ERR)"
+
+# shellcheck disable=SC2317  # the stubs are reached only through the library
+d981_drive() ( # snapshot|ERR [my-standing-verdict] — one duty_review tick over PR 9
+  local d981_in="$1" mine="${2:--}"
+  # shellcheck disable=SC2030  # fixture globals are intentionally isolated
+  local DUTY_DIR="$D981" WORK_DIR="$D981/work" TREES_DIR="$D981/trees"
+  local LOG_DIR="$D981/logs" CONF_DIR="$D981/conf" PROMPTS_DIR="$SHARED/prompts"
+  local BIN_DIR="$D981/bin" REPOS_FILE="$D981/repos.txt"
+  local ME=fixture-reviewer MARK_REVIEWING='reviewing head'
+  local TIMEOUT_REVIEW=30 AUTO_APPROVE_REREQUEST=1 LABEL_ADDRESSING=state:addressing
+  rm -rf "$D981"; mkdir -p "$D981/bin" "$D981/work" "$D981/trees"
+  printf 'fx/repo\n' >"$REPOS_FILE"
+  : >"$D981/calls"
+  # submit-verdict.sh is how an auto-approve lands; this one only records.
+  printf '#!/usr/bin/env bash\nprintf "SUBMIT %%s\\n" "$*" >>"%s/calls"\n' "$D981" >"$D981/bin/submit-verdict.sh"
+  chmod +x "$D981/bin/submit-verdict.sh"
+  gh() {
+    printf '%s\n' "$*" >>"$D981/calls"
+    if [ "$1" = api ] && [[ "$2" == repos/fx/repo/pulls\?* ]]; then
+      jq -cn --arg me "$ME" '[{draft:false, requested_reviewers:[{login:$me}],
+        created_at:"2026-12-01T06:00:00Z", updated_at:"2026-12-01T07:00:00Z",
+        number:9, user:{login:"author"}}]'
+      return 0
+    fi
+    if [ "$1" = api ] && [ "$2" = repos/fx/repo/pulls/9 ]; then printf '%s\n' "$D981_HEAD"; return 0; fi
+    if [ "$1" = search ]; then return 0; fi
+    if [ "$1" = api ] && [ "$2" = graphql ]; then
+      if [ "$mine" = APPROVED ]; then
+        printf '%s %s 2026-12-01T06:10:00Z APPROVED 2026-12-01T06:30:00Z\n' "$D981_HEAD" "$D981_HEAD"
+      else
+        printf '%s - - - 2026-12-01T06:30:00Z\n' "$D981_HEAD"
+      fi
+      return 0
+    fi
+    if [ "$1 $2" = "pr view" ]; then
+      [ "$d981_in" != ERR ] || return 1
+      printf '%s\n' "$d981_in"; return 0
+    fi
+    return 3
+  }
+  ensure_checkout() { mkdir -p "$2/.git"; }
+  _review_check_evidence_list() { :; }
+  _review_detached_run_blocks_dispatch() { return 1; }
+  review_park_prune_inactive() { :; }
+  review_park_inspect() { REVIEW_PARK_STATE=none REVIEW_PARK_RESULTS="" REVIEW_PARK_REASON="" REVIEW_PARK_DIGESTS=""; }
+  review_park_capture() { REVIEW_PARK_CAPTURE_INVALID=0; REVIEW_PARK_CAPTURED=""; }
+  review_cleanup_mutation_copies() { :; }
+  review_reclaim_done_checkouts() { :; }
+  _mark_addressing() { :; }
+  run_session() { printf 'SESSION %s %s\n' "$1" "$2" >>"$D981/calls"; RUN_SESSION_RC=0; RUN_SESSION_LOG=""; }
+  log() { :; }
+  warn() { :; }
+  duty_review
+)
+# The reviewer is told the same rule the gate enforces, and to stay silent on
+# a PR that went back to draft or red under it.
+D981_PROMPT="$(PROMPTS_DIR="$SHARED/prompts" render_prompt review.txt ME=r REPO=o/r PRS=9)"
+t review-981-prompt-ready-green-only 1 "$(grep -c 'A review is owed only on a READY PR whose CI at the current head is green (#981)' <<<"$D981_PROMPT")"
+t review-981-prompt-silent-on-draft-or-red 1 "$(grep -c 'review nothing on it: do not announce, do not submit, and do not comment' <<<"$D981_PROMPT")"
+t review-981-prompt-changes-requested-goes-to-draft 1 "$(grep -c 'A changes-requested verdict returns the PR to draft for its author to fix' <<<"$D981_PROMPT")"
+d981_outcome() { # what one tick did (session | approve | held) and whether it ledgered
+  local did=held
+  if grep -q '^SESSION review fx/repo$' "$D981/calls"; then did=session
+  elif grep -q '^SUBMIT ' "$D981/calls"; then did=approve; fi
+  printf '%s/%s' "$did" "$([ -s "$D981/.seen-review" ] && echo ledgered || echo owed)"
+}
+d981_drive "$(d981_snap false "$D981_GREEN" "$D981_HEAD")"
+t review-981-green-ready-head-is-reviewed session/owed "$(d981_outcome)"
+d981_drive "$(d981_snap false "$D981_RED" "$D981_HEAD")"
+t review-981-red-head-is-held held/owed "$(d981_outcome)"
+d981_drive "$(d981_snap false "$D981_PEND" "$D981_HEAD")"
+t review-981-pending-head-is-held held/owed "$(d981_outcome)"
+d981_drive "$(d981_snap true "$D981_GREEN" "$D981_HEAD")"
+t review-981-draft-is-held held/owed "$(d981_outcome)"
+d981_drive ERR
+t review-981-lookup-failure-is-held held/owed "$(d981_outcome)"
+# The auto-approve is a review too: a re-request over my standing approval at
+# an unchanged head is answered only once that head is green.
+d981_drive "$(d981_snap false "$D981_PEND" "$D981_HEAD")" APPROVED
+t review-981-no-auto-approve-on-pending held/owed "$(d981_outcome)"
+d981_drive "$(d981_snap false "$D981_GREEN" "$D981_HEAD")" APPROVED
+t review-981-auto-approve-on-green approve/owed "$(d981_outcome)"
 
 # #671: a successful model process is not a durable terminal action. The
 # postcondition is an exact-head opinionated review by this identity or a
@@ -431,6 +547,10 @@ d671_drive() ( # root post-mode ticks [capture] [invalid] [multi] [mutation] [re
       else
         return 1
       fi
+      return 0
+    fi
+    if [ "$1 $2" = "pr view" ]; then  # a ready head with green CI (#981)
+      jq -cn --arg h "$D671_HEAD_A" '{number:7,isDraft:false,reviewRequests:[],updatedAt:"T",headRefOid:$h,statusCheckRollup:[]}'
       return 0
     fi
     return 3

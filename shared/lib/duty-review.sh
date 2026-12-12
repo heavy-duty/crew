@@ -670,6 +670,37 @@ _review_check_evidence_list() {
   done
 }
 
+# _review_pickup_state REPO NUM HEAD — may a review start on this PR now
+# (#981)? A review is spent only on a READY head whose CI is green: the builder
+# marks a PR ready to submit it, CI runs on that ready head, and the panel reads
+# what CI passed. Prints one word:
+#   green|none  pick it up (no checks configured reads as green, as the
+#               builder's request gate reads it, head-checks.jq)
+#   draft       the PR went back to draft since the pulls page was read
+#   red|pending the ready head's CI failed or has not finished
+#   moved       the head checked is not the head this tick would review
+#   unknown     the lookup failed
+# Everything but green|none holds the request: nothing is dispatched and
+# nothing is committed to the seen-ledger, so the next tick asks again. The
+# pulls page already drops drafts; this re-reads isDraft beside the rollup
+# because the two reads are minutes apart on a slow tick.
+_review_pickup_state() {
+  local repo="$1" num="$2" head="$3" snap row
+  if ! snap="$(gh pr view "$num" -R "$repo" \
+    --json number,isDraft,reviewRequests,updatedAt,headRefOid,statusCheckRollup 2>/dev/null)"; then
+    echo unknown; return 0
+  fi
+  if printf '%s' "$snap" | jq -e '.isDraft == true' >/dev/null 2>&1; then
+    echo draft; return 0
+  fi
+  row="$(printf '%s' "$snap" | jq -c '[.]' 2>/dev/null \
+    | jq -r --argjson panel '[]' --arg repo "$repo" --arg human '' \
+        -f "$REVIEW_LIB_DIR/jq/head-checks.jq" 2>/dev/null)" || row=""
+  [ -n "$row" ] || { echo unknown; return 0; }
+  [ "$(cut -f3 <<<"$row")" = "$head" ] || { echo moved; return 0; }
+  cut -f4 <<<"$row"
+}
+
 # _mark_addressing REPO NUM — after MY verdict lands, evaluate the
 # round and, if it closed WITHOUT full approval, set state:addressing (#130).
 #
@@ -796,7 +827,7 @@ $(printf '%s' "$page" | jq -r --arg me "$ME" --arg sr "$SR" \
     return 0
   fi
 
-  local _created updated N owner name fields head mine_oid mine_at mine_state req_at head_now body decision
+  local _created updated N owner name fields head mine_oid mine_at mine_state req_at head_now body decision pickup
   local queue item queue_items=""
   while read -r _created updated SR N; do
     [ -z "${N:-}" ] && continue
@@ -827,6 +858,22 @@ $(printf '%s' "$page" | jq -r --arg me "$ME" --arg sr "$SR" \
     # a re-request over my STANDING verdict must branch on whether that verdict
     # is an APPROVED (auto-approvable) or a live block (a real re-review is owed).
     read -r head mine_oid mine_at mine_state req_at <<<"$fields"
+    # THE PICKUP GATE (#981): never a draft, never a red or pending head.
+    # Ahead of every decision below, the auto-approve included: an approval
+    # is a review too, and it is only ever given at a green ready head.
+    pickup="$(_review_pickup_state "$SR" "$N" "$head")"
+    case "$pickup" in
+      green|none) : ;;
+      unknown)
+        warn "review: $SR#$N draft/CI lookup failed; not picking it up this tick"
+        sweep_complete=0
+        continue
+        ;;
+      *)
+        log "review: $SR#$N held at ${head:0:12} ($pickup) — a review starts only on a ready head with green CI (#981)"
+        continue
+        ;;
+    esac
     candidate_heads["$SR#$N"]="$head"
     review_park_inspect "$SR" "$N" "$head"
     park_states["$SR#$N"]="$REVIEW_PARK_STATE"
