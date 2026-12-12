@@ -62,7 +62,7 @@ cat >"$PROBE_BIN/flock" <<'EOF'
 exit "${LIFE_FLOCK_RC:-0}"
 EOF
 chmod +x "$PROBE_BIN/date" "$PROBE_BIN/flock" "$NO_FLOCK_BIN/date"
-cp "$ROOT/examples/fleet.conf" "$ROOT/examples/repos.txt" \
+cp "$ROOT/examples/fleet.conf" \
   "$ROOT/examples/notify-repos.txt" "$ROOT/examples/doctrine.conf" "$CONF/"
 cat >"$CONF/fleet.roster" <<'EOF'
 alpha claude builder
@@ -74,7 +74,7 @@ EOF
 # so that resolution succeeds and the run reaches the job log to say so.
 CONF_EMPTY="$TMP/conf-empty"
 mkdir -p "$CONF_EMPTY"
-cp "$CONF/fleet.conf" "$CONF/repos.txt" "$CONF/notify-repos.txt" \
+cp "$CONF/fleet.conf" "$CONF/notify-repos.txt" \
   "$CONF/doctrine.conf" "$CONF_EMPTY/"
 cat >"$CONF_EMPTY/fleet.roster" <<'EOF'
 # every row a comment: a roster that names no box
@@ -1022,7 +1022,7 @@ t hostjob-usage-error-writes-no-log '' "$(job_log)"
 # sourced at the top of this file, before the box stub is written.)
 CONF_NEW="$TMP/conf-new"
 mkdir -p "$CONF_NEW"
-cp "$CONF/fleet.conf" "$CONF/repos.txt" "$CONF/notify-repos.txt" \
+cp "$CONF/fleet.conf" "$CONF/notify-repos.txt" \
   "$CONF/doctrine.conf" "$CONF_NEW/"
 cat >"$CONF_NEW/fleet.roster" <<'EOF'
 gamma claude reviewer
@@ -1694,28 +1694,43 @@ t platform-no-jq-does-not-refuse 1 \
   "$(grep -c 'rather than refusing' <<<"$nojq_out" || true)"
 
 # ── #794 — each box is staged the repositories the OTHER members work ──────
-# fleet_carried_seed and the registry resolver it reads, lifted out of
-# cli/crew and driven over a scratch fleet definition: the union of every
-# other member's resolved work registry, this box's own excluded, per-box
-# selections honoured, each repository once.
+# ── #1014 — and its own work registry, from the fleet's FLEET_REPO ──────────
+# fleet_carried_seed and registry_seed, lifted out of cli/crew and driven over
+# a scratch fleet definition: one fleet, one repository, so a box with a
+# sibling carries the fleet's repository, a box alone only the header, and
+# every box's own registry is that one line — a leftover per-member selection
+# (repos.d) narrows nothing.
 W794="$TMP/w794"; mkdir -p "$W794/conf/repos.d"
+printf 'FLEET_BENCH=""\nFLEET_REPO="o/b"  # the one\n' >"$W794/conf/fleet.conf"
 printf 'o/a\no/b\no/c\n' >"$W794/conf/repos.txt"
 printf 'alpha claude builder\nbeta claude reviewer  creds=gh:x\ngamma claude triage\n' >"$W794/conf/fleet.roster"
 printf 'o/a\n' >"$W794/conf/repos.d/alpha.txt"
-printf 'o/b\n' >"$W794/conf/repos.d/beta.txt"
-printf 'o/b\n' >"$W794/conf/repos.d/gamma.txt"
-W794_FNS="$(for f in registry_entries registry_fleet_file registry_override_file resolved_registry read_roster roster_names fleet_carried_seed; do
+W794_FNS="$(for f in registry_entries fleet_repo_raw fleet_repo_in fleet_repo work_seed_write registry_seed read_roster roster_names fleet_carried_seed; do
   awk -v f="$f" '$0 ~ "^"f"\\(\\) \\{" {p=1} p {print} p && /^}/ {exit}' "$CLI"
 done)"
-w794_seed() { # BOX — the staged file's repositories, comma-joined
-  bash -c "die() { echo \"\$*\" >&2; exit 1; }; CONFIG_DIR='$W794/conf'; REPOS_SEED='$W794/conf/repos.txt'; NOTIFY_REPOS_SEED=/dev/null; ROSTER='$W794/conf/fleet.roster'
+W794_RE="$(sed -n "s/^FLEET_REPO_RE='\(.*\)'$/\1/p" "$CLI")"
+w794_run() { # SHELL — run over the lifted functions
+  bash -c "die() { echo \"\$*\" >&2; exit 1; }; CONFIG_DIR='$W794/conf'; FLEET_CONF='$W794/conf/fleet.conf'; FLEET_REPO_RE='$W794_RE'; NOTIFY_REPOS_SEED=/dev/null; ROSTER='$W794/conf/fleet.roster'
 $W794_FNS
-f=\$(fleet_carried_seed '$1'); grep -v '^#' \"\$f\" | paste -sd, -; rm -f \"\$f\""
+$1"
 }
-t w794-the-seed-names-the-other-members-repos-once 'o/b' "$(w794_seed alpha)"
-t w794-the-seed-excludes-the-box-own-selection 'o/a,o/b' "$(w794_seed beta)"
-rm -f "$W794/conf/repos.d/gamma.txt"
-t w794-an-inheriting-member-carries-the-fleet-list 'o/b,o/a,o/c' "$(w794_seed alpha)"
+w794_seed() { # BOX — the staged file's repositories, comma-joined
+  w794_run "f=\$(fleet_carried_seed '$1'); grep -v '^#' \"\$f\" | paste -sd, -; rm -f \"\$f\""
+}
+w794_work() { # — the box's own work registry, as staged: its entries, comma-joined
+  w794_run "f=\$(registry_seed work); grep -v '^#' \"\$f\" | paste -sd, -; rm -f \"\$f\""
+}
+t w794-the-seed-names-the-fleet-repo 'o/b' "$(w794_seed alpha)"
+t w1014-the-work-registry-is-the-fleet-repo-alone 'o/b' "$(w794_work)"
+# shellcheck disable=SC2016  # evaluated by w794_run, not here
+t w1014-the-work-registry-names-its-source 1 \
+  "$(w794_run 'f=$(registry_seed work); grep -c "written by crew from FLEET_REPO" "$f"; rm -f "$f"')"
+# shellcheck disable=SC2016  # evaluated by w794_run, not here
+t w1014-the-work-registry-is-byte-stable "same" \
+  "$(w794_run 'a=$(registry_seed work); b=$(registry_seed work); cmp -s "$a" "$b" && echo same; rm -f "$a" "$b"')"
+sed -i 's|^FLEET_REPO=.*|FLEET_REPO="bad repo"|' "$W794/conf/fleet.conf"
+t w1014-an-invalid-fleet-repo-stages-nothing '' "$(w794_work)"
+sed -i 's|^FLEET_REPO=.*|FLEET_REPO=o/b|' "$W794/conf/fleet.conf"
 printf 'alpha claude builder\n' >"$W794/conf/fleet.roster"
 t w794-a-box-alone-on-its-roster-gets-only-the-header '' "$(w794_seed alpha)"
 t w794-the-staging-puts-the-seed-at-duty-fleet-repos 1 \

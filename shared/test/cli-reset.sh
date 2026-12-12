@@ -61,7 +61,7 @@ cat >"$PROBE_BIN/flock" <<'EOF'
 exit "${RST_FLOCK_RC:-0}"
 EOF
 chmod +x "$PROBE_BIN/date" "$PROBE_BIN/flock"
-cp "$ROOT/examples/fleet.conf" "$ROOT/examples/repos.txt" \
+cp "$ROOT/examples/fleet.conf" \
   "$ROOT/examples/notify-repos.txt" "$ROOT/examples/doctrine.conf" "$CONF/"
 cat >"$CONF/fleet.roster" <<'EOF'
 alpha claude builder

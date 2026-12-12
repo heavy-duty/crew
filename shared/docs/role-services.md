@@ -293,8 +293,7 @@ how each is met:
   accepted remedy never also queues a maintain pass for its issue.
 - **The engine validates the message again** (`floor/remedy.py`), against
   its own facts and never the box's:
-  - the repo is the mechanic's home (the first entry of its chair fleet's
-    `repos.txt`);
+  - the repo is the mechanic's home (its chair fleet's `FLEET_REPO`);
   - the issue is in the host's own copy of what it staged
     (`<mechanic fleet>/service/mechanic-staged.json`, written beside the
     staging in PR B);

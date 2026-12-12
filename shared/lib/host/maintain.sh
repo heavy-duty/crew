@@ -66,7 +66,7 @@ fleet_walk_registries() {
     [ -n "$id" ] || continue
     ! grep -qE '^[[:space:]]*HOST_SCHEDULE=["'"'"']?off' "$dir/fleet.conf" 2>/dev/null || continue
     echo "@fleet $id"
-    registry_entries "$dir/repos.txt"
+    fleet_repo_of "$dir"
   done < <(fleet_dirs)
 }
 

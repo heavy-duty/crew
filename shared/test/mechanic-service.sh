@@ -160,13 +160,13 @@ wait_asleep() { local _i pid; pid="$(cat "$SVC/wake.pid" 2>/dev/null)"; [ -n "$p
 diags() { printf '%s\n' "$1" >"$STATE/diags.json"; }
 reset() { rm -f "$STATE/exec.log" "$STATE"/stdin.* "$STATE/exec.n" "$STATE/wake.argv" "$STATE/calls"; : >"$STATE/calls"; }
 SVC="$FLEETS/mechanic/service"
-registry_home() { awk '!/^[[:space:]]*(#|$)/ {print; exit}' "$FLEETS/mechanic/repos.txt"; }
+registry_home() { sed -n 's/^FLEET_REPO=//p' "$FLEETS/mechanic/fleet.conf" | tail -1; }
 
 # The fixture: one project fleet, the mechanic chair (mech-1, claude), the
 # service's box crew-host, up.
 bash "$CLI" init --fleet b >/dev/null 2>&1
 printf 'b-build claude builder\nb-rev claude reviewer\n' >>"$FLEETS/b/fleet.roster"
-echo o/b >"$FLEETS/b/repos.txt"
+echo FLEET_REPO=o/b >>"$FLEETS/b/fleet.conf"
 capture mechanic init --repo o/mech --name mech-1
 t fixture-the-mechanic-chair 0 "$RC"
 echo running >"$STATE/crew-host.state"

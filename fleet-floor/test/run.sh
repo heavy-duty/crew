@@ -338,7 +338,7 @@ mkdir -p "$CREW_DATA_DIR"
 mkdir -p "$CREW_CONFIG_DIR"
 cp "$HERE/fixtures/roster.txt" "$CREW_CONFIG_DIR/fleet.roster"
 printf 'FLEET_HUMAN=fixture\n' >"$CREW_CONFIG_DIR/fleet.conf"
-printf 'heavy-duty/crew\n' >"$CREW_CONFIG_DIR/repos.txt"
+printf 'FLEET_REPO=heavy-duty/crew\n' >>"$CREW_CONFIG_DIR/fleet.conf"
 # The alert sink is a host command from fleet.conf. `tee` is deliberately
 # boring: it makes every delivered stdin message observable without a network
 # service, credential, or box-side helper.

@@ -1,11 +1,18 @@
-"""The two watch registries, as a layer the console can edit (#488).
+"""The fleet's repository and its notify registry, as a layer the console
+can edit (#488, #1014).
 
-The fleet's scope is two files in the operator fleet definition: `repos.txt`,
-the work registry every duty module is bounded by, and `notify-repos.txt`, the
-extra handoff targets the operator notifier sweeps. Both are HOST files, so
-re-pointing one droid at a different repository was an `ssh`, knowing where the
-definition lives, and several edits by hand — for what is operationally a
-one-line decision made weekly.
+Two settings in the operator fleet definition: the fleet's ONE repository,
+`FLEET_REPO=owner/name` in fleet.conf (#1014) — every duty module is bounded by
+it — and `notify-repos.txt`, the extra handoff targets the operator notifier
+sweeps. Both are HOST files; re-pointing a fleet used to be an `ssh`, knowing
+where the definition lives, and an edit by hand.
+
+The wire still names them as two registry KINDS, `work` and `notify`, and the
+one write is `registry-set`. `work` holds none or one entry: a fleet works one
+repository, and a second is refused here, at the edit, with the CLI's words
+(`crew init`'s refusal). Scope — a member's own selection from the fleet's
+list (`repos.d/<box>.txt`, `registry-override` / `registry-inherit`) — is
+gone with the list: every member works the fleet's repository.
 
 A WRITE IS ONE TRANSACTION, and that is the shape the rest of this module
 serves. Three things happen on every edit — the current state is read, the file
@@ -15,47 +22,26 @@ the write rather than a remark about it (see `_journal_writable`). A change to
 the fleet's scope that nobody can attribute afterwards is the failure D5 names,
 so a journal that cannot be appended to refuses the edit before anything moves.
 
-FIVE THINGS THIS MODULE IS NOT, each stated because each is the obvious wrong
+THREE THINGS THIS MODULE IS NOT, each stated because each is the obvious wrong
 turn:
 
   it is not a store.  Every read opens the file. There is no cache to
-      invalidate, so an operator who edits `repos.txt` in vim is picked up by
+      invalidate, so an operator who edits fleet.conf in vim is picked up by
       the next request with no floor restart, and the floor can never serve a
       view that disagrees with what the engine will transport (D4).
 
   it is not a rewriter.  A write is a LINE EDIT: every comment and blank line
-      in the file survives it, removals drop their own line, and additions land
-      after the last entry. `repos.txt` ships 60 lines of doctrine an operator
-      is meant to read and `notify-repos.txt` carries a comment block BETWEEN
-      two groups of entries, so a writer that emitted "header, then entries"
-      would silently delete the second group's explanation. What lands is a
-      diff the operator could have typed.
-
-  it is not a second copy of the fleet-wide list.  A per-box override is its
-      own file naming that box's selection; the box either has one or inherits
-      (D2). Clearing REMOVES the file and is therefore a different act from
-      writing a file that happens to select everything the fleet-wide list
-      holds today: the cleared box follows a later widening and the pinned one
-      does not, which is the whole reason an override is a layer rather than a
-      copy.
-
-  it is not a free list.  An override SELECTS from the fleet-wide registry and
-      can never reach outside it (operator, 2026-08-29): a droid's watch set is
-      drawn from the host-level list, and a repository in a member that is not
-      at host level is the divergence the layer exists to make unnecessary. The
-      rule is enforced twice on purpose, because once is not enough — refused
-      at the edit by `set_override`, so the operator learns at the click, and
-      applied again at every READ by `effective`, so that removing a repository
-      fleet-wide takes it off the boxes that selected it rather than leaving
-      them working a board the fleet no longer knows about. A write-time check
-      alone would hold the invariant for exactly as long as nobody edited the
-      fleet-wide list.
+      in the file survives it. `notify-repos.txt` carries a comment block
+      BETWEEN two groups of entries, and fleet.conf is the operator's own file,
+      so a writer that emitted "header, then entries" would silently delete
+      what the operator wrote. What lands is a diff the operator could have
+      typed.
 
   it is not the transport.  Writing here changes what the next staging —
       the host tick's re-stage on a member's wake (#886), or `crew upgrade` —
       puts onto a box; nothing in this process reaches into a guest. The
-      transport half is `cli/crew`'s `stage_fleet_definition`, which resolves
-      the same override this module writes.
+      transport half is `cli/crew`'s `stage_fleet_definition`, which writes a
+      box's work registry from the same FLEET_REPO this module writes.
 """
 
 import os
@@ -64,18 +50,17 @@ import tempfile
 import threading
 import time
 
-from floor import CREW_ROOT
+from floor import CREW_ROOT, fleetrepo
 from floor.ping import log, run
 from floor.roster import CONFIG_DIR
 
-# The two registries, by the name the wire and the page use. The value is the
-# file in the fleet definition and the directory its per-box overrides live in
-# — `repos.d/<box>.txt` beside `repos.txt`, the `.d` convention an operator
-# already knows from every other config in /etc.
+# The two registries, by the name the wire and the page use, and the file in
+# the fleet definition each is written to: `work` is one key of fleet.conf.
 KINDS = {
-    "work": ("repos.txt", "repos.d"),
-    "notify": ("notify-repos.txt", "notify-repos.d"),
+    "work": ("fleet.conf",),
+    "notify": ("notify-repos.txt",),
 }
+WORK_KEY = "FLEET_REPO"
 
 # owner/repo, and nothing else. GitHub's own rule for both halves is letters,
 # digits, `-`, `_` and `.`; anything else here is a typo that would reach the
@@ -100,60 +85,48 @@ JOURNAL = os.path.join(CONFIG_DIR, ".registry-journal.log")
 # state it read. Unserialised, two writes to one registry interleave into a
 # record that describes input the other thread has already replaced.
 #
-# Per KIND because `set_override` reads the fleet-wide list as the universe it
-# validates against: a per-file lock would have to hold two at once, which
-# needs an ordering rule to stay deadlock-free, while one lock per kind is
-# deadlock-free by construction and costs nothing at operator pace. The journal
-# is shared across kinds, so it takes its own lock, always acquired INSIDE a
-# kind lock and never the other way about.
+# One lock per kind is deadlock-free by construction and costs nothing at
+# operator pace. The journal is shared across kinds, so it takes its own lock,
+# always acquired INSIDE a kind lock and never the other way about. The work
+# write also takes the panel's fleet.conf lock (floor/panel.py), inside its
+# own, because both rewrite that one file.
 #
-# READS ARE DELIBERATELY UNLOCKED. `_rewrite` replaces the file with `os.replace`,
-# which is atomic, so a reader sees the whole old file or the whole new one and
-# never a torn one — and a snapshot that read the fleet-wide list just before a
-# write and the override just after still resolves to a contained set, because
-# `effective` intersects. Locking reads would serialise every poll against every
-# edit to buy nothing.
+# READS ARE DELIBERATELY UNLOCKED. Every write replaces its file with
+# `os.replace`, which is atomic, so a reader sees the whole old file or the
+# whole new one and never a torn one. Locking reads would serialise every poll
+# against every edit to buy nothing.
 _LOCKS = {kind: threading.Lock() for kind in KINDS}
 _JOURNAL_LOCK = threading.Lock()
 
 
-def _paths(kind, box=None):
-    """(fleet-wide file, override file or None) for one registry.
+def _paths(kind):
+    """The file one registry is WRITTEN to, always inside the fleet definition.
 
-    These are the paths this module WRITES, always inside the fleet definition.
-    What a fleet-wide list is READ from can be the shipped example instead —
-    see `_fleet_source`, which is the read half and the only one that falls
-    back.
+    What the notify list is READ from can be the shipped example instead — see
+    `_fleet_source`, which is the read half and the only one that falls back.
     """
-    name, overrides = KINDS[kind]
-    fleet_wide = os.path.join(CONFIG_DIR, name)
-    if box is None:
-        return fleet_wide, None
-    return fleet_wide, os.path.join(CONFIG_DIR, overrides, "%s.txt" % box)
+    return os.path.join(CONFIG_DIR, KINDS[kind][0])
 
 
 def _fleet_source(kind):
-    """(path the fleet-wide list is read from, is it the definition's own).
+    """(path the notify list is read from, is it the definition's own).
 
     `cli/crew`'s `config_file` resolves a fleet definition file that is absent
     to the SHIPPED `examples/<name>`, and `notify-repos.txt` is optional in a
-    hand-built definition while `examples/notify-repos.txt` names nine live
-    repositories. A floor that read only `CONFIG_DIR` would therefore render an
-    empty notify universe for a definition whose next `crew upgrade` stages
-    nine — the console-vs-transport drift this module exists to make
-    impossible, and worse than a wrong number: an operator "filling in" that
-    empty list from the floor would drop eight sweep targets the fleet was
-    actually working.
+    hand-built definition while `examples/notify-repos.txt` names live
+    repositories. A floor that read only `CONFIG_DIR` would render an empty
+    notify universe for a definition whose next `crew upgrade` stages the
+    shipped one — the console-vs-transport drift this module exists to make
+    impossible.
 
     So the read falls back exactly where the transport falls back, and the
-    WRITE never does: `_paths` stays inside the fleet definition, so the first
-    save materialises the operator's own file — carrying the shipped file's
-    comments with it, since `_rewrite` line-edits from what was being served —
-    and from then on it wins, which is `config_file`'s own rule arriving one
-    edit later. Nothing here can write into the installed tree.
+    WRITE never does: the first save materialises the operator's own file,
+    carrying the shipped file's comments with it, since `_rewrite` line-edits
+    from what was being served. `work` never falls back: fleet.conf is a
+    required file of every definition.
     """
-    own, _ = _paths(kind)
-    if os.path.isfile(own):
+    own = _paths(kind)
+    if kind == "work" or os.path.isfile(own):
         return own, True
     shipped = os.path.join(CREW_ROOT, "examples", KINDS[kind][0])
     return (shipped, False) if os.path.isfile(shipped) else (own, False)
@@ -162,10 +135,10 @@ def _fleet_source(kind):
 def is_entry(line):
     """A registry line that names a repository, as every reader defines it.
 
-    `# and blank lines are ignored` is the rule stated in both files' own
-    headers and implemented identically in the CLI's `grep -vE`, the box-side
-    engine and `read_roster` above. Spelled once here so the console's view of
-    a file cannot drift from the engine's.
+    `# and blank lines are ignored` is the rule stated in the file's own
+    header and implemented identically in the CLI's `registry_entries` and the
+    box-side engine. Spelled once here so the console's view of a file cannot
+    drift from the engine's.
     """
     s = line.strip()
     return bool(s) and not s.startswith("#")
@@ -175,8 +148,7 @@ def read_entries(path):
     """The repositories one registry file names, in file order.
 
     A missing file is an empty registry and not an error: `notify-repos.txt` is
-    optional in a hand-built definition, and an override file's ABSENCE is the
-    inherit state this module has to be able to report.
+    optional in a hand-built definition.
     """
     try:
         with open(path, encoding="utf-8") as f:
@@ -185,64 +157,44 @@ def read_entries(path):
         return []
 
 
-def effective(kind, box):
-    """(entries, source) for one box: its selection if it has one, else the
-    fleet-wide list. `source` is `"override"` or `"fleet"`.
-
-    Existence is the test, never content. A box whose override file is EMPTY
-    has been deliberately narrowed to no repositories at all — containment
-    state the registry header calls a divergence veto — and reading that as
-    "nothing set, fall through" would silently widen the one box somebody
-    pointed at nothing.
-
-    The selection is INTERSECTED with the fleet-wide list here, and in
-    fleet-wide order, which is the read half of the containment invariant
-    above. Two consequences, both wanted: a repository dropped from the
-    fleet-wide registry leaves every box at once, including the boxes that had
-    selected it, so an operator retiring a board does it in one edit; and the
-    order a box sees is the order the operator maintains upstream, so the two
-    views read alike rather than preserving whatever order a click happened to
-    submit.
-    """
-    _, override = _paths(kind, box)
+def fleet_entries(kind):
+    """The repositories one registry names: for `work`, the fleet's one
+    (FLEET_REPO), as a list of none or one."""
+    if kind == "work":
+        repo = fleetrepo.of(CONFIG_DIR)
+        return [repo] if repo else []
     source, _ = _fleet_source(kind)
-    universe = read_entries(source)
-    if override and os.path.isfile(override):
-        chosen = set(read_entries(override))
-        return [e for e in universe if e in chosen], "override"
-    return universe, "fleet"
+    return read_entries(source)
 
 
 def snapshot(boxes):
-    """Everything the page renders, read fresh from disk on every call."""
+    """Everything the page renders, read fresh from disk on every call.
+
+    `boxes` still carries one cell per member, each the fleet's own entries:
+    the page that drew a member's Scope reads it, and a member works exactly
+    what its fleet does (#1014).
+    """
     out = {"config_dir": CONFIG_DIR, "fleet": {}, "boxes": {}}
     for kind in KINDS:
-        fleet_wide, _ = _paths(kind)
         source, own = _fleet_source(kind)
         out["fleet"][kind] = {
-            "path": fleet_wide,
-            "entries": read_entries(source),
-            # An absent fleet-wide file is worth saying out loud rather than
-            # rendering as an empty list, and it is a state the page RENDERS
-            # rather than a flag nobody reads: what is being served is then the
-            # shipped `examples/` file, which is what the transport stages too,
-            # so an operator who cannot see the difference would read nine
-            # inherited notify targets as a list they were free to replace.
+            "path": _paths(kind),
+            "entries": fleet_entries(kind),
+            # An absent notify file is worth saying out loud rather than
+            # rendering as an empty list: what is being served is then the
+            # shipped `examples/` file, which is what the transport stages too.
             "present": own,
             "served_from": None if own else source,
         }
+    # The fleet's repository is a key, and a definition still naming its work
+    # in repos.txt does not run until migrated (#1014): the page says why.
+    out["fleet"]["work"]["key"] = WORK_KEY
+    out["fleet"]["work"]["problem"] = fleetrepo.problem(CONFIG_DIR)
     for box in boxes:
-        cell = {}
-        for kind in KINDS:
-            entries, source = effective(kind, box)
-            _, override = _paths(kind, box)
-            cell[kind] = {
-                "entries": entries,
-                "source": source,
-                "inherited": source == "fleet",
-                "path": override,
-            }
-        out["boxes"][box] = cell
+        out["boxes"][box] = {
+            kind: {"entries": out["fleet"][kind]["entries"], "source": "fleet",
+                   "inherited": True, "path": None}
+            for kind in KINDS}
     return out
 
 
@@ -291,7 +243,7 @@ def _probe_reachable(repo):
     return False, "the fleet cannot reach it: %s" % detail
 
 
-def validate(entries, probe=None, within=None):
+def validate(entries, probe=None):
     """(clean, error) — the submitted list, or the first reason to refuse it.
 
     Reachability is asked only of entries this edit ADDS; `probe` is the set
@@ -299,15 +251,6 @@ def validate(entries, probe=None, within=None):
     a repository renamed, archived out of view, or moved to another fleet —
     must not block every unrelated edit to the same registry, and above all
     must not block its own REMOVAL, which is the repair for it.
-
-    `within` bounds the submission to a universe, and is how a per-box
-    selection is held inside the fleet-wide registry (operator, 2026-08-29).
-    It is checked BEFORE reachability and instead of it: an entry drawn from
-    the fleet-wide list was probed when it landed there, so asking GitHub again
-    would spend a round trip per repository to re-answer a settled question
-    while the operator waits on a click. The two arguments are therefore
-    alternatives in practice — a fleet-wide write probes because its entries
-    are new to the fleet, a per-box write contains because none of its can be.
     """
     seen = []
     for raw in entries:
@@ -320,11 +263,6 @@ def validate(entries, probe=None, within=None):
                           % entry)
         if entry in seen:
             return None, "%s is listed twice" % entry
-        if within is not None and entry not in within:
-            return None, ("%s is not in the fleet-wide registry — a box can "
-                          "only watch repositories the fleet watches, so add "
-                          "it fleet-wide first and then select it here"
-                          % entry)
         seen.append(entry)
     if probe is not None:
         for entry in seen:
@@ -534,17 +472,30 @@ def _journal(actor, action, path, box, entries, added, removed):
 
 
 def _one_repository(kind, clean):
-    """One fleet, one repository (#932, Q1): a project fleet's work registry
-    names exactly one. The host chairs are exempt — their home is the first
-    entry and the rest is what they watch. A legacy fleet with several keeps
-    running (and is reported); what it cannot do is save a second one."""
-    if kind != "work" or len(clean) <= 1:
+    """One fleet, one repository (#1014; #932 for project fleets): the work
+    registry names none or one, for every fleet, the host chairs included —
+    the same refusal `crew init --fleet <id> --repo` gives a second --repo."""
+    if kind != "work":
         return ""
-    from floor.roster import _project_fleet
-    if not _project_fleet():
+    if len(clean) == 1 and not fleetrepo.RE_REPO.match(clean[0]):
+        return "%r is not one owner/name repository FLEET_REPO can name" % clean[0]
+    if len(clean) <= 1:
         return ""
-    return ("one repository per fleet: the work registry names one, not %d (%s) — "
-            "a second repository is a fleet of its own" % (len(clean), ", ".join(map(str, clean))))
+    return ("one fleet, one repository (#1014): a fleet works one, not %d (%s) — "
+            "make a new fleet for another repository (the floor's New fleet, or "
+            "crew init --fleet <id> --repo <owner/name>)"
+            % (len(clean), ", ".join(map(str, clean))))
+
+
+def _write_work(clean):
+    """Set FLEET_REPO in fleet.conf to the one entry (or empty), as a line
+    edit under the panel's fleet.conf lock. Returns (added, removed)."""
+    from floor import panel
+    before = fleet_entries("work")
+    with panel._LOCK:
+        panel._rewrite(_paths("work"), {WORK_KEY: clean[0] if clean else ""})
+    return ([e for e in clean if e not in before],
+            [e for e in before if e not in clean])
 
 
 def set_fleet(kind, entries, actor=""):
@@ -561,10 +512,10 @@ def set_fleet(kind, entries, actor=""):
     Everything from the read of the current list to the record runs under this
     kind's lock, so the change this reports is the change it made.
     """
-    path, _ = _paths(kind)
+    path = _paths(kind)
     with _LOCKS[kind]:
         source, own = _fleet_source(kind)
-        clean, err = validate(entries, probe=set(read_entries(source)))
+        clean, err = validate(entries, probe=set(fleet_entries(kind)))
         if err:
             return None, err
         err = _one_repository(kind, clean)
@@ -574,90 +525,13 @@ def set_fleet(kind, entries, actor=""):
         if not ok:
             return None, why
         try:
-            added, removed = _rewrite(path, clean, base=None if own else source)
+            if kind == "work":
+                added, removed = _write_work(clean)
+            else:
+                added, removed = _rewrite(path, clean, base=None if own else source)
         except OSError as e:
             return None, _rewrite_refusal(path, e)
         recorded, jerr = _journal(actor, "set-fleet:%s" % kind, path, None,
                                   clean, added, removed)
         return {"kind": kind, "scope": "fleet", "path": path, "entries": clean,
                 "added": added, "removed": removed, "recorded": recorded}, jerr
-
-
-def set_override(kind, box, entries, actor=""):
-    """Write one box's selection from the fleet-wide registry. (result, error).
-
-    Bounded by the fleet-wide list and not probed: every candidate is already
-    in that list, so the reachability question this edit could ask was answered
-    when the entry landed there (see `validate`). What replaces the probe is
-    containment — an entry the fleet-wide registry does not name is refused
-    here with its reason, which is D3's "refused at the edit" applied to the
-    invariant the operator stated on 2026-08-29.
-
-    A fleet-wide registry that is EMPTY or absent refuses every non-empty
-    selection, and says so as itself rather than as five containment failures
-    in a row: there is nothing to select from, and the operator's next move is
-    a fleet-wide edit and not a narrower box.
-
-    The three outcomes are `set_fleet`'s, and the lock is the same one: the
-    universe this validates against is the fleet-wide list, so a selection can
-    never be checked against a list another thread is in the middle of
-    replacing.
-    """
-    _, path = _paths(kind, box)
-    with _LOCKS[kind]:
-        source, _ = _fleet_source(kind)
-        universe = read_entries(source)
-        wanted = [str(e).strip() for e in entries if str(e).strip()]
-        if wanted and not universe:
-            return None, ("the fleet-wide %s registry names no repositories, "
-                          "so there is nothing for %s to select — edit the "
-                          "fleet-wide list first" % (kind, box))
-        clean, err = validate(wanted, within=set(universe))
-        if err:
-            return None, err
-        ok, why = _journal_writable()
-        if not ok:
-            return None, why
-        try:
-            added, removed = _rewrite(path, clean)
-        except OSError as e:
-            return None, _rewrite_refusal(path, e)
-        recorded, jerr = _journal(actor, "set-override:%s" % kind, path, box,
-                                  clean, added, removed)
-        entries_, esource = effective(kind, box)
-        return {"kind": kind, "scope": "override", "box": box, "path": path,
-                "entries": entries_, "source": esource, "added": added,
-                "removed": removed, "recorded": recorded}, jerr
-
-
-def clear_override(kind, box, actor=""):
-    """Remove one box's override so it inherits again. Returns (result, error).
-
-    Clearing an override the box does not have is NOT an error and not a
-    no-op's silence either: it reports `cleared: False` and the box's state,
-    which is what a console owes an operator who clicked Inherit on a cell that
-    was already inheriting. Only a file that could not be removed fails.
-
-    A clear that has nothing to remove writes nothing, so it asks nothing of
-    the journal either: the record is a precondition of a WRITE, and reporting
-    "already inheriting" is not one.
-    """
-    _, path = _paths(kind, box)
-    with _LOCKS[kind]:
-        had = os.path.isfile(path)
-        removed = read_entries(path) if had else []
-        jerr, recorded = "", True
-        if had:
-            ok, why = _journal_writable()
-            if not ok:
-                return None, why
-            try:
-                os.remove(path)
-            except OSError as e:
-                return None, "could not clear the override for %s: %s" % (box, e)
-            recorded, jerr = _journal(actor, "clear-override:%s" % kind, path,
-                                      box, None, [], removed)
-        entries, source = effective(kind, box)
-        return {"kind": kind, "scope": "override", "box": box, "path": path,
-                "cleared": had, "entries": entries, "source": source,
-                "recorded": recorded}, jerr

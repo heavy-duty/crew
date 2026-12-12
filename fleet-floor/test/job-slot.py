@@ -24,7 +24,7 @@ os.environ["CREW_FLOOR_CREW_CLI"] = STUB
 os.environ["CREW_HOST_STATE_DIR"] = os.path.join(TMP, "state")
 os.environ["CREW_CONFIG_DIR"] = os.path.join(TMP, "config")
 os.makedirs(os.environ["CREW_CONFIG_DIR"], exist_ok=True)
-for name in ("fleet.roster", "fleet.conf", "repos.txt"):
+for name in ("fleet.roster", "fleet.conf"):
     open(os.path.join(os.environ["CREW_CONFIG_DIR"], name), "w").close()
 
 HERE = os.path.dirname(os.path.abspath(__file__))

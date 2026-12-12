@@ -59,7 +59,7 @@ os.environ["CREW_GITHUB_API"] = "http://127.0.0.1:%d" % HTTPD.server_address[1]
 os.environ["CREW_FLEETS_DIR"] = os.path.join(TMP, "no-fleets")
 os.environ["CREW_ETC_DIR"] = os.path.join(TMP, "etc")
 os.makedirs(os.environ["CREW_CONFIG_DIR"])
-for name in ("fleet.roster", "fleet.conf", "repos.txt"):
+for name in ("fleet.roster", "fleet.conf"):
     open(os.path.join(os.environ["CREW_CONFIG_DIR"], name), "w").close()
 
 HERE = os.path.dirname(os.path.abspath(__file__))

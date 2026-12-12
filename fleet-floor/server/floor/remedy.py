@@ -18,8 +18,8 @@ can post one.
 WHAT THE ENGINE DOES, on the floor's one worker (maintain.Asks):
 
   1. Reads the message again, trusting none of the server's checks: the repo
-     is the mechanic's home (the first entry of this chair fleet's
-     repos.txt); the issue is one the host staged for the wake (its own copy,
+     is the mechanic's home (this chair fleet's
+     FLEET_REPO); the issue is one the host staged for the wake (its own copy,
      services.staged_path, never the box's); the action is in the
      vocabulary; the target is a box the host staged AND, read now, a member
      of a project fleet's roster (never a chair); a hold's lane and time
@@ -124,7 +124,7 @@ def _res(outcome, reason, **kw):
 # --------------------------------------------------------------------------
 
 def home_repo():
-    """The mechanic's home: the first entry of this chair fleet's repos.txt."""
+    """The mechanic's home: this chair fleet's FLEET_REPO (#1014)."""
     repos = maintain.fleet_repos()
     return repos[0] if repos else None
 
@@ -186,7 +186,7 @@ def parse(msg, home, stage, members, now):
     Refused(kind=invalid). Every check the MCP server made is made again
     here, against the host's own facts."""
     if not home:
-        raise Refused("the mechanic has no home repository (its repos.txt is empty)", "invalid")
+        raise Refused("the mechanic has no home repository (its FLEET_REPO is empty)", "invalid")
     repo = msg.get("repo")
     if not isinstance(repo, str) or repo.lower() != home.lower():
         raise Refused("repo must be the mechanic's home, %s" % home, "invalid")

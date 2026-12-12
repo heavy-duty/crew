@@ -153,7 +153,7 @@ t platform-declares-rig-0.4.1 0.4.1 "$(. "$ROOT/shared/lib/platform.sh"; echo "$
 
 # --- the CLI's doors -----------------------------------------------------------------
 CONF="$TMP/conf"; mkdir -p "$CONF"
-cp "$ROOT/examples/fleet.conf" "$ROOT/examples/repos.txt" "$ROOT/examples/notify-repos.txt" "$ROOT/examples/doctrine.conf" "$CONF/"
+cp "$ROOT/examples/fleet.conf" "$ROOT/examples/notify-repos.txt" "$ROOT/examples/doctrine.conf" "$CONF/"
 printf 'w1 codex reviewer\n' >"$CONF/fleet.roster"
 cli() { printf 'ghp_fixture\n' | env CREW_CONFIG_DIR="$CONF" "$@" bash "$ROOT/cli/crew" login w1 gh 2>&1; }
 reset_calls; cli BE_VERSION=0.11.0 >/dev/null

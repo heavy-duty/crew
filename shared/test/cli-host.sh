@@ -64,8 +64,7 @@ OFROOT="$TMP/overlap-fleet"
 OFSHIM="$TMP/overlap-bin"
 mkdir -p "$OFROOT" "$OFSHIM"
 printf 'fixture-box claude builder\n' >"$OFROOT/fleet.roster"
-printf 'fixture/overlap\n' >"$OFROOT/repos.txt"
-printf 'FLEET_BENCH="local-reviewer"\nFLEET_TRIAGE="local-triage"\nFLEET_HUMAN="local-operator"\n' \
+printf 'FLEET_REPO=fixture/overlap\nFLEET_BENCH="local-reviewer"\nFLEET_TRIAGE="local-triage"\nFLEET_HUMAN="local-operator"\n' \
   >"$OFROOT/fleet.conf"
 cat >"$OFSHIM/box" <<'EOF'
 #!/usr/bin/env bash
@@ -94,7 +93,7 @@ cat >"$OFSHIM/jq" <<'EOF'
 exec "$REAL_JQ" "$@"
 EOF
 chmod +x "$OFSHIM/box" "$OFSHIM/gh" "$OFSHIM/jq"
-before_registry="$(cat "$OFROOT/repos.txt")"
+before_registry="$(cat "$OFROOT/fleet.conf")"
 GH_CALLS="$TMP/overlap-gh-calls"
 overlap_out="$(env CREW_CONFIG_DIR="$OFROOT" EVENT_PAYLOAD=foreign FOREIGN_ACTOR=other-builder GH_CALLS="$GH_CALLS" \
   PATH="$OFSHIM:$PATH" bash "$ROOT/cli/crew" up --dry-run 2>&1)"
@@ -105,7 +104,7 @@ esac
 t fleet-overlap-names-repo-and-foreign-actor named "$r1"
 case "$overlap_out" in *"registries LEFT UNCHANGED"*"operators must decide"*) r1=operator ;; *) r1=actioned ;; esac
 t fleet-overlap-resolution-is-operator operator "$r1"
-t fleet-overlap-does-not-edit-registry "$before_registry" "$(cat "$OFROOT/repos.txt")"
+t fleet-overlap-does-not-edit-registry "$before_registry" "$(cat "$OFROOT/fleet.conf")"
 
 stderr_out="$(env CREW_CONFIG_DIR="$OFROOT" EVENT_PAYLOAD=foreign FOREIGN_ACTOR=other-builder \
   JQ_SUCCESS_STDERR='synthetic jq warning' GH_CALLS="$GH_CALLS" PATH="$OFSHIM:$PATH" \
@@ -122,9 +121,8 @@ disjoint_out="$(env CREW_CONFIG_DIR="$OFROOT" GH_CALLS="$GH_CALLS" PATH="$OFSHIM
   bash "$ROOT/cli/crew" up --dry-run 2>&1)"
 case "$disjoint_out" in *"WARN one-repo-one-fleet"*) r1=NOISY ;; *) r1=silent ;; esac
 t fleet-disjoint-is-silent silent "$r1"
-t fleet-disjoint-does-not-edit-registry "$before_registry" "$(cat "$OFROOT/repos.txt")"
+t fleet-disjoint-does-not-edit-registry "$before_registry" "$(cat "$OFROOT/fleet.conf")"
 
-printf 'fixture/overlap\nfixture/zlater\n' >"$OFROOT/repos.txt"
 if unreadable_out="$(env CREW_CONFIG_DIR="$OFROOT" EVENT_PAYLOAD=unreadable GH_CALLS="$GH_CALLS" \
   PATH="$OFSHIM:$PATH" bash "$ROOT/cli/crew" up --dry-run 2>&1)"; then
   r1=survived
@@ -137,17 +135,11 @@ case "$unreadable_out" in
   *) r1=SILENT ;;
 esac
 t fleet-overlap-unreadable-payload-names-repo named "$r1"
-case "$unreadable_out" in
-  *"WARN one-repo-one-fleet: foreign claim by @other-builder in registered repo fixture/zlater"*) r1=continued ;;
-  *) r1=STOPPED ;;
-esac
-t fleet-overlap-unreadable-payload-continues continued "$r1"
 
 empty_out="$(env CREW_CONFIG_DIR="$OFROOT" EVENT_PAYLOAD=empty GH_CALLS="$GH_CALLS" \
   PATH="$OFSHIM:$PATH" bash "$ROOT/cli/crew" up --dry-run 2>&1)"
 case "$empty_out" in *"one-repo-one-fleet"*) r1=NOISY ;; *) r1=silent ;; esac
 t fleet-overlap-empty-array-is-silent silent "$r1"
-printf 'fixture/overlap\n' >"$OFROOT/repos.txt"
 if grep -q 'repos/fixture/outside/events' "$GH_CALLS"; then r1=QUERIED; else r1=silent; fi
 t fleet-out-of-scope-activity-is-not-queried silent "$r1"
 
@@ -486,7 +478,7 @@ CVXCONF="$TMP/recovery-fleet"
 mkdir -p "$CVXROOT/crew-unconverged" "$CVXSHIM" "$CVXCONF"
 printf 'crew-unconverged kimi reviewer\n' >"$CVXCONF/fleet.roster"
 printf 'FLEET_BENCH="b"\nFLEET_TRIAGE="t"\nFLEET_HUMAN="h"\n' >"$CVXCONF/fleet.conf"
-printf 'owner/repo\n' >"$CVXCONF/repos.txt"
+printf 'FLEET_REPO=owner/repo\n' >>"$CVXCONF/fleet.conf"
 cat >"$CVXSHIM/box" <<'CVEOF'
 #!/usr/bin/env bash
 case "$1" in
@@ -790,7 +782,7 @@ UPSTATE="$TMP/up-dry-run-state"
 UPCALLS="$TMP/up-dry-run-calls"
 UP_VERSION="$(head -1 "$ROOT/VERSION" | tr -d '\r\n')"
 mkdir -p "$UPCONF" "$UPSHIM"
-cp "$ROOT/examples/fleet.conf" "$ROOT/examples/repos.txt" \
+cp "$ROOT/examples/fleet.conf" \
   "$ROOT/examples/notify-repos.txt" "$ROOT/examples/doctrine.conf" "$UPCONF/"
 cat >"$UPCONF/fleet.roster" <<'EOF'
 fresh claude builder
@@ -899,7 +891,7 @@ CACONF="$TMP/create-all-config"
 CASHIM="$TMP/create-all-bin"
 CA_CALLS="$TMP/create-all-calls"
 mkdir -p "$CACONF" "$CASHIM"
-cp "$ROOT/examples/fleet.conf" "$ROOT/examples/repos.txt" \
+cp "$ROOT/examples/fleet.conf" \
   "$ROOT/examples/notify-repos.txt" "$CACONF/"
 cat >"$CACONF/fleet.roster" <<'EOF'
 one claude triage
@@ -1123,7 +1115,7 @@ t cli-fallback-banner-is-on-stderr rows-only "$r1"
 OPCONF="$TMP/op-config"
 mkdir -p "$OPCONF"
 cp "$ROOT/examples/fleet.roster" "$ROOT/examples/fleet.conf" "$OPCONF/"
-printf '# an operator registry\nfixture/operator-repo\n' >"$OPCONF/repos.txt"
+printf 'FLEET_REPO=fixture/operator-repo\n' >>"$OPCONF/fleet.conf"
 printf '# an operator notify registry\nfixture/operator-repo\n' >"$OPCONF/notify-repos.txt"
 opcrew() {
   (cd "$FBPWD" && env -u XDG_CONFIG_HOME -u CREW_ROSTER CREW_CONFIG_DIR="$OPCONF" \
@@ -1164,11 +1156,13 @@ case "$pwdcrew_out" in
 esac
 t cli-pwd-is-not-a-fleet-definition BANNERED "$r1"
 
-# The shipped registry ships EMPTY. Asserted by parsing rather than by diffing
-# a literal, so a future edit that re-adds a live repository reds this instead
-# of shipping a scaffold aimed at somebody else's board.
-t cli-examples-registry-is-empty 0 \
-  "$(grep -cvE '^[[:space:]]*(#|$)' "$ROOT/examples/repos.txt" || true)"
+# The shipped repository ships EMPTY (#1014: FLEET_REPO). Asserted by parsing
+# rather than by diffing a literal, so a future edit that names a live
+# repository reds this instead of shipping a scaffold aimed at somebody else's
+# board.
+t cli-examples-fleet-repo-is-empty "" \
+  "$(sed -n 's/^FLEET_REPO=//p' "$ROOT/examples/fleet.conf" | tr -d "\"'")"
+t cli-examples-ship-no-repos-txt no "$([ -e "$ROOT/examples/repos.txt" ] && echo yes || echo no)"
 
 # ...and the same must be true one hop later, of what an operator actually
 # gets: `crew init` seeds from examples/, so a fresh fleet definition starts
@@ -1176,30 +1170,15 @@ t cli-examples-registry-is-empty 0 \
 INIT_TARGET="$TMP/init-seeded"
 init_rc="$(fbrc init "$INIT_TARGET")"
 t cli-init-still-works-under-fallback 0 "$init_rc"
-t cli-init-seeds-an-empty-registry 0 \
-  "$(grep -cvE '^[[:space:]]*(#|$)' "$INIT_TARGET/repos.txt" 2>/dev/null || true)"
+t cli-init-seeds-an-empty-fleet-repo "" \
+  "$(sed -n 's/^FLEET_REPO=//p' "$INIT_TARGET/fleet.conf" | tr -d "\"'")"
 
 # Validation parity: the completeness check ran only for operator definitions,
 # so the LEAST trusted directory got the LEAST verification. Both directions
 # are asserted, because the property is that the check does not care who wrote
 # the directory.
-FBROOT="$TMP/fallback-root"
-mkdir -p "$FBROOT/cli"
-cp "$CLIBIN" "$FBROOT/cli/crew"
-cp "$ROOT/VERSION" "$FBROOT/VERSION"
-ln -s "$SHARED" "$FBROOT/shared"
-cp -R "$ROOT/examples" "$FBROOT/examples"
-rm -f "$FBROOT/examples/repos.txt"
-fb_incomplete="$( (cd "$FBPWD" && env -u CREW_CONFIG_DIR -u XDG_CONFIG_HOME -u CREW_ROSTER \
-  HOME="$FBHOME" PATH="$CLISHIM:$PATH" bash "$FBROOT/cli/crew" status 2>&1) )"
-case "$fb_incomplete" in
-  *"is incomplete; missing: repos.txt"*) r1=refused ;;
-  *) r1="$fb_incomplete" ;;
-esac
-t cli-fallback-incompleteness-is-fatal refused "$r1"
-
-# fleet.conf is named by the same criterion, so it is asserted by the same
-# route rather than assumed to follow from repos.txt.
+# fleet.conf is the one required file beside the roster (#1014: repos.txt is
+# no longer part of a definition).
 FBROOT2="$TMP/fallback-root-noconf"
 mkdir -p "$FBROOT2/cli"
 cp "$CLIBIN" "$FBROOT2/cli/crew"
@@ -1217,12 +1196,12 @@ t cli-fallback-missing-fleet-conf-is-fatal refused "$r1"
 
 OPINCOMPLETE="$TMP/op-incomplete"
 mkdir -p "$OPINCOMPLETE"
-cp "$ROOT/examples/fleet.roster" "$ROOT/examples/fleet.conf" "$OPINCOMPLETE/"
+cp "$ROOT/examples/fleet.roster" "$OPINCOMPLETE/"
 op_incomplete="$( (cd "$FBPWD" && env -u XDG_CONFIG_HOME -u CREW_ROSTER \
   CREW_CONFIG_DIR="$OPINCOMPLETE" HOME="$FBHOME" PATH="$CLISHIM:$PATH" \
   bash "$CLIBIN" status 2>&1) )"
 case "$op_incomplete" in
-  *"is incomplete; missing: repos.txt"*) r1=refused ;;
+  *"is incomplete; missing: fleet.conf"*) r1=refused ;;
   *) r1="$op_incomplete" ;;
 esac
 t cli-operator-incompleteness-is-fatal refused "$r1"

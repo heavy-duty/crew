@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from floor import FLOOR_ENVELOPE
 from floor.ping import log, run
-from floor.registry import KINDS, clear_override, set_fleet, set_override
+from floor.registry import KINDS, set_fleet
 from floor.roster import CONFIG_DIR, CREW_ROOT, RosterChanged, box_states, read_roster, roster_set
 from floor.credentials import credentials_set
 from floor.pool import ACTIONS as POOL_ACTIONS, pool_command
@@ -228,9 +228,9 @@ echo "session started; log $slog"
 
 
 def registry_command(action, box, body, actor):
-    """The three registry writes (#488). Returns (http_status, result dict).
+    """The registry write (#488, #1014). Returns (http_status, result dict).
 
-    Split out of `do_command`'s ladder rather than adding three more `elif`
+    Split out of `do_command`'s ladder rather than adding more `elif`
     arms to it, because these share nothing with the arms around them: no
     `box exec`, no host verb, no per-box row, and — the reason it matters —
     NO REFRESH. Every other action changes what the fleet snapshot renders, so
@@ -258,13 +258,9 @@ def registry_command(action, box, body, actor):
     if kind not in KINDS:
         return 400, {"ok": False, "error": "unknown registry %r" % kind}
 
-    if action == "registry-set":
-        result, err = set_fleet(kind, list(body.get("entries") or []), actor)
-    elif action == "registry-override":
-        result, err = set_override(kind, box, list(body.get("entries") or []),
-                                   actor)
-    else:
-        result, err = clear_override(kind, box, actor)
+    # One write: the fleet's (#1014). A member's own scope (registry-override,
+    # registry-inherit) is gone — every member works the fleet's repository.
+    result, err = set_fleet(kind, list(body.get("entries") or []), actor)
 
     if err and result is not None:
         return 500, {"ok": False, "action": action, "error": err,
@@ -343,16 +339,14 @@ def _do_command(fleet, body, actor=""):
     roster = {u["box"]: u for u in read_roster()}
     fleet_wide = {"start-all", "stop-all", "wake-silent", "registry-set", "roster-set",
                   "pool-add", "pool-rotate", "pool-rm", "pool-chat", "panel-set"}
-    registry = {"registry-set", "registry-override", "registry-inherit"}
+    registry = {"registry-set"}
 
     if action not in fleet_wide:
         if box not in roster:
             return 400, {"ok": False, "error": "unknown box %r" % box}
 
-    # AFTER the roster check and before everything else. The per-box writes
-    # need `box` to name a real roster member — an override file for a box that
-    # is not in the fleet is a file nothing will ever read — and the fleet-wide
-    # write needs no box at all, which is why it joins the set above.
+    # AFTER the roster check and before everything else. The fleet-wide write
+    # needs no box at all, which is why it joins the set above.
     if action in registry:
         return registry_command(action, box, body, actor)
     if action == "credentials-set":

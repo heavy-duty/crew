@@ -28,8 +28,13 @@ t "pages: the poll calls it" 2 "$(grep -c 'pageOnPoll();' "$APP")"
 PG_ACTS="$(sed -n '/^\/\* ===================== pages, not modals (#870)/,/^function pageCredSet/p' "$APP" \
   | grep -oE 'act\("[a-z:]+"(\+box)?,"[a-z-]+"' | sed -E 's/.*,"([a-z-]+)"$/\1/' | sort -u | paste -sd' ' -)"
 t "pages: every write is an existing action" "panel-set registry-inherit registry-override registry-set roster-set" "$PG_ACTS"
-for a in roster-set registry-set registry-override registry-inherit credentials-set power-on power-off pause resume; do
+for a in roster-set registry-set credentials-set power-on power-off pause resume; do
   t "pages: the collector has $a" 1 "$(grep -c "\"$a\"" "$FLOOR/server/floor/actions.py" | awk '{print ($1>0)}')"
+done
+# Scope's two writes are gone from the collector (#1014); the page that still
+# sends them leaves the repo with the world (crew-world).
+for a in registry-override registry-inherit; do
+  t "pages: the collector no longer takes $a" 0 "$(grep -c "\"$a\"" "$FLOOR/server/floor/actions.py" || true)"
 done
 
 # #874 finding: a refused write is said BESIDE its control, not only in the

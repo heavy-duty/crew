@@ -17,11 +17,9 @@ for _k in ("FLOOR_FIXTURE", "FLOOR_TEST_FIXTURE", "CREW_FLOOR_ROSTER"):
 os.environ["CREW_FLEETS_DIR"] = os.path.join(TMP, "no-fleets")
 with open(os.path.join(CONF, "fleet.roster"), "w") as f:
     f.write("lf-triage claude triage\nlf-builder claude builder\nlf-reviewer claude reviewer\n")
-with open(os.path.join(CONF, "repos.txt"), "w") as f:
-    f.write("acme/site\n")
 FLEET_CONF = os.path.join(CONF, "fleet.conf")
 with open(FLEET_CONF, "w") as f:
-    f.write('# the panel\nFLEET_BENCH="old-a old-b"\nFLEET_TRIAGE="dan-claude-bot"\nFLEET_HUMAN="danmt"\nHOST_SCHEDULE=on\n')
+    f.write('# the panel\nFLEET_BENCH="old-a old-b"\nFLEET_TRIAGE="dan-claude-bot"\nFLEET_HUMAN="danmt"\nHOST_SCHEDULE=on\nFLEET_REPO=acme/site\n')
 with open(os.path.join(CONF, "store", "staged", "lf-builder.bench"), "w") as f:
     f.write("old-a old-b\n")
 

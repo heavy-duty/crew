@@ -109,10 +109,6 @@ if [ -z "$REGISTRY" ]; then
   printf 'drill/installer-rehearsal\n' >"$REGISTRY"
 fi
 [ -f "$REGISTRY" ] || { echo "registry '$REGISTRY' is not a file" >&2; exit 1; }
-if [ "$(normalize_registry "$REGISTRY")" = "$(normalize_registry "$TREE/examples/repos.txt")" ]; then
-  echo "refusing registry '$REGISTRY' — it is byte-equivalent to the shipped examples/repos.txt scaffold; an installer drill box must use a narrowed, non-production repos.txt" >&2
-  exit 1
-fi
 registry_count="$(normalize_registry "$REGISTRY" | grep -c . || true)"
 [ "$registry_count" -eq 1 ] ||
   { echo "refusing registry '$REGISTRY' — installer drill requires exactly one sandbox repo, found $registry_count" >&2; exit 1; }
@@ -320,7 +316,8 @@ CONFIG="$WORK/config"
 "$CREW_BIN/crew" init "$CONFIG" >/dev/null 2>&1 ||
   { fail "create drill fleet definition"; exit 1; }
 printf '%s %s %s\n' "$BOX_NAME" "$BOX_AGENT" "${BOX_ROLES// /,}" >"$CONFIG/fleet.roster"
-cp "$REGISTRY" "$CONFIG/repos.txt"
+# The fleet's one repository (#1014): the drill's sandbox.
+printf 'FLEET_REPO=%s\n' "$SANDBOX" >>"$CONFIG/fleet.conf"
 export CREW_CONFIG_DIR="$CONFIG" CREW_EXPECT_OPERATOR_CONFIG=1
 export HOME="$OPERATOR_HOME"
 

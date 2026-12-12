@@ -108,7 +108,7 @@ ok "chairs: two sandboxes, the chairs' home and the project fleet's repository"
 
 # --- the project fleet and its one member, the target: a real box ---
 "$CREW" init --fleet proj >/dev/null 2>&1 || { fail "chairs: the project fleet made by crew init"; exit 0; }
-echo "$PROJ_R" >"$CREW_FLEETS_DIR/proj/repos.txt"
+echo "FLEET_REPO=$PROJ_R" >>"$CREW_FLEETS_DIR/proj/fleet.conf"
 printf '%s %s builder size=s\n' "$TARGET_BOX" "$AGENT" >>"$CREW_FLEETS_DIR/proj/fleet.roster"
 MINTED="$MINTED $TARGET_BOX"
 "$CREW" --fleet proj up "$TARGET_BOX" >"$TMP/up-target.out" 2>&1

@@ -25,13 +25,18 @@ TMP = tempfile.mkdtemp(prefix="crew-engine-")
 os.environ["CREW_ENGINE_DIR"] = os.path.join(TMP, "state", "engine")
 os.environ["CREW_HOST_STATE_DIR"] = os.path.join(TMP, "state")
 os.environ["CREW_CONFIG_DIR"] = os.path.join(TMP, "config")
-os.environ["CREW_FLEETS_DIR"] = os.path.join(TMP, "no-fleets")
+os.environ["CREW_FLEETS_DIR"] = os.path.join(TMP, "fleets")
 os.environ["CREW_ETC_DIR"] = os.path.join(TMP, "etc")
 os.makedirs(os.environ["CREW_CONFIG_DIR"])
 for name in ("fleet.roster", "fleet.conf"):
     open(os.path.join(os.environ["CREW_CONFIG_DIR"], name), "w").close()
-with open(os.path.join(os.environ["CREW_CONFIG_DIR"], "repos.txt"), "w") as f:
-    f.write("# the work registry\nacme/site\nnobody/elsewhere  # not installed\n")
+# Two fleets, one repository each (#1014): one the App is installed on, one not.
+for _fid, _repo in (("one", "acme/site"), ("two", "nobody/elsewhere")):
+    _d = os.path.join(TMP, "fleets", _fid)
+    os.makedirs(_d)
+    open(os.path.join(_d, "fleet.roster"), "w").close()
+    with open(os.path.join(_d, "fleet.conf"), "w") as f:
+        f.write("FLEET_REPO=%s  # the fleet's one\n" % _repo)
 
 KEY = os.path.join(TMP, "app.pem")
 PUB = os.path.join(TMP, "app.pub")

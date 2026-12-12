@@ -26,7 +26,7 @@ os.environ["CREW_FLOOR_CREW_CLI"] = STUB
 os.environ["CREW_HOST_STATE_DIR"] = os.path.join(TMP, "state")
 os.environ["CREW_CONFIG_DIR"] = os.path.join(TMP, "config")
 os.makedirs(os.environ["CREW_CONFIG_DIR"], exist_ok=True)
-for name in ("fleet.conf", "repos.txt"):
+for name in ("fleet.conf",):
     open(os.path.join(os.environ["CREW_CONFIG_DIR"], name), "w").close()
 with open(os.path.join(os.environ["CREW_CONFIG_DIR"], "fleet.roster"), "w") as f:
     f.write("b1 claude builder\n")

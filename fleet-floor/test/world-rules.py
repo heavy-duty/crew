@@ -20,10 +20,8 @@ os.environ["CREW_FLEETS_DIR"] = os.path.join(TMP, "no-fleets")
 os.environ["CREW_DATA_DIR"] = os.path.join(TMP, "data")
 with open(os.path.join(CONF, "fleet.roster"), "w") as f:
     f.write("w-triage claude triage\n")
-with open(os.path.join(CONF, "repos.txt"), "w") as f:
-    f.write("acme/site\n")
 with open(os.path.join(CONF, "fleet.conf"), "w") as f:
-    f.write("FLEET_HUMAN=fixture\n")
+    f.write("FLEET_HUMAN=fixture\nFLEET_REPO=acme/site\n")
 PAGE = os.path.join(TMP, "page")
 os.makedirs(os.path.join(PAGE, "assets"))
 os.environ["CREW_FLOOR_WORLD_DIR"] = PAGE

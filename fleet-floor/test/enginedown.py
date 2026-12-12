@@ -34,7 +34,7 @@ os.environ["CREW_CONFIG_DIR"] = os.path.join(TMP, "config")
 os.environ["CREW_FLEETS_DIR"] = os.path.join(TMP, "no-fleets")
 os.environ["CREW_ETC_DIR"] = os.path.join(TMP, "etc")
 os.makedirs(os.environ["CREW_CONFIG_DIR"])
-for name in ("fleet.roster", "fleet.conf", "repos.txt"):
+for name in ("fleet.roster", "fleet.conf"):
     open(os.path.join(os.environ["CREW_CONFIG_DIR"], name), "w").close()
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -55,14 +55,36 @@ def t(name, want, got):
         print("FAIL enginedown: %s  — expected [%r] got [%r]" % (name, want, got))
 
 
+# What each fixture fleet's timer reaches, by its directory. A fleet works ONE
+# repository (#1014), so `scheduled_repos` reads one per fleet — asserted on
+# real definitions below. The engine-down rules themselves are over a mapping
+# of repositories to fleets, and the cases after that drive them with several
+# repositories to one fleet (the fleet-wide rule at scale), so the mapping is
+# handed to them from here rather than from definitions that can no longer
+# say it.
+REACH = {}
+
+
 def fleet(name, repos, conf=""):
     d = os.path.join(TMP, "fleets", name)
     os.makedirs(d, exist_ok=True)
-    with open(os.path.join(d, "repos.txt"), "w") as f:
-        f.write("# the work registry\n" + "".join(r + "\n" for r in repos))
     with open(os.path.join(d, "fleet.conf"), "w") as f:
-        f.write(conf)
+        f.write(conf + ("FLEET_REPO=%s\n" % repos[0] if repos else ""))
+    REACH[d] = (repos, "HOST_SCHEDULE=off" in conf and not conf.lstrip().startswith("#"))
     return d
+
+
+def reach_map(fleets):
+    """{repo (lower): fleet} over REACH, first fleet by name, as scheduled_repos
+    orders it."""
+    out = {}
+    for name, d in sorted(fleets.items()):
+        repos, off = REACH.get(d, ([], False))
+        if off:
+            continue
+        for r in repos:
+            out.setdefault(r.split("#", 1)[0].strip().lower(), name)
+    return out
 
 
 def rec(exit_code, repo="acme/site"):
@@ -147,11 +169,18 @@ def main():
     t("note-a-pass-resets-misses", None, maintain.health()["acme/site"].get("misses"))
 
     # --- which repositories are judged ------------------------------------------------------
+    one = {"alpha": fleet("one-alpha", ["Acme/Site"]),
+           "beta": fleet("one-beta", ["beta/off"], conf="HOST_SCHEDULE=off\n"),
+           "gamma": fleet("one-gamma", ["gamma/web"], conf="# HOST_SCHEDULE=off is not set here\n"),
+           "zeta": fleet("one-zeta", ["acme/site"])}
+    t("scheduled-repos-one-per-scheduled-fleet-first-fleet-by-name",
+      {"acme/site": "alpha", "gamma/web": "gamma"}, maintain.scheduled_repos(one))
     fleets = {"alpha": fleet("alpha", ["acme/site", "Acme/New  # moved last week", "acme/actions", "both/repo"]),
               "beta": fleet("beta", ["beta/off"], conf="HOST_SCHEDULE=off\n"),
               "gamma": fleet("gamma", ["gamma/web"], conf="# HOST_SCHEDULE=off is not set here\n"),
               "zeta": fleet("zeta", ["both/repo"])}
-    t("scheduled-repos-of-scheduled-fleets-first-fleet-by-name",
+    maintain.scheduled_repos = reach_map
+    t("reach-map-of-scheduled-fleets-first-fleet-by-name",
       {"acme/site": "alpha", "acme/new": "alpha", "acme/actions": "alpha", "both/repo": "alpha", "gamma/web": "gamma"},
       maintain.scheduled_repos(fleets))
 

@@ -235,7 +235,7 @@ calls() { grep -c "^$1" "$STATE/calls" 2>/dev/null || true; }
 bash "$CLI" init --fleet a >/dev/null 2>&1; bash "$CLI" init --fleet b >/dev/null 2>&1
 printf 'a-build claude builder\na-tri claude triage\n' >>"$FLEETS/a/fleet.roster"
 printf 'b-rev codex reviewer\nb-build claude builder\n' >>"$FLEETS/b/fleet.roster"
-echo o/a >"$FLEETS/a/repos.txt"; echo o/b >"$FLEETS/b/repos.txt"
+echo FLEET_REPO=o/a >>"$FLEETS/a/fleet.conf"; echo FLEET_REPO=o/b >>"$FLEETS/b/fleet.conf"
 for f in a b; do printf 'FLEET_MAX_RUNNING=4\nIDLE_TICKS_BEFORE_STOP=3\nHOST_TICK_READY_S=5\n' >>"$FLEETS/$f/fleet.conf"; done
 # Every member's login and an empty record, so the tick reads whose work is whose.
 for b in a-build a-tri; do CREW_CONFIG_DIR="$FLEETS/a" python3 "$ROOT/fleet-floor/server/floor/store.py" init >/dev/null; done
@@ -366,7 +366,7 @@ reset_world
 capture planner init --repo o/log --name planner-1 --login planner-bot
 t planner-init-exits-0 0 "$RC"
 t planner-init-writes-the-member "planner-1 claude planner size=s" "$(awk '!/^[[:space:]]*(#|$)/' "$FLEETS/planner/fleet.roster")"
-t planner-init-home-repo o/log "$(grep -v '^#' "$FLEETS/planner/repos.txt")"
+t planner-init-home-repo FLEET_REPO=o/log "$(grep '^FLEET_REPO=' "$FLEETS/planner/fleet.conf")"
 t planner-init-trusts-its-login planner-bot "$(bash "$CLI" policy --json | jq -r '.keys[] | select(.key == "TRUSTED_MINTERS") | .value')"
 capture planner init --repo o/log --name planner-1 --login planner-bot
 t planner-init-again-is-a-no-op 1 "$(awk '!/^[[:space:]]*(#|$)/' "$FLEETS/planner/fleet.roster" | wc -l | tr -d ' ')"

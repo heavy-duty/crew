@@ -44,8 +44,8 @@ for fid, roster in (("mechanic", "m1 claude mechanic\n"), ("site", "b1 claude bu
         f.write(roster)
     open(os.path.join(d, "fleet.conf"), "w").close()
 MECH = os.environ["CREW_CONFIG_DIR"]
-with open(os.path.join(MECH, "repos.txt"), "w") as f:
-    f.write("acme/home\n")
+with open(os.path.join(MECH, "fleet.conf"), "w") as f:
+    f.write("FLEET_REPO=acme/home\n")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "server"))

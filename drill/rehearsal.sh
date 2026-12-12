@@ -623,16 +623,14 @@ CREW_BIN="$SOURCE_TREE/cli/crew"
   || { echo "phase 1: crew init failed: $(cat "$DRILL_TMP/init.out")"; exit 1; }
 . "$ROOT/drill/model.sh"
 printf '%s %s %s%s\n' "$BOX_NAME" "$AGENT" "$ROLE" "$(drill_model_token "$AGENT")" >"$DRILL_CONFIG/fleet.roster"
-# The registry must be NON-EMPTY: production_registry()'s grep exits 1 when it
-# matches nothing, and under `set -o pipefail` that kills `crew hire` silently
-# via set -e. `crew init` cannot supply one -- since #216 it copies an
-# examples/repos.txt that ships EMPTY, precisely so a scaffold is aimed at
-# nothing -- and it must never be a production registry either, because
-# seeding a drill box from one is how #51 happened. So the drill writes its
-# own, naming a sandbox repo it mints itself. The slug is resolvable from the HOST's gh identity
+# The fleet's one repository (FLEET_REPO, #1014). `crew init` cannot supply
+# one -- since #216 it ships EMPTY, precisely so a scaffold is aimed at
+# nothing -- and it must never be a production repository either, because
+# seeding a drill box from one is how #51 happened. So the drill names its
+# own, a sandbox repo it mints itself. The slug is resolvable from the HOST's gh identity
 # (the BOX stays creds-free); phase 2 mints the repo itself.
 DRILL_HOST_ME="$(gh_login_from "$(gh api user --jq .login 2>/dev/null)")" || DRILL_HOST_ME=crew-drill
-printf '%s/crew-drill-%s\n' "$DRILL_HOST_ME" "$ROLE" >"$DRILL_CONFIG/repos.txt"
+printf 'FLEET_REPO=%s/crew-drill-%s\n' "$DRILL_HOST_ME" "$ROLE" >>"$DRILL_CONFIG/fleet.conf"
 CREW_CONFIG_DIR="$DRILL_CONFIG" "$CREW_BIN" hire "$BOX_NAME" --ref "$SOURCE_SHA" \
   || fail "crew hire"
 # `crew hire` removes ~/.crew-engine-stage AND ~/.crew-engine.tgz when it is

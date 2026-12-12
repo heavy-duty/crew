@@ -1,7 +1,7 @@
 """The host's planner of fleets, from the console (#938).
 
 The planner lives in the reserved fleet `planner` (crew planner init); its own
-repository, first in that fleet's repos.txt, holds its proposals (open issues
+repository, that fleet's FLEET_REPO (#1014), holds its proposals (open issues
 labelled `proposal`) and its decision records (issues labelled `decision`).
 This module reads both through the engine's GitHub App — the same reader the
 host tick uses for every board — and approves a proposal by labelling it
@@ -12,7 +12,6 @@ reach any member.
 
 import json
 import os
-import re
 import threading
 import time
 
@@ -21,7 +20,6 @@ from floor.fleets import list_fleets
 
 PLANNER_FLEET = "planner"
 CACHE_S = int(os.environ.get("CREW_FLOOR_PLANNER_CACHE_S", "60"))
-RE_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$")
 _lock = threading.Lock()
 _cache = {"at": 0.0, "body": None}
 
@@ -50,9 +48,10 @@ def where():
     d = _planner_dir()
     if not d:
         return None, None, None
-    home = _first(os.path.join(d, "repos.txt"), lambda t: bool(RE_REPO.match(t[0])))
+    from floor import fleetrepo
+    home = fleetrepo.of(d)
     member = _first(os.path.join(d, "fleet.roster"), lambda t: len(t) >= 3)
-    return d, (home or [None])[0], (member or [None])[0]
+    return d, home, (member or [None])[0]
 
 
 def _issues(home, label, state):

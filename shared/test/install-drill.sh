@@ -184,11 +184,11 @@ else
   ok "no-hard-coded-identity-left-in-the-fixture-roster"
 fi
 
+printf '# names nothing\n' >"$WORK/empty-registry.txt"
 if prod="$("$DRIVER" --box crew-drill-reviewer --tree "$ROOT" \
-    --registry "$ROOT/examples/repos.txt" --dry-run 2>&1)"; then
+    --registry "$WORK/empty-registry.txt" --dry-run 2>&1)"; then
   bad "production-registry-refuses"
-elif [[ "$prod" == *"byte-equivalent to the shipped examples/repos.txt scaffold"* &&
-        "$prod" == *"narrowed, non-production repos.txt"* ]]; then
+elif [[ "$prod" == *"installer drill requires exactly one sandbox repo, found 0"* ]]; then
   ok "production-registry-refuses-and-explains"
 else
   bad "production-registry-refuses-and-explains (got '$prod')"

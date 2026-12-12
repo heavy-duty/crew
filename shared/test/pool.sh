@@ -43,7 +43,7 @@ beta   claude  reviewer
 # a note between members
 gamma  claude  triage
 EOF
-printf 'o/r1\no/r2\n' >"$CONF/repos.txt"
+printf 'FLEET_REPO=o/r1\n' >>"$CONF/fleet.conf"
 
 # Each box is a directory laid out as a hired box: its own engine profile,
 # its instance.conf naming its agent.
@@ -162,24 +162,24 @@ ROSTER="$CONF/fleet.roster"
 t pool-read-roster-strips-the-token "alpha claude builder" "$(read_roster | awk '$1 == "alpha"' | tr -s ' ')"
 t pool-roster-line-has-no-from "claude builder " "$(roster_line alpha)"
 
-# The gh rule is per repository. beta works the fleet's repos.txt, as alpha
-# does, so one login on both is refused, naming alpha and what they share.
+# The gh rule is per repository. beta works the fleet's one repository
+# (FLEET_REPO, #1014), as alpha does, so one login on both is refused, naming
+# alpha and what they share.
 creds '' assign beta gh:bot
 t pool-an-overlapping-gh-share-is-refused 1 "$RC"
-t pool-the-refusal-names-the-member-and-repos yes "$(has 'gh:bot already feeds alpha, which works o/r1,o/r2 as beta would')"
+t pool-the-refusal-names-the-member-and-repos yes "$(has 'gh:bot already feeds alpha, which works o/r1 as beta would')"
 t pool-a-refused-assign-writes-nothing 0 "$(grep -c '^beta.*creds=' "$CONF/fleet.roster")"
-# Disjoint selections may share one login: alpha works o/r1 only, gamma o/r2.
+# A per-member selection no longer narrows anything: a leftover repos.d file
+# does not make two members of one fleet disjoint.
 mkdir -p "$CONF/repos.d"
-printf 'o/r1\n' >"$CONF/repos.d/alpha.txt"
 printf 'o/r2\n' >"$CONF/repos.d/gamma.txt"
 creds '' assign gamma gh:bot
-t pool-a-disjoint-gh-share-is-accepted 0 "$RC"
+t pool-a-leftover-selection-does-not-split-the-fleet 1 "$RC"
 # ...and an agent entry may feed any number of members.
 creds '' assign beta agent:max,gh:other
 t pool-an-agent-entry-is-shareable 0 "$RC"
-# gh:other feeds beta, which works o/r2 as gamma does: refused, per repository.
 creds '' assign gamma gh:other
-t pool-a-share-overlapping-one-repo-is-refused yes "$(has 'gh:other already feeds beta, which works o/r2 as gamma would')"
+t pool-a-share-in-one-fleet-is-refused yes "$(has 'gh:other already feeds beta, which works o/r1 as gamma would')"
 # A member answers as one login: a second gh entry REPLACES the first.
 creds ghp_third add gh third
 creds '' assign gamma gh:third

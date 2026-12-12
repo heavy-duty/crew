@@ -270,12 +270,10 @@ fi
 # a required file failed loudly, and a shipped-examples directory missing one
 # ran unchecked (#216). Nothing about "is this file here" depends on who wrote
 # the directory.
-missing=""
-for required in fleet.conf repos.txt; do
-  [ -f "$CONFIG_DIR/$required" ] || missing="$missing $required"
-done
-[ -z "$missing" ] ||
-  { echo "crew: fleet definition '$CONFIG_DIR' is incomplete; missing:$missing" >&2; exit 1; }
+# fleet.conf alone since #1014: the fleet's one repository is its FLEET_REPO
+# key, and repos.txt is no longer part of a definition.
+[ -f "$CONFIG_DIR/fleet.conf" ] ||
+  { echo "crew: fleet definition '$CONFIG_DIR' is incomplete; missing: fleet.conf" >&2; exit 1; }
 # Rehearsals that claim to exercise operator-owned configuration set this
 # assertion. Keep it beside resolution so a missing CREW_CONFIG_DIR cannot
 # silently fall through to examples/ and turn a real-host drill into coverage
@@ -306,11 +304,9 @@ config_file() { # NAME
 # in it exits non-zero, and under `pipefail` that kills the caller.
 #
 # The strip is what makes this half agree with the floor's `read_entries`,
-# which has always emitted `line.strip()`. Without it a hand-indented entry in
-# the fleet-wide file reaches `resolved_registry`'s exact-match `awk` with its
-# leading spaces and matches no selection, so a box WITH an override silently
-# drops a repository the console shows it watching — the console-vs-transport
-# drift this family exists to make impossible. One `awk` rather than a
+# which has always emitted `line.strip()`. Without it a hand-indented entry
+# compares unequal to the same repository everywhere else — the
+# console-vs-transport drift this family exists to make impossible. One `awk` rather than a
 # `grep | sed` pipeline: a pipeline here is one more way to red under
 # `pipefail` and buys nothing.
 #
@@ -322,109 +318,125 @@ config_file() { # NAME
 registry_entries() { # FILE
   awk '{ sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") } $0 != "" && $0 !~ /^#/' "$1" 2>/dev/null || true
 }
-# registry_fleet_file KIND / registry_override_file BOX KIND — the two files
-# behind one box's registry. KIND is `work` or `notify`. The override printer
-# is silent when the box has none, so "" IS the inherit state and every caller
-# tests it the same way.
-registry_fleet_file() { # KIND
-  case "$1" in
-    work)   printf '%s\n' "$REPOS_SEED" ;;
-    notify) printf '%s\n' "$NOTIFY_REPOS_SEED" ;;
-    *)      die "registry_fleet_file: unknown registry '$1'" ;;
-  esac
+# --- the fleet's one repository (#1014) ---------------------------------------
+#
+# A fleet works exactly ONE repository, named by its own fleet.conf:
+# FLEET_REPO=owner/name. That key replaced repos.txt, the list a definition
+# used to carry, and Scope with it — the per-member narrowing of that list
+# (repos.d/<box>.txt, #488): one repository leaves nothing to narrow.
+#
+# A box still carries a work registry, ~/duty/repos.txt, and every duty module
+# is still bounded by it. The host writes it now, one line, from FLEET_REPO
+# (work_seed_write), so the interlock that refuses out-of-scope work holds as
+# before, against one repository; the box-side veto of #886 is unchanged.
+#
+# READ, NEVER SOURCED: these run over every fleet on the host, and sourcing
+# another fleet's fleet.conf would overwrite this one's settings. The floor
+# reads the key the same way (floor/fleetrepo.py), and both validate it.
+FLEET_REPO_RE='^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$'
+# fleet_repo_raw CONF — the last FLEET_REPO assignment in one fleet.conf as
+# written: quotes, a trailing comment and blanks off. Nothing when unset.
+fleet_repo_raw() { # CONF
+  awk -v q="\"'" '
+    /^[[:space:]]*FLEET_REPO=/ {
+      v = $0; sub(/^[[:space:]]*FLEET_REPO=/, "", v); sub(/[[:space:]]+#.*$/, "", v)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", v); gsub("^[" q "]|[" q "]$", "", v); last = v
+    }
+    END { if (last != "") print last }' "$1" 2>/dev/null || true
 }
-registry_override_file() { # BOX KIND
-  local f
-  case "$2" in
-    work)   f="$CONFIG_DIR/repos.d/$1.txt" ;;
-    notify) f="$CONFIG_DIR/notify-repos.d/$1.txt" ;;
-    *)      die "registry_override_file: unknown registry '$2'" ;;
-  esac
-  [ -f "$f" ] && printf '%s\n' "$f"
+# fleet_repo_in CONF / fleet_repo_of DIR / fleet_repo — the fleet's repository
+# when FLEET_REPO names one owner/name, and nothing otherwise: an invalid value
+# is never handed to `gh` or staged (fleet_repo_problem says why).
+fleet_repo_in() { # CONF
+  local r
+  r="$(fleet_repo_raw "$1")"
+  if [[ "$r" =~ $FLEET_REPO_RE ]]; then printf '%s\n' "$r"; fi
   return 0
 }
-# resolved_registry BOX KIND — the repositories this box actually watches: the
-# fleet-wide list, narrowed to the box's own selection when it has one (#488).
-#
-# THIS IS WHAT MAKES THE OVERRIDE A LAYER RATHER THAN A FILE. The floor writes
-# `repos.d/<box>.txt`; without this resolver the transport would keep staging
-# the fleet-wide list over it and the selection would be a file nothing reads —
-# which is worse than not having one, because the console would report a
-# narrowing the box does not have.
-#
-# The INTERSECTION, and not the override's own contents, is the operator's
-# direction of 2026-08-29 arriving where it actually binds: a droid's watch set
-# is drawn from the host-level list, so a repository the fleet-wide registry no
-# longer names must not reach a guest merely because some box selected it
-# before it was retired. `floor/registry.py`'s `effective()` resolves the same
-# way, and the floor suite asserts the two agree — a drift between what the
-# console renders and what the transport ships is the one failure this layer
-# can introduce that nobody would see until a tick.
-#
-# Fleet-wide order, because that is the order the operator maintains upstream;
-# awk rather than `comm`, which would need both sides sorted and would hand the
-# box a registry ordered by nothing anyone chose.
-#
-# Existence is the whole test for HAVING a selection. An EMPTY override file is
-# a box deliberately pointed at no board at all — containment state, the
-# narrowing repos.txt's own header describes — and falling through to the
-# fleet-wide list on emptiness would silently re-widen precisely that box.
-resolved_registry() { # BOX KIND
-  local fleet override
-  fleet="$(registry_fleet_file "$2")"
-  override="$(registry_override_file "$1" "$2")"
-  if [ -z "$override" ]; then registry_entries "$fleet"; return 0; fi
-  awk 'NR==FNR{sel[$0]=1;next} ($0 in sel)' \
-    <(registry_entries "$override") <(registry_entries "$fleet")
+fleet_repo_of() { # DIR
+  fleet_repo_in "$1/fleet.conf"
 }
-# registry_seed BOX KIND — a FILE holding what this box should carry, for the
-# transport to put. Prints the fleet-wide file itself when the box inherits, so
-# the 60 lines of doctrine `repos.txt` ships reach the guest verbatim as they
-# always have; a box with a selection gets a generated file instead, headed
-# with what it is and where it came from, because shipping the fleet-wide
-# doctrine header over a narrowed list would describe a scope the box does not
-# have. A generated file is a TEMPORARY one and the caller removes it; the test
-# for "did this generate" is `[ "$seed" != "$(registry_fleet_file KIND)" ]`,
-# a comparison against the one path this can return without generating, rather
-# than a guess about which directory mktemp used.
-registry_seed() { # BOX KIND
-  local override tmp
-  override="$(registry_override_file "$1" "$2")"
-  if [ -z "$override" ]; then registry_fleet_file "$2"; return 0; fi
-  tmp="$(mktemp)"
+fleet_repo() {
+  fleet_repo_in "$FLEET_CONF"
+}
+# fleet_flag DIR — ` --fleet <id>` for a fleet in the index, for messages.
+fleet_flag() { # DIR
+  local id dir
+  while IFS=$'\t' read -r id dir; do
+    [ "$dir" != "$1" ] || { printf ' --fleet %s' "$id"; return 0; }
+  done < <(fleet_dirs)
+  return 0
+}
+# fleet_repo_problem DIR CONF — why this definition does not run under #1014,
+# or nothing. A FLEET_REPO that is not one owner/name; or no FLEET_REPO and a
+# pre-#1014 repos.txt still naming the fleet's work: one entry is a migration
+# not yet made, several are a fleet to split first (operator, 2026-12-12).
+fleet_repo_problem() { # DIR CONF
+  local raw legacy n flag
+  raw="$(fleet_repo_raw "$2")"
+  if [ -n "$raw" ]; then
+    [[ "$raw" =~ $FLEET_REPO_RE ]] ||
+      printf 'FLEET_REPO=%s in %s is not one owner/name repository — one fleet, one repository (#1014)\n' "$raw" "$2"
+    return 0
+  fi
+  legacy="$(registry_entries "$1/repos.txt")"
+  [ -n "$legacy" ] || return 0
+  n="$(wc -l <<<"$legacy" | tr -d ' ')"
+  flag="$(fleet_flag "$1")"
+  if [ "$n" -eq 1 ]; then
+    printf '%s still names its repository in repos.txt, which is no longer read: one fleet, one repository, named by FLEET_REPO in fleet.conf (#1014) — move it there with: crew%s fleet migrate-repo\n' "$1" "$flag"
+  else
+    printf '%s works %s repositories (%s) in repos.txt — one fleet, one repository (#1014): it does not run until it is split. Keep one with: crew%s fleet migrate-repo --keep <owner/name>; and make a fleet for each of the others: crew init --fleet <id> --repo <owner/name>\n' \
+      "$1" "$n" "$(paste -sd' ' - <<<"$legacy")" "$flag"
+  fi
+}
+# work_seed_write REPO FILE — the work registry a box carries, as the host
+# writes it: a header and the fleet's one repository (none when REPO is
+# empty). Byte-stable for one REPO, so the box's provenance check (#886) sees
+# an unchanged fleet as unchanged. With REPO empty it is the shipped example
+# install.sh compares a box's copy against.
+work_seed_write() { # REPO FILE
   {
-    printf '# %s registry — resolved by crew for box %s (#488).\n' "$2" "$1"
-    printf '# A per-box selection from %s, edited on the floor.\n' "$(registry_fleet_file "$2")"
-    printf '# Edits here are overwritten by the next crew upgrade.\n'
-    resolved_registry "$1" "$2"
-  } >"$tmp"
-  printf '%s\n' "$tmp"
+    printf '# repos.txt — this box'"'"'s work registry, written by crew from FLEET_REPO\n'
+    printf '# in the fleet'"'"'s fleet.conf (#1014). One fleet, one repository: every duty\n'
+    printf '# module is bounded by the line below. Change FLEET_REPO, not this file — the\n'
+    printf '# next staging converges it; a copy changed here is left as it is and said.\n'
+    if [ -n "$1" ]; then printf '%s\n' "$1"; fi
+  } >"$2"
 }
-# registry_seed_discard KIND PATH — remove a seed registry_seed generated, and
-# leave a fleet-wide file it merely pointed at alone. The comparison IS the
-# test, so a caller can pair every registry_seed with this and never has to
-# remember which of the two it got back.
+# registry_seed KIND — a FILE holding what a box should carry, for the
+# transport to put. `work` is always generated (work_seed_write) and so is a
+# TEMPORARY file; `notify` is the fleet's notify-repos.txt itself.
+# registry_seed_discard removes what registry_seed generated and leaves the
+# fleet's own file alone, so every caller pairs the two.
+registry_seed() { # KIND
+  local tmp
+  case "$1" in
+    work) tmp="$(mktemp)"; work_seed_write "$(fleet_repo)" "$tmp"; printf '%s\n' "$tmp" ;;
+    notify) printf '%s\n' "$NOTIFY_REPOS_SEED" ;;
+    *) die "registry_seed: unknown registry '$1'" ;;
+  esac
+}
 registry_seed_discard() { # KIND PATH
-  [ "$2" = "$(registry_fleet_file "$1")" ] || rm -f "$2"
+  [ "$1" != work ] || rm -f "$2"
 }
-# fleet_carried_seed BOX — a temporary FILE naming every repository another
-# roster member works: the union of their resolved work registries (#794).
+# fleet_carried_seed BOX — a temporary FILE naming the repository the OTHER
+# roster members work (#794): the fleet's own, when the box has a sibling.
 # Staged to the box as duty/fleet-repos.txt, host-owned and overwritten on
 # every staging, so a demand a sibling carries under a shared login is logged
 # by the box rather than alerted to the operator. A box alone on its roster
 # gets a file with only the header: every outside demand stays its to report.
 fleet_carried_seed() { # BOX
-  local tmp member
+  local tmp member others=0
   tmp="$(mktemp)"
+  while read -r member; do
+    if [ -n "$member" ] && [ "$member" != "$1" ]; then others=1; fi
+  done < <(roster_names 2>/dev/null)
   {
     printf '# fleet-repos.txt — the repositories the OTHER fleet members work,\n'
     printf '# resolved by crew for box %s (#794). Host-owned: overwritten by the\n' "$1"
     printf '# next crew upgrade or hire. Read by the attention wake only.\n'
-    while read -r member; do
-      if [ -n "$member" ] && [ "$member" != "$1" ]; then
-        resolved_registry "$member" work
-      fi
-    done < <(roster_names 2>/dev/null) | awk '!seen[$0]++'
+    if [ "$others" -eq 1 ]; then fleet_repo; fi
   } >"$tmp"
   printf '%s\n' "$tmp"
 }
@@ -456,7 +468,6 @@ agent_names() {
 }
 ROSTER="${CREW_ROSTER:-$CONFIG_DIR/fleet.roster}"
 FLEET_CONF="$(config_file fleet.conf)"
-REPOS_SEED="$(config_file repos.txt)"
 NOTIFY_REPOS_SEED="$(config_file notify-repos.txt)"
 DOCTRINE_CONF="$(config_file doctrine.conf)"
 CREW_REPO="${CREW_REPO:-heavy-duty/crew}"
@@ -615,7 +626,7 @@ require_operator_config() { # VERB
   service (#822) —
     sudo crew service setup          # once per machine
     crew init --fleet <id>           # a fleet, or the floor's New fleet
-  then add members (repos.txt ships EMPTY: name your repos) and run again. 'crew status', 'crew profiles' and 'crew up --dry-run' keep
+  then add members and name its one repository (FLEET_REPO in its fleet.conf, #1014) and run again. 'crew status', 'crew profiles' and 'crew up --dry-run' keep
   working here, which is how you inspect a host in this state."
 }
 
@@ -790,7 +801,7 @@ CMDS=(
   "service^setup [options] | check | teardown [--purge]^Make this machine's crew service (account, box grant, units), read it back, or remove it — as root^cmd_service"
   "init^[config-dir] | --fleet <id> [--repo <owner/repo>]^Scaffold a new operator fleet definition, or a new empty fleet in the index^cmd_init"
   "box^rm <box> [--logout] [--yes]^Discharge a member: unhire it, stop it, delete its box and everything belonging to it but its history^cmd_box"
-  "fleet^rm <id> [--chair] [--yes]^Delete an empty fleet: its roster, registries, store and journals; a host chair needs --chair, last built first^cmd_fleet"
+  "fleet^rm <id> [--chair] [--yes] | migrate-repo [--keep <owner/name>]^Delete an empty fleet: its roster, registries, store and journals; a host chair needs --chair, last built first. migrate-repo moves a fleet's repos.txt to FLEET_REPO (#1014)^cmd_fleet"
   "queue^[--json] | reject <planner|mechanic|sentinel> <ref> [--reason <text>]^Needs you: what waits on the operator, and the operator's no to a proposal, a remedy or a finding^cmd_queue"
   "profiles^^List the role and agent profiles this crew resolves^cmd_profiles"
   "help^[<command>]^This help, or 'crew help <command>' for one command^cmd_help"
@@ -925,9 +936,13 @@ SEVERAL FLEETS ON ONE HOST (#814)
                                       say no to a planner proposal, a mechanic
                                       remedy or a sentinel finding (Needs you)
   --fleet may sit anywhere on the line; with one fleet it may be left off.
-  A project fleet works ONE repository (its repos.txt names one work entry)
-  and each member has ONE role (#932): both are refused otherwise, and an
-  existing fleet that breaks either is reported by crew status.
+  A fleet works ONE repository, FLEET_REPO in its fleet.conf (#1014), and a
+  project fleet's member has ONE role (#932): both are refused otherwise.
+  A fleet still naming its work in repos.txt does not run until migrated:
+      crew fleet migrate-repo [--keep <owner/name>]
+                                      move each fleet's repos.txt to FLEET_REPO;
+                                      a fleet listing several keeps one (--keep,
+                                      with --fleet) and is split by hand
   A box belongs to exactly one fleet: up, hire and the floor's roster refuse a
   box another fleet lists. The schedule (tick, restart --all, reset --all, with
   no fleet named) walks every fleet in turn; HOST_SCHEDULE=off in a fleet's
@@ -1761,13 +1776,19 @@ stage_agent_profiles() { # BOX
   return 0
 }
 
+# stage_registry_examples BOX — the shipped examples install.sh compares an
+# unrecorded box copy against. The work one is the registry crew writes for a
+# fleet naming no repository (#1014): examples/ no longer ships a repos.txt.
 stage_registry_examples() { # BOX
-  local box_name="$1"
+  local box_name="$1" example rc=0
   if [ "$CONFIG_IS_OPERATOR" -eq 0 ]; then return 0; fi
-  bxput "$box_name" "$CREW_ROOT/examples/repos.txt" \
-    'duty/.crew-example-repos.txt' &&
+  example="$(mktemp)"
+  work_seed_write "" "$example"
+  bxput "$box_name" "$example" 'duty/.crew-example-repos.txt' &&
     bxput "$box_name" "$CREW_ROOT/examples/notify-repos.txt" \
-      'duty/.crew-example-notify-repos.txt'
+      'duty/.crew-example-notify-repos.txt' || rc=1
+  rm -f "$example"
+  return "$rc"
 }
 
 # stage_planner_watch BOX — on the planner's box, the repositories it reads beside
@@ -1814,12 +1835,12 @@ stage_fleet_definition() { # BOX
       printf '\n# The mechanic service cannot be woken (the tick unit'"'"'s KillMode): this box answers.\nMECHANIC_SERVICE_BOX=\n'
     fi
   } >"$runtime_conf"
-  # Resolved ONCE and held in a variable, not called inline twice. A box with a
-  # selection gets a generated file (registry_seed, above), so an inline call
+  # Resolved ONCE and held in a variable, not called inline twice. The work
+  # registry is a generated file (registry_seed, above), so an inline call
   # in the `bxput` chain would leak one temp file per staging and leave nothing
   # holding its name to remove — the same reason $runtime_conf is a local.
-  work_seed="$(registry_seed "$box_name" work)"
-  notify_seed="$(registry_seed "$box_name" notify)"
+  work_seed="$(registry_seed work)"
+  notify_seed="$(registry_seed notify)"
   carried_seed="$(fleet_carried_seed "$box_name")"
   if bxput "$box_name" "$ROSTER" 'duty/fleet.roster' &&
      bxput "$box_name" "$carried_seed" 'duty/fleet-repos.txt' &&
@@ -2734,27 +2755,11 @@ status_duration() {
   fi
 }
 
-# production_registry — the repo list THIS checkout would seed into a box.
-#
-# THROUGH `registry_entries`, WHICH IS THE POINT (#488). This used to read the
-# fleet-wide file with its own `grep -vE '^[[:space:]]*(#|$)'` — the same
-# entries, but as WRITTEN rather than stripped. That was harmless while
-# hire_guard's inheriting branch assigned `reg="$prod"`, because the comparison
-# below it was then false by construction. It stopped being harmless the moment
-# that branch derived its side from `resolved_registry`, which strips: two
-# readers of one file disagreeing about trailing whitespace, feeding a `!=`
-# whose every difference is read as "this box is narrowed". One trailing space
-# or a CRLF in a hand-edited `repos.txt` and #51's off-roster refusal is gone
-# — while the guard's own line prints the production registry it is letting the
-# box have. A registry file is defined by ONE reader in this CLI, and every
-# comparison against it goes through that reader.
-#
-# `registry_entries` carries the `|| true` this function used to need, and for
-# the same reason: an EMPTY or all-comment registry exits non-zero, pipefail
-# takes that status, and `prod="$(production_registry)"` in hire_guard then
-# dies under set -e with no message at all.
+# production_registry — the repository THIS checkout would seed into a box:
+# the fleet's FLEET_REPO, one line or none (#1014). Every comparison against
+# the production registry goes through this one reader.
 production_registry() {
-  registry_entries "$REPOS_SEED" | sort
+  fleet_repo
 }
 # planner_watch_repos — every repository the host's project fleets own (#938):
 # what the planner reads beside its own. Derived at each use, so a fleet made or
@@ -2763,7 +2768,7 @@ planner_watch_repos() {
   local id dir
   while IFS=$'\t' read -r id dir; do
     ! sched_is_chair "$id" || continue
-    registry_entries "$dir/repos.txt" 2>/dev/null
+    fleet_repo_of "$dir"
   done < <(fleet_dirs) | sort -u
 }
 is_planner_fleet() { [ "$(sched_fleet_id)" = "$SCHED_PLANNER_FLEET" ]; }
@@ -2773,17 +2778,6 @@ tick_registry() {
   if is_planner_fleet; then { production_registry; planner_watch_repos; } | awk 'NF && !seen[$0]++'
   else production_registry; fi
 }
-# The one-repo-one-fleet sweep below still walks the FLEET-WIDE list and needs
-# no union with the per-box selections (#488). Under the operator's direction
-# of 2026-08-29 a selection can only narrow — every repository any box watches
-# is by construction a repository the fleet-wide registry names — so the
-# fleet-wide list is not merely a good enough sweep set, it is exactly the set.
-# Written down because the opposite is the intuitive reading of a per-box
-# override, and was in fact this branch's first one: a free override CAN aim a
-# droid at a board nobody else watches, and would have left that board — the
-# one an operator just made a decision about — as the only one nothing checked
-# for a second fleet. Containment is what removes the hole, and if containment
-# is ever relaxed this sweep is the second thing that has to move.
 # box_registry NAME — the repos.txt the box actually carries, or empty when it
 # has none yet (install.sh seeds this box's own resolved default in that case).
 #
@@ -2915,19 +2909,10 @@ hire_guard() {
   prod="$(production_registry)"
   reg="$(box_registry "$name")"
   if [ -z "$reg" ]; then
-    # The registry this box would actually get, which is its own selection from
-    # the fleet-wide list when it has one (#488). Reading `$prod` here claimed
-    # a box with a narrowing selection was about to be armed against
-    # production, and the guard below then refused an off-roster box over a
-    # registry it was never going to carry — the "dirty member" reading the
-    # operator ruled out on 2026-08-29. A narrowed member is narrowed, and
-    # `$reg` differing from `$prod` is what lets it through.
-    reg="$(resolved_registry "$name" work | sort)"
-    # A box selected down to NOTHING is a state this layer supports on purpose
-    # — the containment state repos.txt's own header describes — so the line
-    # says so rather than trailing off after "seed " with nothing behind it.
+    # The registry this box would get: the fleet's one repository (#1014).
+    reg="$prod"
     if [ -z "$reg" ]; then
-      echo "  registry: none yet — this box selects no repositories, so install.sh will seed an empty one"
+      echo "  registry: none yet — the fleet names no repository (FLEET_REPO), so install.sh will seed an empty one"
     else
       echo "  registry: none yet — install.sh will seed $(printf '%s' "$reg" | tr '\n' ' ')"
     fi
@@ -4160,8 +4145,8 @@ cmd_disk() {
 
 # crew planner — the host's planner (#938). `init` makes the reserved
 # fleet `planner` (not a project fleet: no share, no fleet cap, the scheduler's
-# reserved slot) with one member of the role `planner`, its own repository first
-# in its repos.txt; every member mechanism then works for it as for any
+# reserved slot) with one member of the role `planner`, its own repository
+# as its FLEET_REPO; every member mechanism then works for it as for any
 # member (hire, credentials, the floor's Cell, Messages). With no argument it
 # says where the planner stands.
 cmd_planner() { chair_cmd planner "$@"; }
@@ -4169,7 +4154,7 @@ cmd_planner() { chair_cmd planner "$@"; }
 # chair_cmd CHAIR [init …] — the host's chairs (#938, #941, #942): the planner,
 # the sentinel and the mechanic, each the one member of a reserved host-level
 # fleet named after it, with the role of the same name and its own repository
-# first in its repos.txt (heavy-duty/log by default: the chairs tell their
+# as its FLEET_REPO (heavy-duty/log by default: the chairs tell their
 # records apart by label). `init` makes the fleet and the member; with no
 # argument it says where the chair stands. Every member mechanism then works
 # for it as for any member: up, hire, credentials and the pool, its Cell.
@@ -4182,7 +4167,7 @@ chair_cmd() {
       [ "$chair" != sentinel ] || [ "$sub" != --json ] || { sentinel_py list --state "$HOST_STATE_DIR" --json; return 0; }
       if [ ! -f "$dir/fleet.roster" ]; then echo "$chair: none on this host — crew $chair init makes it"; else
         echo "$chair: fleet $chair ($dir)"
-        echo "  home: $(registry_entries "$dir/repos.txt" | head -1)"
+        echo "  home: $(fleet_repo_of "$dir")"
         echo "  member: $(awk '!/^[[:space:]]*(#|$)/ {print; exit}' "$dir/fleet.roster")"
       fi
       case "$chair" in
@@ -4239,7 +4224,7 @@ chair_cmd() {
     printf '%s %s %s size=%s\n' "$name" "$agent" "$chair" "$size" >>"$dir/fleet.roster"
     echo "$chair: $name ($agent, size $size) on the $chair's roster"
   fi
-  printf '# The %s'"'"'s own repository (#934): its records, by label.\n%s\n' "$chair" "$repo" >"$dir/repos.txt"
+  fleet_repo_write "$dir" "$repo" "the $chair's own repository (#934): its records, by label"
   echo "$chair: its home is $repo"
   if [ "$chair" = planner ]; then
     echo "planner: it reads every project fleet's repositories beside it"
@@ -4380,7 +4365,7 @@ cmd_flow() {
         rm -f "$cache.err"
       fi
       [ -s "$cache" ] && pages+=(--page "$repo=$id=$cache")
-    done < <(registry_entries "$dir/repos.txt" 2>/dev/null)
+    done < <(fleet_repo_of "$dir")
   done < <(sched_fleets)
   usage="$(mktemp)"
   cmd_usage --json >"$usage" 2>/dev/null || : >"$usage"
@@ -8494,7 +8479,9 @@ cmd_init() {
   local target="" repo="" file name _agent _role _from
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --repo) need_value "$@"; repo="$2"; shift 2 ;;
+      --repo) need_value "$@"
+              [ -z "$repo" ] || usage_error "one fleet, one repository (#1014): --repo is given once — make a new fleet for $2 (crew init --fleet <id> --repo $2)"
+              repo="$2"; shift 2 ;;
       -*) usage_error "unknown argument '$1' (usage: crew init [config-dir] | crew init --fleet <id> [--repo <owner/repo>])" ;;
       *) [ -z "$target" ] || usage_error "usage: crew init [config-dir] | crew init --fleet <id> [--repo <owner/repo>]"
          target="$1"; shift ;;
@@ -8517,7 +8504,7 @@ cmd_init() {
     die "refusing to overwrite existing operator config '$target'"
 
   mkdir -p "$target/agents"
-  for file in fleet.roster fleet.conf repos.txt notify-repos.txt doctrine.conf; do
+  for file in fleet.roster fleet.conf notify-repos.txt doctrine.conf; do
     cp "$CREW_ROOT/examples/$file" "$target/$file"
   done
 
@@ -8534,8 +8521,9 @@ cmd_init() {
 # `crew init`, whose roster is the shipped seven-box example to read and edit,
 # a fleet made here (by hand or by the floor's "New fleet") starts with no
 # member at all: its roster keeps the example's header and nothing below it,
-# and repos.txt ships empty as it always has. Nothing can be created or armed
-# from it until somebody adds a line.
+# and it works no repository until one is named (--repo, or FLEET_REPO in its
+# fleet.conf, #1014). Nothing can be created or armed from it until somebody
+# adds a member.
 init_fleet() { # ID [REPO]
   local id="$1" target file
   target="$(fleets_dir)/$id"
@@ -8543,12 +8531,12 @@ init_fleet() { # ID [REPO]
   mkdir -p "$target/agents"
   awk '/^[[:space:]]*#/ || /^[[:space:]]*$/ {print; next} {exit}' \
     "$CREW_ROOT/examples/fleet.roster" >"$target/fleet.roster"
-  for file in fleet.conf repos.txt notify-repos.txt doctrine.conf; do
+  for file in fleet.conf notify-repos.txt doctrine.conf; do
     cp "$CREW_ROOT/examples/$file" "$target/$file"
   done
   if [ -n "${2:-}" ]; then
-    # One fleet, one repository (#932): the work registry names it alone.
-    printf '# %s works one repository (#932): its issues and pull requests are its board.\n%s\n' "$id" "$2" >"$target/repos.txt"
+    # One fleet, one repository (#932, #1014): FLEET_REPO names it.
+    fleet_repo_write "$target" "$2" "$id works one repository: its issues and pull requests are its board"
     echo "fleet '$id' works $2"
   fi
   echo "initialized fleet '$id': $target (no members yet)"
@@ -8676,19 +8664,65 @@ one_role_check() {
 # fleet_rules_report — the legacy lines and registries #932's rules name, as
 # warnings: what to fix, never a refusal.
 fleet_rules_report() {
+  local name _agent roles problem
+  problem="$(fleet_repo_problem "$CONFIG_DIR" "$FLEET_CONF")"
+  if [ -n "$problem" ]; then
+    echo "warning: $problem"
+  elif [ "$CONFIG_IS_OPERATOR" -eq 1 ] && [ -z "$(fleet_repo)" ]; then
+    echo "warning: this fleet names no repository (FLEET_REPO in $FLEET_CONF) — one fleet, one repository (#1014)"
+  fi
+  [ -z "$(registry_scope_leftovers "$CONFIG_DIR")" ] ||
+    echo "warning: $(registry_scope_leftovers "$CONFIG_DIR") — per-member scope is gone (#1014): every member works the fleet's repository; crew fleet migrate-repo puts these aside"
   project_fleet || return 0
-  local name _agent roles n
   while read -r name _agent roles _rest; do
     case "$roles" in *,*)
       echo "warning: $name names several roles ($roles) — one role per member: give it one, or split it into two members" ;;
     esac
   done < <(read_roster)
-  n="$(registry_entries "$CONFIG_DIR/repos.txt" | wc -l | tr -d ' ')"
-  case "$n" in
-    1) : ;;
-    0) echo "warning: the work registry ($CONFIG_DIR/repos.txt) names no repository — one fleet, one repository" ;;
-    *) echo "warning: the work registry names $n repositories — one fleet, one repository: keep one, and make a fleet for each of the others" ;;
+}
+
+# fleet_repo_gate VERB — refuse a verb that starts, stages or arms work while
+# this fleet's repository is not settled (#1014, operator 2026-12-12): a
+# fleet still listing several repositories in repos.txt does not run until it
+# is split, and one still naming a single one there runs once it is migrated.
+# Verbs that only read, take a fleet down or migrate it are not gated.
+fleet_repo_gate() { # VERB ARGS...
+  local problem a
+  case "$1" in
+    new|create-all|hire|hire-all|up|restart|resize|reset|tick|start|resume|upgrade|maintain|gold) ;;
+    *) return 0 ;;
   esac
+  # A dry run is how a fleet is inspected; it reports the problem instead.
+  for a in "$@"; do [ "$a" != --dry-run ] || return 0; done
+  problem="$(fleet_repo_problem "$CONFIG_DIR" "$FLEET_CONF")"
+  [ -z "$problem" ] || die "$1 refuses: $problem"
+}
+
+# registry_scope_leftovers DIR — the pre-#1014 per-member scope directories a
+# definition still holds (repos.d/, notify-repos.d/), which nothing reads now.
+registry_scope_leftovers() { # DIR
+  local d out=""
+  for d in repos.d notify-repos.d; do
+    [ ! -d "$1/$d" ] || out="${out:+$out and }$1/$d"
+  done
+  [ -z "$out" ] || printf '%s\n' "$out"
+}
+
+# fleet_repo_write DIR REPO [NOTE] — set FLEET_REPO in DIR/fleet.conf: every
+# FLEET_REPO line replaced by one, in the place of the first, every other line
+# kept; appended (under NOTE) when the file has none. One validated key, the
+# shape `crew config set` (#1015) writes; REPO empty clears it.
+fleet_repo_write() { # DIR REPO [NOTE]
+  local conf="$1/fleet.conf" tmp
+  [ -z "$2" ] || [[ "$2" =~ $FLEET_REPO_RE ]] || die "FLEET_REPO is one owner/name repository, not '$2'"
+  tmp="$(mktemp "$conf.XXXXXX")" || die "cannot write $conf"
+  awk -v line="FLEET_REPO=$2" -v note="${3:-}" '
+    /^[[:space:]]*FLEET_REPO=/ { if (!done) print line; done = 1; next }
+    { print }
+    END { if (!done) { if (note != "") print "# " note " (#1014)."; print line } }' "$conf" >"$tmp" 2>/dev/null ||
+    { rm -f "$tmp"; die "cannot write $conf"; }
+  chmod --reference="$conf" "$tmp" 2>/dev/null || chmod 644 "$tmp"
+  mv -f "$tmp" "$conf"
 }
 
 # confirm_typed WHAT NAME — a destructive verb's confirmation: --yes, or the
@@ -8812,8 +8846,7 @@ box_rm_forget() {
   printf '%s roster box-rm actor=cli:%s removed=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "${USER:-?}" "$b" \
     >>"$CONFIG_DIR/.roster-journal.log" 2>/dev/null || echo "  $b: NOTE — the roster journal could not be appended to"
   echo "  $b: its roster line removed"
-  for f in "$CONFIG_DIR/repos.d/$b.txt" "$CONFIG_DIR/notify-repos.d/$b.txt" \
-           "$CONFIG_DIR/store/staged/$b.bench" "$(pool_dir)/delivered/$b" "$(pool_dir)/verdicts/$b"; do
+  for f in "$CONFIG_DIR/store/staged/$b.bench" "$(pool_dir)/delivered/$b" "$(pool_dir)/verdicts/$b"; do
     rm -f -- "$f"
   done
   rm -f -- "$CONFIG_DIR/store/logout/$b".*
@@ -8829,8 +8862,81 @@ box_rm_forget() {
 cmd_fleet() {
   case "${1:-}" in
     rm) shift; fleet_rm "$@" ;;
+    migrate-repo) shift; fleet_migrate_repo "$@" ;;
     *) usage_error "usage: crew $(synopsis_of fleet)" ;;
   esac
+}
+
+# crew fleet migrate-repo [--keep <owner/name>] — the operator's step for
+# #1014 (upgrade convergence is off, so nothing does it for them): the fleet's
+# repos.txt becomes FLEET_REPO in its fleet.conf. One entry moves as it is; a
+# fleet listing several is refused, naming them, until --keep picks the one it
+# keeps — the others are a fleet each, made by hand. repos.txt and any
+# per-member scope (repos.d/, notify-repos.d/) are kept beside it with a
+# .pre-1014 suffix, never deleted. With no fleet named on a host with fleets,
+# every fleet is walked; --keep needs --fleet. Idempotent.
+fleet_migrate_repo() {
+  local keep="" id dir rc=0 legacy n repo d
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --keep) need_value "$@"; keep="$2"; shift 2 ;;
+      *) usage_error "unknown argument '$1' (usage: crew $(synopsis_of fleet))" ;;
+    esac
+  done
+  [ -z "$keep" ] || [[ "$keep" =~ $FLEET_REPO_RE ]] || usage_error "--keep is one owner/name repository, not '$keep'"
+  if [ -z "${CREW_FLEET_WALK:-}" ] && [ -z "$FLEET_ID" ] && [ -z "$CONFIG_DIR_GIVEN" ] && [ -n "$(fleet_dirs)" ]; then
+    [ -z "$keep" ] || usage_error "--keep names the repository ONE fleet keeps: name it with --fleet <id>"
+    while IFS=$'\t' read -r id dir; do
+      echo "== fleet $id ($dir)"
+      CREW_FLEET_WALK=1 CREW_CONFIG_DIR="$dir" "$CREW_ROOT/cli/crew" fleet migrate-repo </dev/null || rc=1
+    done < <(fleet_dirs)
+    return "$rc"
+  fi
+  require_operator_config "crew fleet migrate-repo"
+  legacy="$(registry_entries "$CONFIG_DIR/repos.txt")"
+  n=0; [ -z "$legacy" ] || n="$(wc -l <<<"$legacy" | tr -d ' ')"
+  repo="$(fleet_repo_raw "$FLEET_CONF")"
+  if [ -n "$repo" ]; then
+    [[ "$repo" =~ $FLEET_REPO_RE ]] || die "FLEET_REPO=$repo in $FLEET_CONF is not one owner/name repository — correct it by hand"
+    [ -z "$keep" ] || [ "$keep" = "$repo" ] ||
+      die "this fleet already works $repo (FLEET_REPO in $FLEET_CONF) — change it there, not with --keep"
+    echo "FLEET_REPO=$repo already — nothing to move"
+  elif [ "$n" -eq 0 ]; then
+    [ -z "$keep" ] || die "repos.txt names no repository to keep — set FLEET_REPO=$keep in $FLEET_CONF, or crew init a fleet for it"
+    echo "no repository in repos.txt — this fleet names none (set FLEET_REPO in $FLEET_CONF)"
+  elif [ "$n" -eq 1 ] && { [ -z "$keep" ] || [ "$keep" = "$legacy" ]; }; then
+    fleet_repo_write "$CONFIG_DIR" "$legacy" "the fleet's one repository, moved from repos.txt"
+    echo "FLEET_REPO=$legacy — moved from repos.txt"
+    migrate_repo_journal "$legacy" "$legacy" ""
+  else
+    if [ -z "$keep" ]; then
+      die "this fleet works $n repositories in repos.txt: $(paste -sd' ' - <<<"$legacy")
+  One fleet, one repository (#1014): it does not run until it is split.
+  Keep one:   crew$(fleet_flag "$CONFIG_DIR") fleet migrate-repo --keep <owner/name>
+  then make a fleet for each of the others, and move their members to it:
+              crew init --fleet <id> --repo <owner/name>"
+    fi
+    grep -Fxq -- "$keep" <<<"$legacy" || die "$keep is not in repos.txt ($(paste -sd' ' - <<<"$legacy")) — --keep picks one of them"
+    fleet_repo_write "$CONFIG_DIR" "$keep" "the fleet's one repository, kept from repos.txt"
+    echo "FLEET_REPO=$keep — kept from repos.txt"
+    echo "not this fleet's any more, each to a fleet of its own (crew init --fleet <id> --repo <owner/name>): $(grep -Fxv -- "$keep" <<<"$legacy" | paste -sd' ' -)"
+    migrate_repo_journal "$legacy" "$keep" "$(grep -Fxv -- "$keep" <<<"$legacy")"
+  fi
+  for d in repos.txt repos.d notify-repos.d; do
+    [ -e "$CONFIG_DIR/$d" ] || continue
+    [ ! -e "$CONFIG_DIR/$d.pre-1014" ] || die "$CONFIG_DIR/$d.pre-1014 already exists — move $CONFIG_DIR/$d aside by hand"
+    mv -- "$CONFIG_DIR/$d" "$CONFIG_DIR/$d.pre-1014"
+    echo "kept $CONFIG_DIR/$d as $d.pre-1014 — crew no longer reads it"
+  done
+  echo "the next staging (the tick's wake, crew upgrade) gives each member a work registry of that one repository"
+}
+# migrate_repo_journal BEFORE KEPT DROPPED — one line in the registry journal
+# the floor keeps (floor/registry.py), so the move is attributable like any
+# other change to the fleet's repository.
+migrate_repo_journal() { # BEFORE KEPT DROPPED
+  printf '%s registry migrate-repo file=fleet.conf box=- actor=cli:%s entries=%s added=%s removed=%s\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${USER:-?}" "$2" "$2" "$(paste -sd, - <<<"$3" | sed 's/^$/-/')" \
+    >>"$CONFIG_DIR/.registry-journal.log" 2>/dev/null || true
 }
 fleet_rm() {
   local id="" chair=0 yes=0 dir later members busy
@@ -8946,4 +9052,5 @@ if [ -n "$FLEET_AUTO_MANY" ]; then
     *) usage_error "$FLEET_AUTO_MANY fleets on this host ($(fleet_dirs | cut -f1 | paste -sd' ' -)): name one with --fleet <id>" ;;
   esac
 fi
+fleet_repo_gate "$cmd" "$@"
 "$fn" "$@"

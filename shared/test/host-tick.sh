@@ -169,7 +169,7 @@ CLI="$ROOT/cli/crew"
 CONF="$TMP/conf"; SHIM="$TMP/shim"; STATE="$TMP/state"; HT_STATE="$STATE"; export HT_STATE
 mkdir -p "$CONF" "$SHIM" "$STATE"
 cp "$ROOT/examples/fleet.conf" "$ROOT/examples/notify-repos.txt" "$ROOT/examples/doctrine.conf" "$CONF/"
-printf 'o/r\n' >"$CONF/repos.txt"
+printf 'FLEET_REPO=o/r\n' >>"$CONF/fleet.conf"
 cat >"$CONF/fleet.roster" <<'EOF'
 alpha claude builder
 beta  codex  reviewer
@@ -997,21 +997,21 @@ t maintain-is-in-the-job-log 1 "$(grep -c 'maintain run start$' "$CREW_HOST_STAT
 mt capture maintain --dry-run
 t maintain-dry-run-is-passed-on 1 "$(grep -cE '^free tick --dry-run --fleet [^ ]+ o/r$' "$TMP/maint-probe")"
 # Over every fleet on the host, as its timer runs it: each scheduled fleet's
-# repositories once, a fleet off the schedule not at all.
+# one repository (FLEET_REPO, #1014), a fleet off the schedule not at all.
 FL="$TMP/maint-fleets"
 for f in one two off; do
   mkdir -p "$FL/$f"
   cp "$CONF/fleet.conf" "$CONF/notify-repos.txt" "$CONF/doctrine.conf" "$CONF/fleet.roster" "$FL/$f/"
 done
-printf 'a/one\nshared/x\n' >"$FL/one/repos.txt"
-printf 'shared/x\nb/two\n' >"$FL/two/repos.txt"
-printf 'c/off\n' >"$FL/off/repos.txt"
+printf 'FLEET_REPO=a/one\n' >>"$FL/one/fleet.conf"
+printf 'FLEET_REPO=b/two\n' >>"$FL/two/fleet.conf"
+printf 'FLEET_REPO=c/off\n' >>"$FL/off/fleet.conf"
 echo 'HOST_SCHEDULE=off' >>"$FL/off/fleet.conf"
 : >"$TMP/maint-probe"
 OUT="$(mt env -u CREW_CONFIG_DIR CREW_FLEETS_DIR="$FL" HT_STATE="$STATE" PATH="$SHIM:$PATH" bash "$CLI" maintain 2>&1)"; RC=$?
 t maintain-over-every-fleet-exits-0 0 "$RC"
 # Each scheduled fleet with what it was given; the runner passes a repository
 # two fleets share once (fleet-floor/test/maintain.py cli-tick-reads-each-fleet).
-t maintain-over-every-fleet-names-each-scheduled-fleet-and-its-repositories "free tick --fleet one a/one shared/x --fleet two shared/x b/two" "$(cat "$TMP/maint-probe")"
+t maintain-over-every-fleet-names-each-scheduled-fleet-and-its-repositories "free tick --fleet one a/one --fleet two b/two" "$(cat "$TMP/maint-probe")"
 
 suite_finish

@@ -59,7 +59,7 @@ if [ -z "${CREW_CONFIG_DIR:-}" ]; then
   mkdir -p "$CL_TMP/opconfig"
   cp "$CL_HERE/fixtures/roster.txt" "$CL_TMP/opconfig/fleet.roster"
   printf 'FLEET_HUMAN=fixture\n' >"$CL_TMP/opconfig/fleet.conf"
-  printf 'heavy-duty/crew\n' >"$CL_TMP/opconfig/repos.txt"
+  printf 'FLEET_REPO=heavy-duty/crew\n' >>"$CL_TMP/opconfig/fleet.conf"
   export CREW_CONFIG_DIR="$CL_TMP/opconfig"
 fi
 
@@ -346,17 +346,19 @@ printf 'fixture claude builder\n' >"$CL_INCOMPLETE/fleet.roster"
 CL_RC=0
 CREW_CONFIG_DIR="$CL_INCOMPLETE" "$CL_ROOT/cli/crew" profiles \
   >"$CL_TMP/config-out" 2>&1 || CL_RC=$?
-if [ "$CL_RC" -ne 0 ] && grep -q 'missing: fleet.conf repos.txt' "$CL_TMP/config-out"; then
-  ok "crew config: selected directory requires the identity trio"
+if [ "$CL_RC" -ne 0 ] && grep -q 'missing: fleet.conf$' "$CL_TMP/config-out"; then
+  ok "crew config: selected directory requires fleet.conf beside the roster"
 else
-  fail "crew config: selected directory requires the identity trio" \
+  fail "crew config: selected directory requires fleet.conf beside the roster" \
     "rc=$CL_RC $(cat "$CL_TMP/config-out")"
 fi
 CL_CONFIG="$CL_TMP/operator-config"
 mkdir -p "$CL_CONFIG"
 cp "$CL_CREW_ROSTER" "$CL_CONFIG/fleet.roster"
 printf 'FLEET_HUMAN=fixture\n' >"$CL_CONFIG/fleet.conf"
-printf 'heavy-duty/crew\n' >"$CL_CONFIG/repos.txt"
+# cl_repo REPO — the operator fleet's one repository (FLEET_REPO, #1014).
+cl_repo() { sed -i '/^FLEET_REPO=/d' "$CL_CONFIG/fleet.conf"; printf 'FLEET_REPO=%s\n' "$1" >>"$CL_CONFIG/fleet.conf"; }
+cl_repo heavy-duty/crew
 CL_RC=0
 PATH="$CL_TMP/bin:$PATH" FLOOR_FIXTURE="$CL_CREW_FLEET" \
 FLOOR_STATE="$CL_TMP/crew-state" CREW_CONFIG_DIR="$CL_CONFIG" \
@@ -1729,8 +1731,7 @@ fi
 CL_PRODCONF="$CL_TMP/prod-config"
 mkdir -p "$CL_PRODCONF"
 printf 'claude-builder   claude  builder\n' >"$CL_PRODCONF/fleet.roster"
-printf 'FLEET_HUMAN=fixture\n' >"$CL_PRODCONF/fleet.conf"
-printf 'heavy-duty/crew\n' >"$CL_PRODCONF/repos.txt"
+printf 'FLEET_HUMAN=fixture\nFLEET_REPO=heavy-duty/crew\n' >"$CL_PRODCONF/fleet.conf"
 CL_PROD_FLEET="$CL_TMP/prod-fleet.txt"
 printf 'claude-builder running idle\n' >"$CL_PROD_FLEET"
 CL_RC=0
@@ -1767,7 +1768,7 @@ crew_off() {
 # unrelated files agreeing by looking the same. Written from $CL_CONFIG's own
 # registry instead, so the case says what it is testing and cannot pass or fail
 # on the stub's default drifting.
-cp "$CL_CONFIG/repos.txt" "$CL_TMP/crew-state/cli-hired.repos"
+printf 'heavy-duty/crew\n' >"$CL_TMP/crew-state/cli-hired.repos"
 crew_off hire cli-hired --role builder --agent claude
 if [ "$CL_RC" -ne 0 ] && grep -q 'PRODUCTION registry' "$CL_TMP/crew-out"; then
   ok "crew hire: off-roster + production registry is REFUSED"
@@ -1795,129 +1796,42 @@ else
 fi
 rm -f "$CL_TMP/crew-state/cli-hired.repos"
 
-# --- a box narrowed by SELECTION is narrowed, never dirty (#488) ------------
-#
-# The operator's direction of 2026-08-29: a droid's watch set is drawn from the
-# host-level list and the per-box feature toggles over that list, so `crew
-# status` and its neighbours "should be aware of this and not mark a member as
-# dirty". hire_guard is where that reading bites, and only on the branch where
-# the box has NO ~/duty/repos.txt yet: install.sh is about to seed one, and
-# what it seeds is this box's own selection. Reading the fleet-wide list there
-# called a selected box a production one and refused it over a registry it was
-# never going to carry — a narrowed member read as dirty, exactly.
+# --- a box with no registry yet gets the fleet's one repository (#1014) ------
 #
 # An EMPTY state file is the box with no registry: stub-box `cat`s that file
 # and succeeds, so box_registry comes back empty, which is the branch under
-# test. `rm` would take the stub's hard-coded fallback instead and never reach
-# it.
-#
-# Two entries fleet-wide, because a selection has to be a PROPER subset for the
-# case below to mean anything: with a one-line registry the only subsets are
-# the whole thing and nothing, and "nothing" would pass this guard for the
-# uninteresting reason that an empty string shares nothing with anything.
-printf 'heavy-duty/crew\nheavy-duty/box\n' >"$CL_CONFIG/repos.txt"
+# test. install.sh is about to seed the fleet's FLEET_REPO, which IS
+# production, so #51's refusal stands; Scope is gone, so a leftover per-member
+# selection (repos.d) narrows nothing and the line names the fleet's repository.
 : >"$CL_TMP/crew-state/cli-hired.repos"
-# THE CONTROL FIRST, or the case under it proves nothing. With no selection the
-# box inherits the whole fleet-wide list, which IS production, and #51's
-# refusal must still stand — a resolver that read every box as narrowed would
-# pass the case below while silently disarming the guard.
-crew_off hire cli-hired --role builder --agent claude
-if [ "$CL_RC" -ne 0 ] && grep -q 'PRODUCTION registry' "$CL_TMP/crew-out"; then
-  ok "crew hire: a box with no registry yet inherits, and production is still refused"
-else
-  fail "crew hire: a box with no registry yet inherits, and production is still refused" \
-       "rc=$CL_RC $(cat "$CL_TMP/crew-out")"
-fi
-# A box with a SELECTION is read as carrying its selection, not the fleet-wide
-# list (#488 D6) — and a selection that keeps a production repository is
-# STILL production (#328). The two halves are asserted apart, because each
-# has a way to fail alone: a guard that let the subset through is the
-# "differs from" predicate back, #51's second agent racing the fleet for the
-# one board it kept; a guard that refused it over `heavy-duty/crew` — a
-# repository this box was never going to carry — is the "dirty member" read
-# the operator ruled out on 2026-08-29. The refusal names what is actually
-# shared, which is the selection, and nothing outside it.
 mkdir -p "$CL_CONFIG/repos.d"
-printf 'heavy-duty/box\n' >"$CL_CONFIG/repos.d/cli-hired.txt"
+printf 'drill-host/elsewhere\n' >"$CL_CONFIG/repos.d/cli-hired.txt"
 crew_off hire cli-hired --role builder --agent claude
 if [ "$CL_RC" -ne 0 ] && grep -q 'PRODUCTION registry' "$CL_TMP/crew-out"; then
-  ok "crew hire: ...while a SELECTION that keeps a production repository is REFUSED"
+  ok "crew hire: a box with no registry yet gets the fleet repo, and production is refused"
 else
-  fail "crew hire: ...while a SELECTION that keeps a production repository is REFUSED" \
+  fail "crew hire: a box with no registry yet gets the fleet repo, and production is refused" \
        "rc=$CL_RC $(cat "$CL_TMP/crew-out")"
 fi
-CL_SHAREDLINE="$(grep -A1 'shares with the fleet' "$CL_TMP/crew-out" | tail -1 || true)"
-case "$CL_SHAREDLINE" in
-  *'heavy-duty/crew'*) CL_R1=WIDENED ;;
-  *'heavy-duty/box'*)  CL_R1=shared ;;
-  *)                   CL_R1="SILENT: $CL_SHAREDLINE" ;;
-esac
-t "crew hire: ...and the refusal names the shared repository, not the whole fleet list" shared "$CL_R1"
-# A selection that names EVERY production repository is the production
-# registry under another file, and refuses the same way — naming all of it.
-printf 'heavy-duty/crew\nheavy-duty/box\n' >"$CL_CONFIG/repos.d/cli-hired.txt"
-crew_off hire cli-hired --role builder --agent claude
-CL_SHAREDLINE="$(grep -A1 'shares with the fleet' "$CL_TMP/crew-out" | tail -1 || true)"
-if [ "$CL_RC" -ne 0 ] && [[ "$CL_SHAREDLINE" == *'heavy-duty/crew'* && "$CL_SHAREDLINE" == *'heavy-duty/box'* ]]; then
-  ok "crew hire: ...and a selection IDENTICAL to production is refused naming all of it"
-else
-  fail "crew hire: ...and a selection IDENTICAL to production is refused naming all of it" \
-       "rc=$CL_RC $(cat "$CL_TMP/crew-out")"
-fi
-# --allow-offroster still carries through, and its NOTE names the shared
-# repository too: the operator who means it is told what they are arming.
-printf 'heavy-duty/box\n' >"$CL_CONFIG/repos.d/cli-hired.txt"
-crew_off hire cli-hired --role builder --agent claude --allow-offroster
-if [ "$CL_RC" -eq 0 ] && grep -q 'allow-offroster' "$CL_TMP/crew-out" \
-   && grep -q 'heavy-duty/box' <<<"$(grep 'allow-offroster' "$CL_TMP/crew-out")"; then
-  ok "crew hire: ...and --allow-offroster arms the subset, naming what it shares"
-else
-  fail "crew hire: ...and --allow-offroster arms the subset, naming what it shares" \
-       "rc=$CL_RC $(cat "$CL_TMP/crew-out")"
-fi
-# And the line names what install.sh will actually seed. An operator told
-# `heavy-duty/crew heavy-duty/box` here would be reading a claim about a board
-# this box is never going to see — the print half of the same defect, and the
-# half that survives a guard someone later passes --allow-offroster to.
 CL_SEEDLINE="$(grep 'registry: none yet' "$CL_TMP/crew-out" || true)"
 case "$CL_SEEDLINE" in
-  *'heavy-duty/crew'*) CL_R1=WIDENED ;;
-  *'heavy-duty/box'*)  CL_R1=selection ;;
-  *)                   CL_R1=SILENT ;;
+  *'drill-host/elsewhere'*) CL_R1=NARROWED ;;
+  *'heavy-duty/crew'*)      CL_R1=fleet ;;
+  *)                        CL_R1="SILENT: $CL_SEEDLINE" ;;
 esac
-t "crew hire: ...and names the selection it will be seeded with" selection "$CL_R1"
-# CONTAINMENT REACHES THE GUARD TOO. A selection naming a repository the
-# fleet-wide list no longer holds must not widen what this box is read as
-# carrying — the read-time intersection floor/registry.py's `effective` applies,
-# applied by the same resolver here. Written past any validator by hand,
-# because nothing on the floor will write it.
-printf 'heavy-duty/box\nheavy-duty/retired\n' >"$CL_CONFIG/repos.d/cli-hired.txt"
-crew_off hire cli-hired --role builder --agent claude
-CL_SEEDLINE="$(grep 'registry: none yet' "$CL_TMP/crew-out" || true)"
-case "$CL_SEEDLINE" in
-  *'heavy-duty/retired'*) CL_R1=SMUGGLED ;;
-  *'heavy-duty/box'*)     CL_R1=contained ;;
-  *)                      CL_R1=SILENT ;;
-esac
-t "crew hire: ...with a stale selection intersected, not carried" contained "$CL_R1"
-# A box selected down to NOTHING is a supported state, not a missing one, so
-# the line has to say that rather than end after "seed " with nothing behind
-# it — an operator reading a sentence that trails off cannot tell an empty
-# selection from a print that broke.
-: >"$CL_CONFIG/repos.d/cli-hired.txt"
-crew_off hire cli-hired --role builder --agent claude
-CL_SEEDLINE="$(grep 'registry: none yet' "$CL_TMP/crew-out" || true)"
-case "$CL_SEEDLINE" in
-  *'selects no repositories'*) CL_R1=said ;;
-  *'seed'?)                    CL_R1=TRAILED-OFF ;;
-  *)                           CL_R1="UNEXPECTED: $CL_SEEDLINE" ;;
-esac
-t "crew hire: ...and an empty selection is named as one, not left trailing" said "$CL_R1"
-# And it HIRES, as it did under `!=`: a box aimed at no board shares nothing
-# with production, and is the containment state repos.txt's header describes,
-# not a refusal (#328).
-t "crew hire: ...and an empty selection still hires, as before" 0 "$CL_RC"
+t "crew hire: ...and names the fleet repo it will be seeded with, a leftover selection ignored" fleet "$CL_R1"
 rm -rf "$CL_CONFIG/repos.d"
+# A fleet naming no repository seeds an empty registry, says so, and hires.
+cl_repo ""
+crew_off hire cli-hired --role builder --agent claude
+CL_SEEDLINE="$(grep 'registry: none yet' "$CL_TMP/crew-out" || true)"
+case "$CL_SEEDLINE" in
+  *'names no repository (FLEET_REPO)'*) CL_R1=said ;;
+  *)                                    CL_R1="UNEXPECTED: $CL_SEEDLINE" ;;
+esac
+t "crew hire: ...a fleet naming no repository is said, not left trailing" said "$CL_R1"
+t "crew hire: ...and hires, sharing nothing with production" 0 "$CL_RC"
+cl_repo heavy-duty/crew
 
 # --- ONE READER ON BOTH SIDES OF THE PRODUCTION COMPARISON (#488) ----------
 #
@@ -1938,7 +1852,7 @@ rm -rf "$CL_CONFIG/repos.d"
 # leaves behind — and the branch had already conceded the state is real, by
 # fixing the transport half of it (`an indented fleet-wide entry still reaches
 # a box that selected it`) while leaving the guard half standing.
-printf 'heavy-duty/crew \nheavy-duty/box\n' >"$CL_CONFIG/repos.txt"
+cl_repo 'heavy-duty/crew '
 : >"$CL_TMP/crew-state/cli-hired.repos"
 crew_off hire cli-hired --role builder --agent claude
 if [ "$CL_RC" -ne 0 ] && grep -q 'PRODUCTION registry' "$CL_TMP/crew-out"; then
@@ -1949,7 +1863,7 @@ else
 fi
 # CRLF for the same reason `box_registry` has carried `tr -d '\r'` since before
 # this branch: it is a state these files have been repaired for already.
-printf 'heavy-duty/crew\r\nheavy-duty/box\r\n' >"$CL_CONFIG/repos.txt"
+cl_repo $'heavy-duty/crew\r'
 crew_off hire cli-hired --role builder --agent claude
 if [ "$CL_RC" -ne 0 ] && grep -q 'PRODUCTION registry' "$CL_TMP/crew-out"; then
   ok "crew hire: ...and neither does a CRLF one"
@@ -1974,7 +1888,7 @@ rm -f "$CL_TMP/crew-state/cli-hired.repos"
 # spaces, so a carried production registry with one trailing space compares
 # unequal to the fleet's and the box is armed against production anyway. Same
 # `!=`, same disarm, reached without any selection at all.
-printf 'heavy-duty/crew\nheavy-duty/box\n' >"$CL_CONFIG/repos.txt"
+cl_repo heavy-duty/crew
 printf 'heavy-duty/crew \nheavy-duty/box\n' >"$CL_TMP/crew-state/cli-hired.repos"
 crew_off hire cli-hired --role builder --agent claude
 if [ "$CL_RC" -ne 0 ] && grep -q 'PRODUCTION registry' "$CL_TMP/crew-out"; then
@@ -1984,7 +1898,6 @@ else
        "rc=$CL_RC $(cat "$CL_TMP/crew-out")"
 fi
 rm -f "$CL_TMP/crew-state/cli-hired.repos"
-printf 'heavy-duty/crew\n' >"$CL_CONFIG/repos.txt"
 
 # The registry must be PRINTED either way: #51's second bullet. A guard that
 # only speaks up when it refuses leaves the normal path as silent as before.
@@ -2577,8 +2490,8 @@ else
   fi
 fi
 # #800 — the generated pass serves its OWN fleet definition: the drilled
-# tree's `crew init`, the generated roster, and a repos.txt naming the round's
-# sandboxes, exported as CREW_CONFIG_DIR. The block is lifted out of the drill
+# tree's `crew init`, the generated roster, and the round's sandbox as its one
+# repository (FLEET_REPO, #1014), exported as CREW_CONFIG_DIR. The block is lifted out of the drill
 # and run with a stub gh, so what it writes is read, not grepped.
 CL_W800="$CL_TMP/w800"; mkdir -p "$CL_W800"
 printf 'crew-drill-triage claude triage\ncrew-drill-builder claude builder\n' >"$CL_W800/roster"
@@ -2592,13 +2505,13 @@ CL_W800_OUT="$(
   unset CREW_CONFIG_DIR
   eval "$CL_W800_BLOCK"
   printf 'dir=%s\n' "$CREW_CONFIG_DIR"
-  printf 'repos=%s\n' "$(grep -v '^#' "$CREW_CONFIG_DIR/repos.txt" | paste -sd, -)"
+  printf 'repos=%s\n' "$(sed -n 's/^FLEET_REPO=//p' "$CREW_CONFIG_DIR/fleet.conf" | tail -1)"
   printf 'roster=%s\n' "$(cmp -s "$CL_W800/roster" "$CREW_CONFIG_DIR/fleet.roster" && echo same || echo DIFFERENT)"
   printf 'owned=%s\n' "$([ "${CREW_CONFIG_DIR#"$GENERATED_CONFIG"}" != "$CREW_CONFIG_DIR" ] && echo yes || echo no)"
   rm -rf -- "$GENERATED_CONFIG"
 )"
-t "drill: the generated pass names the round's sandboxes in its own repos.txt (#800)" \
-  "repos=danmt/crew-drill-triage,danmt/crew-drill-builder" "$(grep '^repos=' <<<"$CL_W800_OUT")"
+t "drill: the generated pass names the round's sandbox as its FLEET_REPO (#800, #1014)" \
+  "repos=danmt/crew-drill-triage" "$(grep '^repos=' <<<"$CL_W800_OUT")"
 t "drill: the generated definition carries the generated roster (#800)" "roster=same" "$(grep '^roster=' <<<"$CL_W800_OUT")"
 t "drill: CREW_CONFIG_DIR is the generated definition, never the operator's (#800)" "owned=yes" "$(grep '^owned=' <<<"$CL_W800_OUT")"
 CL_W800_OUT="$(
@@ -3128,7 +3041,7 @@ CL_RC=0
 XDG_CONFIG_HOME="$CL_TMP/no-implicit-config" "$CL_ROOT/cli/crew" init "$CL_INIT_DIR" \
   >"$CL_TMP/init-out" 2>&1 || CL_RC=$?
 t "crew init: fresh scaffold exits 0" 0 "$CL_RC"
-for CL_INIT_FILE in fleet.roster fleet.conf repos.txt notify-repos.txt doctrine.conf; do
+for CL_INIT_FILE in fleet.roster fleet.conf notify-repos.txt doctrine.conf; do
   if [ -f "$CL_INIT_DIR/$CL_INIT_FILE" ]; then
     ok "crew init: scaffolds $CL_INIT_FILE"
   else
@@ -3185,8 +3098,7 @@ echo "== operator agent profiles (one config dir, one answer)"
 CL_OPCONF="$CL_TMP/opconf"
 mkdir -p "$CL_OPCONF/agents" "$CL_OPCONF/roles"
 cp "$CL_CREW_ROSTER" "$CL_OPCONF/fleet.roster"
-printf 'FLEET_HUMAN=fixture\n' >"$CL_OPCONF/fleet.conf"
-printf 'heavy-duty/crew\n' >"$CL_OPCONF/repos.txt"
+printf 'FLEET_HUMAN=fixture\nFLEET_REPO=heavy-duty/crew\n' >"$CL_OPCONF/fleet.conf"
 printf '# vendorx — operator-only fixture vendor\nAGENT_LOGIN_HINT="vendorx auth login"\nbot_cli_probe() { return 0; }\nbot_cli_present() { return 0; }\n' \
   >"$CL_OPCONF/agents/vendorx.conf"
 printf '# claude — operator override of a shipped name\nAGENT_LOGIN_HINT="operator claude hint"\nbot_cli_probe() { return 0; }\nbot_cli_present() { return 0; }\n' \
@@ -3500,11 +3412,11 @@ mkdir -p "$CL_FBROOT/fleet-floor/server"
 cp "$CL_FLOOR/server/floor.py" "$CL_FBROOT/fleet-floor/server/floor.py"
 cp -R "$CL_FLOOR/server/floor" "$CL_FBROOT/fleet-floor/server/floor"
 cp -R "$CL_ROOT/examples" "$CL_FBROOT/examples"
-rm -f "$CL_FBROOT/examples/repos.txt"
+rm -f "$CL_FBROOT/examples/fleet.conf"
 CL_RC=0
 cl_fb env CREW_FLOOR_PASS=x timeout 10 python3 "$CL_FBROOT/fleet-floor/server/floor.py" \
   >"$CL_TMP/fb-incomplete.out" 2>&1 || CL_RC=$?
-if [ "$CL_RC" -ne 0 ] && grep -q 'is incomplete; missing: repos.txt' "$CL_TMP/fb-incomplete.out"; then
+if [ "$CL_RC" -ne 0 ] && grep -q 'is incomplete; missing: fleet.conf' "$CL_TMP/fb-incomplete.out"; then
   ok "floor: an incomplete FALLBACK definition reports incomplete, not refused"
 else
   fail "floor: an incomplete FALLBACK definition reports incomplete, not refused" \
@@ -3513,12 +3425,11 @@ fi
 CL_OP_INCOMPLETE="$CL_TMP/op-incomplete"
 mkdir -p "$CL_OP_INCOMPLETE"
 cp "$CL_CREW_ROSTER" "$CL_OP_INCOMPLETE/fleet.roster"
-printf 'FLEET_HUMAN=fixture\n' >"$CL_OP_INCOMPLETE/fleet.conf"
 CL_RC=0
 (cd "$CL_FLOOR/server" && CREW_CONFIG_DIR="$CL_OP_INCOMPLETE" \
   env -u CREW_FLOOR_ROSTER CREW_FLOOR_PASS=x timeout 10 python3 floor.py) \
   >"$CL_TMP/op-incomplete.out" 2>&1 || CL_RC=$?
-if [ "$CL_RC" -ne 0 ] && grep -q 'is incomplete; missing: repos.txt' "$CL_TMP/op-incomplete.out"; then
+if [ "$CL_RC" -ne 0 ] && grep -q 'is incomplete; missing: fleet.conf' "$CL_TMP/op-incomplete.out"; then
   ok "floor: an incomplete OPERATOR definition reports identically"
 else
   fail "floor: an incomplete OPERATOR definition reports identically" \
@@ -3656,7 +3567,9 @@ if grep -q '~[/]crew' "$CL_CONFIG_DRILL"; then
 else
   ok "config drill: no case reads the retired box-side crew checkout"
 fi
-if grep -q 'put_registry.*examples/repos.txt' "$CL_CONFIG_DRILL"; then
+# shellcheck disable=SC2016  # the drill's source text, $ included
+if grep -q 'put_registry "$TMP/example-repos.txt"' "$CL_CONFIG_DRILL" &&
+   grep -q 'work_seed_write "" "$TMP/example-repos.txt"' "$CL_CONFIG_DRILL"; then
   ok "config drill: shipped-example migration uploads its host fixture"
 else
   fail "config drill: shipped-example migration uploads its host fixture" \

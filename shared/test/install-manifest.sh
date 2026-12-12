@@ -477,7 +477,7 @@ MSINSTALL_SCRIPTS="$TMP/status-install-scripts"
 mkdir -p "$MSSHIM" "$MSCONF" "$MSROOT"
 printf 'fixture-box claude reviewer\n' >"$MSCONF/fleet.roster"
 printf 'FLEET_BENCH="b"\nFLEET_TRIAGE="t"\nFLEET_HUMAN="h"\n' >"$MSCONF/fleet.conf"
-printf 'owner/repo\n' >"$MSCONF/repos.txt"
+printf 'FLEET_REPO=owner/repo\n' >>"$MSCONF/fleet.conf"
 cat >"$MSSHIM/box" <<'EOF'
 #!/usr/bin/env bash
 # box list/info/exec against $MSROOT/<name>, one directory per box.

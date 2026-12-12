@@ -614,17 +614,10 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def _registry_repos(config_dir):
-    """owner/repo lines of a fleet's work registry (repos.txt), comments off."""
-    out = []
-    try:
-        with open(os.path.join(config_dir, "repos.txt"), encoding="utf-8") as f:
-            for line in f:
-                tok = line.split("#", 1)[0].strip().split()
-                if tok and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+", tok[0]):
-                    out.append(tok[0])
-    except OSError:
-        pass
-    return out
+    """A fleet's repository, FLEET_REPO (#1014), as a list of none or one."""
+    from floor import fleetrepo
+    repo = fleetrepo.of(config_dir)
+    return [repo] if repo else []
 
 
 def engine_snapshot():

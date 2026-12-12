@@ -254,7 +254,7 @@ calls() { grep -c "^$1" "$DS/calls" 2>/dev/null || true; }
 
 bash "$CLI" init --fleet a >/dev/null 2>&1
 printf 'a-build claude builder\na-tri claude triage\n' >>"$FLEETS/a/fleet.roster"
-echo o/a >"$FLEETS/a/repos.txt"
+echo FLEET_REPO=o/a >>"$FLEETS/a/fleet.conf"
 printf 'FLEET_MAX_RUNNING=4\nIDLE_TICKS_BEFORE_STOP=3\nHOST_TICK_READY_S=1\n' >>"$FLEETS/a/fleet.conf"
 : >"$DS/calls"
 echo running >"$DS/a-build.state"

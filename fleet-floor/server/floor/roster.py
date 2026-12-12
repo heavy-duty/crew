@@ -69,7 +69,7 @@ def fleet_config_dir():
     # i.e. BEFORE the operator-config refusal in main(), so an incomplete
     # directory reports incomplete in both processes whoever owns it — the
     # same order the CLI has.
-    missing = [f for f in ("fleet.conf", "repos.txt")
+    missing = [f for f in ("fleet.conf",)
                if not os.path.isfile(os.path.join(chosen, f))]
     if missing:
         sys.exit("crew floor: fleet definition '%s' is incomplete; missing: %s"
@@ -102,7 +102,7 @@ def require_operator_config():
   Nobody configured this host, so there is nothing here to create or arm: the
   examples are a scaffold to read, not a fleet to run. Scaffold your own —
     crew init
-  then edit the generated files (repos.txt ships EMPTY: name your repos) and
+  then edit the generated files (FLEET_REPO ships EMPTY: name the fleet's one repository) and
   run again. 'crew status', 'crew profiles' and 'crew up --dry-run' keep
   working here, which is how you inspect a host in this state.""" % CONFIG_DIR)
 

@@ -100,7 +100,7 @@ ok "planner: three sandboxes, the planner's home and two fleets' repositories"
 if ! "$CREW" init --fleet proj-a >/dev/null 2>&1 || ! "$CREW" init --fleet proj-b >/dev/null 2>&1; then
   fail "planner: the project fleets made by crew init"; exit 0
 fi
-echo "$A_R" >"$CREW_FLEETS_DIR/proj-a/repos.txt"; echo "$B_R" >"$CREW_FLEETS_DIR/proj-b/repos.txt"
+echo "FLEET_REPO=$A_R" >>"$CREW_FLEETS_DIR/proj-a/fleet.conf"; echo "FLEET_REPO=$B_R" >>"$CREW_FLEETS_DIR/proj-b/fleet.conf"
 "$CREW" planner init --repo "$HOME_R" --name "$PLANNER_BOX" --agent "$AGENT" --login "$BOT" >"$TMP/init.out" 2>&1
 t "planner: crew planner init makes the planner" 0 "$?"
 sed -i "s|^$PLANNER_BOX $AGENT planner size=s\$|$PLANNER_BOX $AGENT planner size=s$(drill_model_token "$AGENT")|" "$CREW_FLEETS_DIR/planner/fleet.roster"

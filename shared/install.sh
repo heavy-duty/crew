@@ -513,7 +513,9 @@ if [ "$CONVERGE_REGISTRIES" -eq 1 ]; then
     fi
   done
 else
-  if [ ! -f "$REPOS_SEED" ]; then REPOS_SEED="$HERE/../examples/repos.txt"; fi
+  # No shipped repos.txt since #1014: the host writes a box's work registry
+  # from its fleet's FLEET_REPO, so a box installed without one starts empty.
+  if [ ! -f "$REPOS_SEED" ]; then REPOS_SEED=/dev/null; fi
   if [ ! -f "$NOTIFY_REPOS_SEED" ]; then NOTIFY_REPOS_SEED="$HERE/../examples/notify-repos.txt"; fi
   REPOS_EXAMPLE=""
   NOTIFY_REPOS_EXAMPLE=""
@@ -547,7 +549,7 @@ if grep -q 'cannot scope it' "$DUTY_DIR/repos.txt" 2>/dev/null; then
   echo "NOTE — $DUTY_DIR/repos.txt carries the pre-2026-07-25 header, which says the"
   echo "reviewer queue is org-wide and that no list can scope it. That is no longer true:"
   echo "repos.txt is the scope for review, build, triage and hygiene alike. Refresh the"
-  echo "comment block from $HERE/../examples/repos.txt — your repo lines are yours to keep."
+  echo "comment block (crew upgrade stages the current one) — your repo lines are yours to keep."
 fi
 
 # Force one full boot-gate pass on the first new tick: the freshly installed

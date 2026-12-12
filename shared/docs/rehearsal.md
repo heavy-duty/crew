@@ -77,7 +77,8 @@ against (`CREW_ROSTER`), and its own counts. `rehearsal-all.sh` passes
 `--drill-roles` for the roles whose drill actually reached a box, and announces
 any narrowing rather than quietly covering less. With `--drill-roles` the pass
 also serves its own fleet definition (#800): the drilled tree's `crew init`,
-the generated roster, and a `repos.txt` naming the round's sandboxes, exported
+the generated roster, and a `FLEET_REPO` naming the first drilled role's sandbox
+(one fleet, one repository: #1014), exported
 as `CREW_CONFIG_DIR`. The operator's own definition is never read, so the
 browser walk's registry rows do not depend on what the drill host holds.
 

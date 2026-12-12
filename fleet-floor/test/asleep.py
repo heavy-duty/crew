@@ -19,7 +19,7 @@ import tempfile
 TMP = tempfile.mkdtemp(prefix="crew-asleep-")
 os.environ["CREW_CONFIG_DIR"] = os.path.join(TMP, "config")
 os.makedirs(os.path.join(os.environ["CREW_CONFIG_DIR"], "store", "paused"))
-for name in ("fleet.roster", "fleet.conf", "repos.txt"):
+for name in ("fleet.roster", "fleet.conf"):
     open(os.path.join(os.environ["CREW_CONFIG_DIR"], name), "w").close()
 
 HERE = os.path.dirname(os.path.abspath(__file__))

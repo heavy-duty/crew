@@ -105,7 +105,8 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-registry_entries_first() { grep -v '^[[:space:]]*#' "$1" 2>/dev/null | awk 'NF {print $1; exit}'; }
+# def_repo DIR — a fleet's one repository, FLEET_REPO in its fleet.conf (#1014).
+def_repo() { sed -n 's/^FLEET_REPO=//p' "$1/fleet.conf" 2>/dev/null | tail -1 | tr -d "\"' "; }
 api() {  # api METHOD PATH [BODY-FILE] -> "<body>\n<status>"
   if [ -n "${3:-}" ]; then
     curl -s -u "operator:$PASS_W" -X "$1" -H 'Content-Type: application/json' --data-binary "@$3" -w '\n%{http_code}' "http://127.0.0.1:$PORT$2"
@@ -133,10 +134,10 @@ fi
 : >"$DEF/fleet.roster"
 for b in $BOXES; do printf '%s %s %s%s\n' "$b" "$AGENT" "${b#crew-drill-}" "$(drill_model_token "$AGENT")" >>"$DEF/fleet.roster"; done
 printf 'FLEET_MAX_RUNNING=%s\n' "$(wc -w <<<"$BOXES")" >>"$DEF/fleet.conf"
-# A scratch fleet's registry starts empty, and the chairs' rows below need a
+# A scratch fleet's repository starts empty, and the chairs' rows below need a
 # repository to name (rc31's round: `crew planner init --repo ""`). The drilled
 # repository itself: public, read only (crew flow), never written.
-grep -qvE '^[[:space:]]*(#|$)' "$DEF/repos.txt" 2>/dev/null || printf 'heavy-duty/crew\n' >>"$DEF/repos.txt"
+[ -n "$(def_repo "$DEF")" ] || printf 'FLEET_REPO=heavy-duty/crew\n' >>"$DEF/fleet.conf"
 "$CREW" init --fleet second >"$TMP/init2.out" 2>&1 || { echo "crew init --fleet second failed: $(cat "$TMP/init2.out")" >&2; exit 1; }
 ok "two fleets on the host: the round's ($(wc -w <<<"$BOXES") boxes) and an empty one, both made by the CLI"
 
@@ -218,7 +219,7 @@ if want workspaces; then
   t "workspaces: the floor's policy refuses a value its key does not take" 400 "$(codeof <<<"$R")"
   "$CREW" policy set HOST_AGING_TICKS=6 >/dev/null 2>&1
   # The planner (#938): made by the CLI, reading every project fleet's repository.
-  if "$CREW" planner init --repo "$(registry_entries_first "$DEF/repos.txt")" --name crew-drill-planner >"$TMP/planner.out" 2>&1; then
+  if "$CREW" planner init --repo "$(def_repo "$DEF")" --name crew-drill-planner >"$TMP/planner.out" 2>&1; then
     ok "workspaces: crew planner init makes the host's planner (#938)"
   else
     fail "workspaces: crew planner init makes the host's planner (#938)" "$(tail -2 "$TMP/planner.out")"
@@ -226,12 +227,12 @@ if want workspaces; then
   t "workspaces: ...a fleet apart, listed as the planner" 1 \
     "$(api GET /api/fleets | bodyof | jf "sum(1 for f in d['fleets'] if f['id'] == 'planner' and f.get('planner'))")"
   t "workspaces: ...that reads the round's repositories beside its own" 1 \
-    "$("$CREW" planner | grep -c "reads beside it: .*$(registry_entries_first "$DEF/repos.txt")")"
+    "$("$CREW" planner | grep -c "reads beside it: .*$(def_repo "$DEF")")"
   t "workspaces: ...and the floor's dock finds it" "True" "$(api GET /api/planner | bodyof | jf "d.get('present')")"
   # The other chairs (#941, #942), the instruments on the round's real
   # stores, Needs you and spend (#943, #944). No chair box is minted here.
-  "$CREW" sentinel init --repo "$(registry_entries_first "$DEF/repos.txt")" --name crew-drill-sentinel >/dev/null 2>&1
-  "$CREW" mechanic init --repo "$(registry_entries_first "$DEF/repos.txt")" --name crew-drill-mechanic >/dev/null 2>&1
+  "$CREW" sentinel init --repo "$(def_repo "$DEF")" --name crew-drill-sentinel >/dev/null 2>&1
+  "$CREW" mechanic init --repo "$(def_repo "$DEF")" --name crew-drill-mechanic >/dev/null 2>&1
   t "workspaces: crew sentinel init and crew mechanic init make the other chairs, listed apart (#941, #942)" "mechanic planner sentinel" \
     "$(api GET /api/fleets | bodyof | jf "' '.join(sorted(f['id'] for f in d['fleets'] if f.get('chair')))")"
   t "workspaces: the instruments read the round's real stores (#941)" 0 "$("$CREW" sentinel --json >/dev/null 2>&1; echo $?)"
@@ -247,7 +248,7 @@ if want workspaces; then
   # Flow (#948) through the engine's App: an answer, even with no PR merged.
   # rc32's red row dropped crew flow's stderr, which named GitHub's refusal
   # (#963): a red row prints it.
-  FLOW_REPO="$(registry_entries_first "$DEF/repos.txt")"
+  FLOW_REPO="$(def_repo "$DEF")"
   FLOW_OUT="$("$CREW" flow --json --refresh 2>"$TMP/flow.err")"
   FLOW_READ="$(jf "int(any(r['repo'] == '$FLOW_REPO' for r in d['repos']))" <<<"$FLOW_OUT")"
   t "workspaces: crew flow --json answers for the round's repository (#948)" 1 "$FLOW_READ"
@@ -369,7 +370,7 @@ if want floor-provision; then
   R="$(post POST /api/fleets '{"id":"prov"}')"
   t "floor-provision: New fleet creates it" 200 "$(codeof <<<"$R")"
   t "floor-provision: ...empty" 0 "$(grep -cvE '^[[:space:]]*(#|$)' "$FLEETS/prov/fleet.roster" 2>/dev/null)"
-  t "floor-provision: ...with an empty registry" 0 "$(grep -cvE '^[[:space:]]*(#|$)' "$FLEETS/prov/repos.txt" 2>/dev/null)"
+  t "floor-provision: ...with no repository yet" "" "$(def_repo "$FLEETS/prov")"
   for _ in $(seq 1 60); do [ "$(api GET /f/prov/api/roster | codeof)" = 200 ] && break; sleep 0.5; done
   etag="$(api GET /f/prov/api/roster | bodyof | jf "d['etag']")"
   # The member's model, chosen from the floor (#915): the editor offers the

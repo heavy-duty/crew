@@ -35,7 +35,7 @@ rm_calls() { grep -E '^rm ' "$FLOOR_CALLS" | paste -sd'|' -; }
 # --- init --fleet --repo: one fleet, one repository ---------------------------------
 capture init --fleet cw --repo acme/site
 t init-repo-exits-0 0 "$RC"
-t init-repo-is-the-one-work-entry "acme/site" "$(grep -vE '^[[:space:]]*(#|$)' "$FLEETS/cw/repos.txt")"
+t init-repo-is-the-fleet-repo "FLEET_REPO=acme/site" "$(grep '^FLEET_REPO=' "$FLEETS/cw/fleet.conf")"
 t init-repo-says-so 1 "$(grep -c "fleet 'cw' works acme/site" <<<"$OUT")"
 capture init --fleet cw2 --repo 'not a repo'
 t init-repo-must-be-owner-repo 2 "$RC"
@@ -52,16 +52,14 @@ t new-two-roles-named 1 "$(grep -c 'one role per member (--role builder,reviewer
 capture --fleet cw hire cw-build --role builder,reviewer --agent claude
 t hire-two-roles-refused-in-a-project-fleet 2 "$RC"
 printf 'cw-legacy claude builder,reviewer\n' >>"$FLEETS/cw/fleet.roster"
-printf 'acme/second\n' >>"$FLEETS/cw/repos.txt"
 capture --fleet cw up --dry-run
 t up-reports-a-legacy-two-role-line 1 "$(grep -c '^warning: cw-legacy names several roles (builder,reviewer)' <<<"$OUT")"
-t up-reports-two-repositories 1 "$(grep -c '^warning: the work registry names 2 repositories' <<<"$OUT")"
 t up-still-plans-the-fleet 1 "$(grep -c '^cw-build: ' <<<"$OUT")"
-sed -i '/^cw-legacy /d' "$FLEETS/cw/fleet.roster"; sed -i '/^acme\/second$/d' "$FLEETS/cw/repos.txt"
+sed -i '/^cw-legacy /d' "$FLEETS/cw/fleet.roster"
 capture --fleet cw up --dry-run
 t up-quiet-when-the-rules-hold 0 "$(grep -c '^warning: ' <<<"$OUT")"
 # A fixture definition outside the index keeps the older rules (not drawn by the world).
-mkdir -p "$TMP/fixture"; cp "$FLEETS/cw/"{fleet.conf,repos.txt} "$TMP/fixture/"
+mkdir -p "$TMP/fixture"; cp "$FLEETS/cw/fleet.conf" "$TMP/fixture/"
 printf 'fx claude builder,reviewer\n' >"$TMP/fixture/fleet.roster"
 OUT="$(CREW_CONFIG_DIR="$TMP/fixture" bash "$CLI" up --dry-run 2>&1 </dev/null)"
 t fixture-outside-the-index-is-not-reported 0 "$(grep -c '^warning: ' <<<"$OUT")"
@@ -78,8 +76,7 @@ t box-rm-off-roster-deleted-nothing "" "$(rm_calls)"
 capture box rm cw-build
 t box-rm-without-a-terminal-or-yes-is-2 2 "$RC"
 t box-rm-unconfirmed-deleted-nothing "" "$(rm_calls)"
-mkdir -p "$FLEETS/cw/repos.d" "$FLEETS/cw/store/logout"
-printf 'acme/site\n' >"$FLEETS/cw/repos.d/cw-build.txt"
+mkdir -p "$FLEETS/cw/store/logout"
 : >"$FLEETS/cw/store/logout/cw-build.gh"
 # Several fleets, none named: box rm finds the member's own fleet.
 capture box rm cw-build --yes
@@ -89,7 +86,7 @@ t box-rm-stopped-it-first 1 "$(grep -c '^down cw-build' "$FLOOR_CALLS")"
 t box-rm-removes-the-roster-line 0 "$(grep -c '^cw-build ' "$FLEETS/cw/fleet.roster")"
 t box-rm-keeps-the-other-lines 1 "$(grep -c '^cw-rev ' "$FLEETS/cw/fleet.roster")"
 t box-rm-journals-it 1 "$(grep -c 'roster box-rm actor=cli:.* removed=cw-build' "$FLEETS/cw/.roster-journal.log")"
-t box-rm-clears-overrides-and-logouts "no no" "$([ -e "$FLEETS/cw/repos.d/cw-build.txt" ] && echo yes || echo no) $([ -e "$FLEETS/cw/store/logout/cw-build.gh" ] && echo yes || echo no)"
+t box-rm-clears-logouts "no" "$([ -e "$FLEETS/cw/store/logout/cw-build.gh" ] && echo yes || echo no)"
 t box-rm-runs-under-the-host-lock 1 "$(grep -c 'box-rm run start' "$CREW_HOST_STATE_DIR/host-maintenance.log")"
 : >"$FLOOR_CALLS"
 capture --fleet cw box rm cw-rev --yes
@@ -131,7 +128,7 @@ capture fleet rm cw --yes
 t fleet-rm-an-empty-fleet "0 no" "$RC $([ -e "$FLEETS/cw" ] && echo yes || echo no)"
 t fleet-rm-is-logged 1 "$(grep -c 'fleet cw deleted by cli:' "$CREW_HOST_STATE_DIR/host-maintenance.log")"
 for c in planner sentinel; do
-  mkdir -p "$FLEETS/$c"; cp "$ROOT"/examples/{fleet.conf,repos.txt} "$FLEETS/$c/"; printf '# chair\n' >"$FLEETS/$c/fleet.roster"
+  mkdir -p "$FLEETS/$c"; cp "$ROOT"/examples/fleet.conf "$FLEETS/$c/"; printf '# chair\n' >"$FLEETS/$c/fleet.roster"
 done
 capture fleet rm planner --yes
 t fleet-rm-a-chair-needs-chair 1 "$RC"

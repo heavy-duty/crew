@@ -28,7 +28,7 @@ reserved, host-level fleet named after it (`crew planner|sentinel|mechanic
 init`). A chair is not a project fleet: it has no share of the host and no
 fleet cap, the scheduler admits it first, never stops it for room or
 idleness, and its memory comes off the budget before the fleets'. Each one's
-own repository goes first in its `repos.txt` (heavy-duty/log by default; the
+own repository is its `FLEET_REPO` (heavy-duty/log by default; the
 chairs tell their records apart by label). Every chair is a full member
 otherwise: hire, credentials and the pool, its member console in the world, Messages.
 

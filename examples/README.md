@@ -8,9 +8,9 @@ directories. Search order is:
 3. the directory where `crew` was invoked
 4. this shipped example directory
 
-`fleet.roster` is the proof file. `fleet.roster`, `fleet.conf`, and `repos.txt`
-are required together in whichever directory is selected — this one included;
-crew never borrows another fleet's participants or repository scope. Optional
+`fleet.roster` is the proof file. `fleet.roster` and `fleet.conf` are
+required together in whichever directory is selected — this one included;
+crew never borrows another fleet's participants or repository. Optional
 behaviour files fall back to the matching file in this directory.
 
 ## This directory is not an operator definition
@@ -31,20 +31,18 @@ host. crew says so and then does nothing irreversible (#216):
   exactly what they are for. `crew status`, `crew profiles` and
   `crew up --dry-run` print a banner on stderr naming this directory as the
   source and stating it is not an operator definition.
-- **`repos.txt` here ships empty**, so even a mis-copied scaffold is aimed at
+- **`FLEET_REPO` here ships empty**, so even a mis-copied scaffold is aimed at
   nothing, and `fleet.conf`'s identities are illustrations marked REPLACE ME.
 
 `crew init` seeds a new operator directory from these files; the seeded
-registry is empty and the fleet stays aimed at nothing until the operator
-names a repository.
+`FLEET_REPO` is empty and the fleet stays aimed at nothing until the operator
+names its repository (`crew init --fleet <id> --repo <owner/name>` names it
+at once).
 
 ```text
 fleet.roster              box name, agent, role, and optionally its model (model=<name>) and size (size=<size>)
-fleet.conf                operator fleet values
-repos.txt                 seed for a new box's work registry
+fleet.conf                operator fleet values, FLEET_REPO (the fleet's one repository) among them
 notify-repos.txt          additive cross-repo notification targets for a new triage box
-repos.d/<box>.txt         optional per-box selection from repos.txt
-notify-repos.d/<box>.txt  optional per-box selection from notify-repos.txt
 agents/*.conf             optional operator agent profiles; same name overrides shipped
 doctrine.conf             optional doctrine paths named in rendered prompts
 ```
@@ -107,38 +105,29 @@ claude-reviewer  claude  reviewer size=6/12GiB/80GiB
 - **From the floor:** a member's page has a **SIZE** section with the presets,
   custom figures, the graceful restart and the host's room.
 
-## Narrowing one box
+## One fleet, one repository
 
-A `.d` file **selects** from the fleet-wide list for the box it names: the box
-carries those repositories and nothing else. The host stages the selection in
-place of the fleet-wide registry at every hire and upgrade, so narrowing one
-droid to a single board is one file, not an edit to a list every other box
-reads too.
+A fleet works exactly one repository: `FLEET_REPO=owner/name` in its
+`fleet.conf` (#1014). Every member works it — there is no per-member scope
+(the `repos.d/` and `notify-repos.d/` selections are gone) — and every duty
+module is bounded by it: the host writes each box's work registry,
+`~/duty/repos.txt`, from `FLEET_REPO` at every hire, upgrade and wake.
 
-**A box can only watch repositories the fleet watches.** The `.d` file names a
-subset of the fleet-wide list and never reaches outside it. That bound is held
-in two places, and it has to be both: an entry the fleet-wide list does not
-name is refused when it is written, and the selection is intersected with the
-fleet-wide list again on every read — so retiring a repository fleet-wide takes
-it off the boxes that had selected it, instead of leaving them working a board
-the fleet no longer knows about. A narrowed box is a box doing what it was
-asked; nothing reads it as diverged.
+Another repository is another fleet: `crew init --fleet <id> --repo
+<owner/name>`. `crew init` and the floor refuse a second repository. A fleet
+may still *notify* other repositories (`notify-repos.txt`); it only *works*
+one.
 
-**Existence is the whole test** for *having* a selection. An *empty* file is a
-box deliberately aimed at no board at all — the narrowing `repos.txt`'s own
-header describes — and not a box that has no selection. **Removing** the file
-is how a box goes back to inheriting, and that is a different act from writing
-today's fleet-wide list into it: the box that inherits follows a later
-widening, the box pinned to a copy of it does not.
+`FLEET_REPO` replaced `repos.txt`. A fleet whose definition still carries one
+does not run (`up`, `hire`, `tick` and the other verbs that start work refuse,
+naming it) until `crew fleet migrate-repo` moves it: one entry moves as it is;
+several are refused, naming them, until `--keep <owner/name>` picks the one the
+fleet keeps and the others are made fleets of their own. The old files are
+kept beside the definition with a `.pre-1014` suffix.
 
-Both files are edited by hand, and by `crew floor` — which validates before it
-writes and records every write in `.registry-journal.log` beside them. The two
-scopes refuse different things, because they are asked different questions: a
-fleet-wide edit refuses a repository the fleet cannot reach, since its entries
-are new to the fleet, while a `.d` edit refuses one the fleet-wide list does
-not name and asks nothing of GitHub, since none of its entries can be new.
-Neither reader caches: a hand edit is picked up by the next tick and by the
-console without a restart.
+The floor sets `FLEET_REPO` too, validating before it writes and recording
+every write in `.registry-journal.log`. Nothing caches it: a hand edit is
+picked up by the next tick and by the console without a restart.
 
 The host atomically replaces `fleet.roster` and `fleet.conf` in a box on every
 hire or upgrade. Registries follow the host only while their box copy remains
@@ -184,18 +173,13 @@ Two builders on one Claude subscription are hired into one credential pool,
 `crew hire claude-builder-1 --pool claude-max` and the same for `-2` (#761),
 so `crew usage --by pool` reads the quota where it is spent.
 
-**`repos.txt`** — one board:
-
-```text
-heavy-duty/la-familia-site
-```
-
-**`fleet.conf`** — the bench and the identities, and the two release tracks
+**`fleet.conf`** — its one board, the bench and the identities, and the two release tracks
 the site's `release.yml` declares (`path: apps/site`, `tag-prefix: site-`;
 `path: apps/admin`, `tag-prefix: admin-`). The site's cut is the engine's;
 the admin's stays by hand, so its track is declared and held:
 
 ```bash
+FLEET_REPO="heavy-duty/la-familia-site"
 FLEET_BENCH="claude-bot-andresmgsl codex-bot-andresmgsl kimi-bot-andresmgsl"
 FLEET_TRIAGE="dan-claude-bot"
 FLEET_HUMAN="danmt"

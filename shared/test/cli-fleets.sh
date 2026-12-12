@@ -76,9 +76,10 @@ t init-fleet-exits-0 0 "$RC"
 t init-fleet-names-the-directory 1 "$(grep -c "initialized fleet 'lf': $FLEETS/lf (no members yet)" <<<"$OUT")"
 t init-fleet-roster-has-no-member 0 "$(grep -cvE '^[[:space:]]*(#|$)' "$FLEETS/lf/fleet.roster")"
 t init-fleet-roster-keeps-the-header 1 "$([ -s "$FLEETS/lf/fleet.roster" ] && echo 1 || echo 0)"
-t init-fleet-repos-is-the-shipped-empty-one "$(cat "$ROOT/examples/repos.txt")" "$(cat "$FLEETS/lf/repos.txt")"
-cf_have=0; for cf_f in fleet.conf repos.txt notify-repos.txt doctrine.conf; do [ ! -f "$FLEETS/lf/$cf_f" ] || cf_have=$((cf_have + 1)); done
-t init-fleet-carries-the-whole-definition 4 "$cf_have"
+t init-fleet-repo-is-the-shipped-empty-one 'FLEET_REPO=""' "$(grep '^FLEET_REPO=' "$FLEETS/lf/fleet.conf")"
+t init-fleet-writes-no-repos-txt no "$([ -e "$FLEETS/lf/repos.txt" ] && echo yes || echo no)"
+cf_have=0; for cf_f in fleet.conf notify-repos.txt doctrine.conf; do [ ! -f "$FLEETS/lf/$cf_f" ] || cf_have=$((cf_have + 1)); done
+t init-fleet-carries-the-whole-definition 3 "$cf_have"
 capture init --fleet lf
 t init-fleet-refuses-an-existing-fleet 1 "$RC"
 t init-fleet-refusal-names-it 1 "$(grep -c "refusing to overwrite existing fleet 'lf'" <<<"$OUT")"
@@ -91,7 +92,7 @@ t fleet-flag-needs-a-value 2 "$RC"
 
 # --- one fleet on the host is selected; the caller's home is never read (#822) ----
 printf 'floor1 claude triage\nfloor2 claude triage\n' >>"$FLEETS/lf/fleet.roster"
-mkdir -p "$XDG_CONFIG_HOME/crew"; cp "$ROOT"/examples/{fleet.conf,repos.txt} "$XDG_CONFIG_HOME/crew/"
+mkdir -p "$XDG_CONFIG_HOME/crew"; cp "$ROOT"/examples/fleet.conf "$XDG_CONFIG_HOME/crew/"
 printf 'homeonly claude builder\n' >"$XDG_CONFIG_HOME/crew/fleet.roster"
 capture up --dry-run
 t one-fleet-host-resolves-it 1 "$(grep -c '^floor1: WOULD' <<<"$OUT")"
@@ -194,7 +195,7 @@ sed -i '/^HOST_SCHEDULE=off$/d' "$FLEETS/dev/fleet.conf"
 # alpha and beta (dev; builder and reviewer, m: 4 cpu, 8 GiB each) run; lf's
 # triage member floor1 (s: 2 cpu, 4 GiB) is stopped and the board gives triage
 # a reason to wake. One host pass weighs every fleet's awake boxes.
-echo o/r >"$FLEETS/lf/repos.txt"
+echo 'FLEET_REPO=o/r' >>"$FLEETS/lf/fleet.conf"
 echo stopped >"$STATE/floor1.state"
 sed -i '/^floor2 /d' "$FLEETS/lf/fleet.roster"
 export CREW_HOST_CPUS=16 CREW_HOST_MEM_AVAILABLE_BYTES=$((64 * 1024 ** 3))
@@ -247,5 +248,72 @@ capture policy set NOPE=1
 t policy-refuses-an-unknown-key 2 "$RC"
 capture policy --json
 t policy-json-parses 1 "$(jq -e '.budget.memory_bytes > 0' <<<"$OUT" >/dev/null && echo 1 || echo 0)"
+
+# --- one repository per fleet (#1014) -------------------------------------------
+# FLEET_REPO in fleet.conf names it; a second is refused at init; a fleet still
+# naming its work in repos.txt does not run until migrated, and one listing
+# several is refused, naming them, until it is split.
+capture init --fleet one --repo o/one --repo o/two
+t init-a-second-repo-is-refused 2 "$RC"
+t init-second-repo-refusal-says-one-fleet-one-repo 1 "$(grep -c 'one fleet, one repository (#1014): --repo is given once' <<<"$OUT")"
+t init-a-second-repo-makes-no-fleet no "$([ -e "$FLEETS/one" ] && echo yes || echo no)"
+capture init --fleet one --repo o/one
+t init-repo-is-the-fleet-repo-key 1 "$(grep -c '^FLEET_REPO=o/one$' "$FLEETS/one/fleet.conf")"
+t init-repo-key-is-set-once 1 "$(grep -c '^FLEET_REPO=' "$FLEETS/one/fleet.conf")"
+t init-repo-writes-no-repos-txt no "$([ -e "$FLEETS/one/repos.txt" ] && echo yes || echo no)"
+# A legacy fleet listing several repositories refuses the verbs that start work.
+capture init --fleet mr
+printf 'mr-tri claude triage\n' >>"$FLEETS/mr/fleet.roster"
+printf '# legacy\no/a\n o/b \no/c\n' >"$FLEETS/mr/repos.txt"
+capture --fleet mr up
+t legacy-several-repos-up-refused 1 "$RC"
+t legacy-several-repos-refusal-names-them 1 "$(grep -c 'works 3 repositories (o/a o/b o/c) in repos.txt — one fleet, one repository (#1014): it does not run until it is split' <<<"$OUT")"
+t legacy-several-repos-refusal-says-how 1 "$(grep -c 'crew --fleet mr fleet migrate-repo --keep <owner/name>' <<<"$OUT")"
+capture --fleet mr tick
+t legacy-several-repos-tick-refused 1 "$RC"
+capture --fleet mr status
+t legacy-several-repos-status-still-reads 1 "$(grep -c '^warning: .*works 3 repositories' <<<"$OUT")"
+capture --fleet mr fleet migrate-repo
+t migrate-several-refused-without-keep 1 "$RC"
+t migrate-several-names-the-repos 1 "$(grep -c 'this fleet works 3 repositories in repos.txt: o/a o/b o/c' <<<"$OUT")"
+t migrate-several-refused-writes-nothing 0 "$(grep -c '^FLEET_REPO=o/' "$FLEETS/mr/fleet.conf")"
+capture --fleet mr fleet migrate-repo --keep o/z
+t migrate-keep-must-be-listed 1 "$RC"
+capture --fleet mr fleet migrate-repo --keep o/b
+t migrate-keep-exits-0 0 "$RC"
+t migrate-keep-sets-the-key 1 "$(grep -c '^FLEET_REPO=o/b$' "$FLEETS/mr/fleet.conf")"
+t migrate-keep-names-the-others 1 "$(grep -c 'each to a fleet of its own .*: o/a o/c$' <<<"$OUT")"
+t migrate-keeps-repos-txt-aside "no yes" "$([ -e "$FLEETS/mr/repos.txt" ] && echo yes || echo no) $([ -f "$FLEETS/mr/repos.txt.pre-1014" ] && echo yes || echo no)"
+t migrate-is-journalled 1 "$(grep -c 'registry migrate-repo file=fleet.conf .* entries=o/b added=o/b removed=o/a,o/c$' "$FLEETS/mr/.registry-journal.log")"
+capture --fleet mr up --dry-run
+t migrated-fleet-runs 0 "$RC"
+t migrated-fleet-warns-nothing 0 "$(grep -c 'repos.txt\|names no repository' <<<"$OUT")"
+# One legacy entry: refused until migrated, and the walk migrates it.
+capture init --fleet ml
+printf 'ml-tri claude triage\n' >>"$FLEETS/ml/fleet.roster"
+printf 'o/m\n' >"$FLEETS/ml/repos.txt"
+mkdir -p "$FLEETS/ml/repos.d"; printf 'o/m\n' >"$FLEETS/ml/repos.d/ml-tri.txt"
+capture --fleet ml hire ml-tri
+t legacy-one-repo-hire-refused 1 "$RC"
+t legacy-one-repo-says-migrate 1 "$(grep -c 'still names its repository in repos.txt, which is no longer read.*crew --fleet ml fleet migrate-repo$' <<<"$OUT")"
+capture --fleet ml status
+t legacy-scope-dir-is-reported 1 "$(grep -c "^warning: $FLEETS/ml/repos.d — per-member scope is gone (#1014)" <<<"$OUT")"
+printf '# legacy\no/x\no/y\n' >"$FLEETS/one/repos.txt"
+capture fleet migrate-repo
+t migrate-walk-visits-every-fleet 1 "$(grep -c "^== fleet ml ($FLEETS/ml)$" <<<"$OUT")"
+t migrate-walk-moves-the-one-entry 1 "$(grep -c '^FLEET_REPO=o/m$' "$FLEETS/ml/fleet.conf")"
+t migrate-walk-puts-scope-aside 1 "$(grep -c "kept $FLEETS/ml/repos.d as repos.d.pre-1014" <<<"$OUT")"
+t migrate-walk-leaves-a-set-key 1 "$(grep -c '^FLEET_REPO=o/one$' "$FLEETS/one/fleet.conf")"
+t migrate-walk-set-key-puts-repos-txt-aside 1 "$([ -f "$FLEETS/one/repos.txt.pre-1014" ] && echo 1 || echo 0)"
+capture fleet migrate-repo --keep o/b
+t migrate-keep-needs-a-fleet 2 "$RC"
+capture --fleet ml status
+t migrated-one-repo-warns-nothing 0 "$(grep -c 'repos.txt\|repos.d\|names no repository' <<<"$OUT")"
+# A FLEET_REPO that is not one owner/name is refused and never read.
+sed -i 's|^FLEET_REPO=o/m$|FLEET_REPO="o/m o/n"|' "$FLEETS/ml/fleet.conf"
+capture --fleet ml up
+t invalid-fleet-repo-refused 1 "$RC"
+t invalid-fleet-repo-says-so 1 "$(grep -c 'FLEET_REPO=o/m o/n in .* is not one owner/name repository' <<<"$OUT")"
+rm -rf "$FLEETS/one" "$FLEETS/mr" "$FLEETS/ml"
 
 suite_finish

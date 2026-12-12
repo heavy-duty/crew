@@ -10,6 +10,8 @@
 # The fixture is always built with `crew init`. Every case reaches the real
 # box through `crew upgrade`; this is deliberately not another install.sh unit
 # test. Teardown restores repos.txt and its provenance record byte-for-byte.
+# The operator side is the fleet's one repository, FLEET_REPO in fleet.conf
+# (#1014); the box side is the work registry the host writes from it.
 set -uo pipefail
 
 BOX_NAME=""
@@ -153,19 +155,24 @@ upgrade_operator() {
 }
 registry_is() {
   local expected="$1" actual
-  actual="$(bx "cat ~/duty/repos.txt 2>/dev/null" | tr -d '\r')"
+  actual="$(bx "grep -vE '^[[:space:]]*(#|\$)' ~/duty/repos.txt 2>/dev/null" | tr -d '\r')"
   [ "$actual" = "$expected" ]
+}
+# set_repo REPO — the operator names the fleet's one repository (#1014).
+set_repo() {
+  sed -i '/^[[:space:]]*FLEET_REPO=/d' "$CONFIG/fleet.conf"
+  printf 'FLEET_REPO=%s\n' "$1" >>"$CONFIG/fleet.conf"
 }
 
 # Prime a known transported value so the highest-risk case starts from an
 # authentic provenance state rather than a hand-written imitation of one.
-printf 'drill/baseline\n' >"$CONFIG/repos.txt"
+set_repo drill/baseline
 bx "printf '%s\n' drill/baseline > ~/duty/repos.txt; rm -f ~/duty/.repos.txt.crew-provenance"
 upgrade_operator || { fail "veto setup converges a baseline" "$(tail -5 "$TMP/upgrade.out")"; exit 1; }
 
 # 1. Veto holds and is loud.
 bx "printf '%s\n' drill/narrow > ~/duty/repos.txt"
-printf 'drill/wide\n' >"$CONFIG/repos.txt"
+set_repo drill/wide
 upgrade_operator || true
 if registry_is drill/narrow &&
    grep -qF "$BOX_NAME: repos.txt diverged" "$TMP/upgrade.out" &&
@@ -176,9 +183,13 @@ else
 fi
 
 # 2a. The one-time migration adopts a shipped-example registry.
-put_registry "$ROOT/examples/repos.txt"
+# The shipped example is the registry crew writes for a fleet naming no
+# repository (examples/ ships no repos.txt since #1014).
+eval "$(sed -n '/^work_seed_write() {/,/^}/p' "$ROOT/cli/crew")"
+work_seed_write "" "$TMP/example-repos.txt"
+put_registry "$TMP/example-repos.txt"
 bx "rm -f ~/duty/.repos.txt.crew-provenance"
-printf 'drill/adopted\n' >"$CONFIG/repos.txt"
+set_repo drill/adopted
 upgrade_operator || true
 if registry_is drill/adopted && grep -qF "adopted and converged" "$TMP/upgrade.out"; then
   ok "no-provenance migration adopts the shipped example"
@@ -188,7 +199,7 @@ fi
 
 # 2b. The same migration refuses an unknown local registry, loudly.
 bx "printf '%s\n' drill/unknown-local > ~/duty/repos.txt; rm -f ~/duty/.repos.txt.crew-provenance"
-printf 'drill/incoming\n' >"$CONFIG/repos.txt"
+set_repo drill/incoming
 upgrade_operator || true
 if registry_is drill/unknown-local &&
    grep -qF "$BOX_NAME: repos.txt diverged" "$TMP/upgrade.out" &&
@@ -200,15 +211,15 @@ fi
 
 # 3. Once adopted, an untouched registry follows the operator definition.
 bx "printf '%s\n' drill/converge-before > ~/duty/repos.txt; rm -f ~/duty/.repos.txt.crew-provenance"
-printf 'drill/converge-before\n' >"$CONFIG/repos.txt"
+set_repo drill/converge-before
 upgrade_operator || true
-printf 'drill/converge-before\ndrill/converge-added\n' >"$CONFIG/repos.txt"
+set_repo drill/converge-after
 upgrade_operator || true
-if registry_is $'drill/converge-before\ndrill/converge-added' &&
+if registry_is drill/converge-after &&
    grep -qF "converged " "$TMP/upgrade.out"; then
-  ok "untouched registry converges an added repo through crew upgrade"
+  ok "untouched registry converges a changed FLEET_REPO through crew upgrade"
 else
-  fail "untouched registry converges an added repo through crew upgrade" "$(tail -8 "$TMP/upgrade.out")"
+  fail "untouched registry converges a changed FLEET_REPO through crew upgrade" "$(tail -8 "$TMP/upgrade.out")"
 fi
 
 # 4. With no operator directory selected, examples/ is a seed, not authority —
@@ -256,10 +267,10 @@ printf '%s %s %s\n' "$BOX_NAME" "$AGENT" "$ROLE" >"$INCOMPLETE/fleet.roster"
 if CREW_CONFIG_DIR="$INCOMPLETE" CREW_EXPECT_OPERATOR_CONFIG=1 "$CREW" profiles \
      >"$TMP/incomplete.out" 2>&1; then
   fail "incomplete operator trio is refused" "fleet.roster alone exited 0"
-elif grep -qF "fleet.conf repos.txt" "$TMP/incomplete.out"; then
-  ok "incomplete operator trio is refused and names fleet.conf and repos.txt"
+elif grep -qF "missing: fleet.conf" "$TMP/incomplete.out"; then
+  ok "incomplete operator definition is refused and names fleet.conf"
 else
-  fail "incomplete operator trio is refused and names fleet.conf and repos.txt" "$(cat "$TMP/incomplete.out")"
+  fail "incomplete operator definition is refused and names fleet.conf" "$(cat "$TMP/incomplete.out")"
 fi
 
 echo

@@ -74,6 +74,7 @@ if __name__ == "__main__":  # run as a script by cli/crew: make `floor.` importa
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from floor import engine  # noqa: E402
+from floor import fleetrepo  # noqa: E402
 
 CEREMONY_REPO = "heavy-duty/ceremony"
 MIN_PIN = (0, 8, 0)
@@ -1229,14 +1230,9 @@ def scheduled_repos(fleets):
                     continue
         except OSError:
             pass
-        try:
-            with open(os.path.join(fdir, "repos.txt"), encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if line and not line.startswith("#"):
-                        out.setdefault(line.split()[0].lower(), fleet)
-        except OSError:
-            continue
+        repo = fleetrepo.of(fdir)
+        if repo:
+            out.setdefault(repo.lower(), fleet)
     return out
 
 
@@ -1433,10 +1429,10 @@ def item_kind(repo, n):
 
 
 def fleet_repos():
-    """The fleet's own work registry, as the tick reads it."""
-    from floor import registry
-    path, _own = registry._fleet_source("work")
-    return [e.split()[0] for e in registry.read_entries(path) if e.split()]
+    """The fleet's own repository (FLEET_REPO, #1014), as the tick reads it."""
+    from floor.roster import CONFIG_DIR
+    repo = fleetrepo.of(CONFIG_DIR)
+    return [repo] if repo else []
 
 
 # Bus types whose own hook services them: never also a pass for their item.

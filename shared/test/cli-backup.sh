@@ -107,7 +107,7 @@ py() { PYTHONPATH="$ROOT/fleet-floor/server" python3 -c "$@"; }
 mkfleet() { # ID ROWS
   local d="$FLEETS/$1"
   mkdir -p "$d/store/wake" "$d/credentials/gh"
-  cp "$ROOT/examples/fleet.conf" "$ROOT/examples/repos.txt" "$d/"
+  cp "$ROOT/examples/fleet.conf" "$d/"
   printf '%s-build claude builder\n' "$1" >"$d/fleet.roster"
   printf 'ghp_never_backed_up\n' >"$d/credentials/gh/token"
   printf 'digest\n' >"$d/store/wake/o_r.digest"
@@ -197,7 +197,7 @@ OUT="$(CREW_FLEETS_DIR="$TMP/nowhere" run_crew backup run 2>&1)"; RC=$?
 t backup-run-without-a-fleets-tree-is-1 1 "$RC"
 t backup-run-without-a-fleets-tree-says-so 1 "$(grep -c "no fleets tree at $TMP/nowhere" <<<"$OUT")"
 mkdir -p "$TMP/bare-fleets/x"; printf 'x claude builder\n' >"$TMP/bare-fleets/x/fleet.roster"
-cp "$ROOT/examples/fleet.conf" "$ROOT/examples/repos.txt" "$TMP/bare-fleets/x/"
+cp "$ROOT/examples/fleet.conf" "$TMP/bare-fleets/x/"
 OUT="$(CREW_FLEETS_DIR="$TMP/bare-fleets" CREW_HOST_STATE_DIR="$TMP/bare-state" run_crew backup run 2>&1)"; RC=$?
 t backup-run-with-no-database-is-1 1 "$RC"
 t backup-run-with-no-database-says-so 1 "$(grep -c 'staged no database' <<<"$OUT")"

@@ -718,8 +718,7 @@ remedy_ambiguous() {
 remedy_pass() { # DRY
   local mdir home auto rows n labels line act box lane when epoch dir out rc authors also newest aline bline newest_at approved_at
   mdir="$(fleets_dir)/mechanic"
-  [ -f "$mdir/repos.txt" ] || return 0
-  home="$(registry_entries "$mdir/repos.txt" | head -1)"
+  home="$(fleet_repo_of "$mdir")"
   [ -n "$home" ] || return 0
   auto="$(policy_value MECHANIC_AUTONOMY)"
   engine_prime "$home" >/dev/null 2>&1 || true

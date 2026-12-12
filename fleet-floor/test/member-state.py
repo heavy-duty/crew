@@ -17,7 +17,7 @@ os.environ["CREW_FLOOR_STORE"] = os.path.join(TMP, "fleet.sqlite")
 os.makedirs(os.path.join(CONF, "store"))
 with open(os.path.join(CONF, "fleet.roster"), "w") as f:
     f.write("mm-a claude builder\nmm-b claude reviewer\n")
-for name in ("fleet.conf", "repos.txt"):
+for name in ("fleet.conf",):
     open(os.path.join(CONF, name), "w").close()
 
 HERE = os.path.dirname(os.path.abspath(__file__))

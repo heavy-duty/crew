@@ -51,16 +51,10 @@ def _cli_json(args):
 
 
 def _chair_home(chair):
+    from floor import fleetrepo
     for fid, d in list_fleets():
         if fid == chair:
-            try:
-                with open(os.path.join(d, "repos.txt"), encoding="utf-8") as f:
-                    for line in f:
-                        tok = line.split("#", 1)[0].split()
-                        if tok:
-                            return tok[0]
-            except OSError:
-                return None
+            return fleetrepo.of(d)
     return None
 
 

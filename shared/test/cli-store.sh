@@ -24,7 +24,7 @@ export XDG_CONFIG_HOME="$TMP/xdg-empty"
 mkdir -p "$XDG_CONFIG_HOME"
 CONF="$TMP/conf"; SHIM="$TMP/shim"; STATE="$TMP/state"
 mkdir -p "$CONF" "$SHIM" "$STATE"
-cp "$ROOT/examples/fleet.conf" "$ROOT/examples/repos.txt" \
+cp "$ROOT/examples/fleet.conf" \
   "$ROOT/examples/notify-repos.txt" "$ROOT/examples/doctrine.conf" "$CONF/"
 cat >"$CONF/fleet.roster" <<'EOF'
 alpha claude builder
@@ -34,7 +34,7 @@ EOF
 # thing left for it to do is create the store.
 CONF_EMPTY="$TMP/conf-empty"
 mkdir -p "$CONF_EMPTY"
-cp "$CONF/fleet.conf" "$CONF/repos.txt" "$CONF/notify-repos.txt" "$CONF/doctrine.conf" "$CONF_EMPTY/"
+cp "$CONF/fleet.conf" "$CONF/notify-repos.txt" "$CONF/doctrine.conf" "$CONF_EMPTY/"
 printf '# every row a comment\n' >"$CONF_EMPTY/fleet.roster"
 
 # The record alpha answers the full probe with: two sessions a few hours old,

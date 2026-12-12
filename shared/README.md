@@ -204,8 +204,10 @@ box                                       host (the floor, fleet-floor/server/fl
 
 ## One repo, one fleet
 
-Each repository belongs to exactly one fleet: the `repos.txt` registries of
-independently operated fleets must be disjoint. This is the boundary that lets
+Each fleet works exactly one repository, `FLEET_REPO` in its `fleet.conf`
+(#1014), and each repository belongs to exactly one fleet: the repositories of
+independently operated fleets must be distinct. Every member of a fleet works
+its repository; there is no per-member scope. This is the boundary that lets
 fleets use different crew pins and upgrade on different schedules without a
 federation or cross-fleet lock.
 
@@ -250,7 +252,7 @@ fleet's real protocol existed only inside five diverging scripts.
 | Snapshot re-exec before running | claude-bot | lazy-read corruption 2026-07-22 |
 | Boot gate: marker only on verified auth | all five (converged) | post-crash silent dead-creds risk |
 | Object endpoints only; search only ADDS candidates | all five (converged) | cast#143, box#164, rig#112 (9 h) |
-| `repos.txt` IS the scope; out-of-scope work is logged, never acted on | operator ruling 2026-07-25 | drill box wrote to production (#26) — the interlock could not bound an org-wide sweep |
+| The box's work registry (`~/duty/repos.txt`, one line the host writes from the fleet's `FLEET_REPO`, #1014) IS the scope; out-of-scope work is logged, never acted on | operator rulings 2026-07-25, 2026-12-11 | drill box wrote to production (#26) — the interlock could not bound an org-wide sweep |
 | Never test for the string `null` through `gh --jq` — it prints NOTHING (real `jq` prints `null`) | drill 2026-07-25 | #29: the label check failed in BOTH states, present and absent |
 | Under `set -e`, capture an expected-non-zero exit with `\|\| rc=$?`; branch with `if`, never trailing `[ … ] && cmd` | drill 2026-07-25 | #30/#25: exit 199 with total silence; install.sh exiting 1 after succeeding |
 | A skipped phase is INCOMPLETE, never a pass | drill 2026-07-25 | rehearsal reported "All green" on boxes that never authenticated |
@@ -340,7 +342,7 @@ duty/tick/hygiene/notify line must be DELETED: the old engine's locks are
 disjoint from this one's, so a surviving old cron line runs two engines in
 parallel (install.sh moves the old entrypoints to `~/duty/legacy/` to
 disarm exactly that, and prints any suspicious crontab lines it finds).
-State (`repos.txt`, `notify-repos.txt`, logs, clones, `.notify-state`)
+State (`repos.txt` — the work registry the host stages from `FLEET_REPO` —, `notify-repos.txt`, logs, clones, `.notify-state`)
 survives redeploys; `bin/lib/conf/prompts` are replaced atomically.
 `.boot-id` is cleared so the first new tick re-runs the boot gate with the
 new CLI probe. See `docs/single-role.md` for where this design goes next

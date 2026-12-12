@@ -122,13 +122,17 @@ t install-with-cron-rerun-one-tick 1 "$(grep -cF "$IDUTY/bin/tick.sh" "$CRON_STA
 RHOME="$TMP/roster-home"
 RDUTY="$RHOME/duty"
 mkdir -p "$RHOME"
+# The work registry the host stages (#1014: written from FLEET_REPO, not
+# shipped in examples/): here, a fleet naming no repository.
+HE_WORK_SEED="$TMP/work-seed.txt"
+printf '# repos.txt — written by crew from FLEET_REPO (#1014)\n' >"$HE_WORK_SEED"
 roster_install() {
   case " $* " in
     *" --converge-registries "*)
       [ -f "$RDUTY/.crew-seed-repos.txt" ] ||
-        cp "$ROOT/examples/repos.txt" "$RDUTY/.crew-seed-repos.txt"
+        cp "$HE_WORK_SEED" "$RDUTY/.crew-seed-repos.txt"
       [ -f "$RDUTY/.crew-example-repos.txt" ] ||
-        cp "$ROOT/examples/repos.txt" "$RDUTY/.crew-example-repos.txt"
+        cp "$HE_WORK_SEED" "$RDUTY/.crew-example-repos.txt"
       [ -f "$RDUTY/.crew-example-notify-repos.txt" ] ||
         cp "$ROOT/examples/notify-repos.txt" "$RDUTY/.crew-example-notify-repos.txt"
       [ -f "$RDUTY/.crew-seed-notify-repos.txt" ] ||
@@ -246,9 +250,9 @@ for missing_payload in \
   .crew-seed-notify-repos.txt \
   .crew-example-repos.txt \
   .crew-example-notify-repos.txt; do
-  cp "$ROOT/examples/repos.txt" "$RDUTY/.crew-seed-repos.txt"
+  cp "$HE_WORK_SEED" "$RDUTY/.crew-seed-repos.txt"
   cp "$ROOT/examples/notify-repos.txt" "$RDUTY/.crew-seed-notify-repos.txt"
-  cp "$ROOT/examples/repos.txt" "$RDUTY/.crew-example-repos.txt"
+  cp "$HE_WORK_SEED" "$RDUTY/.crew-example-repos.txt"
   cp "$ROOT/examples/notify-repos.txt" "$RDUTY/.crew-example-notify-repos.txt"
   rm -f "$RDUTY/$missing_payload"
   before_repos="$(cat "$RDUTY/repos.txt")"

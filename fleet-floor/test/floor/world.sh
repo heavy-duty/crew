@@ -16,9 +16,10 @@ WD_ETC="$WD/etc"; WD_PAGE="$WD/page"; WD_BIN="$WD/bin"
 mkdir -p "$WD_IDX/alpha" "$WD_IDX/legacy" "$WD_IDX/planner" "$WD_STATE" "$WD_ETC" "$WD_BIN" \
   "$WD_PAGE/assets" "$WD_PAGE/vendor/three" "$WD/xdg" "$WD/boxstate"
 for f in alpha legacy planner; do printf 'FLEET_HUMAN=fixture\n' >"$WD_IDX/$f/fleet.conf"; done
-printf 'heavy-duty/alpha\n' >"$WD_IDX/alpha/repos.txt"
+printf 'FLEET_REPO=heavy-duty/alpha\n' >>"$WD_IDX/alpha/fleet.conf"
+# A legacy fleet still listing two repositories in repos.txt (#1014).
 printf 'heavy-duty/rig\nheavy-duty/cast\n' >"$WD_IDX/legacy/repos.txt"
-printf '# its home\nheavy-duty/log\n' >"$WD_IDX/planner/repos.txt"
+printf '# its home\nFLEET_REPO=heavy-duty/log\n' >>"$WD_IDX/planner/fleet.conf"
 printf 'alpha-tri claude triage\nalpha-build claude builder\nalpha-rev codex reviewer\n' >"$WD_IDX/alpha/fleet.roster"
 printf 'legacy-two claude builder,reviewer\nlegacy-odd claude planner\n' >"$WD_IDX/legacy/fleet.roster"
 printf 'planner claude planner size=s\n' >"$WD_IDX/planner/fleet.roster"
@@ -175,7 +176,7 @@ t "state: every fleet, home first" "alpha legacy planner" "$(jqf "' '.join(f['id
 t "state: the host is named" "$(hostname)" "$(jqf "d['host']['name']" <<<"$WD_S")"
 t "state: the planner is a chair" "planner" "$(jqf "[f['chair'] for f in d['fleets'] if f['id']=='planner'][0]" <<<"$WD_S")"
 t "state: a fleet's one repository" "heavy-duty/alpha|" "$(jqf "[(' '.join(f['repos'])+'|'+f['repo_error']) for f in d['fleets'] if f['id']=='alpha'][0]" <<<"$WD_S")"
-t "state: two repositories are reported, not hidden" "needs one repository (it names 2)" \
+t "state: two repositories are reported, not hidden" "needs one repository (it names 2): split it — crew fleet migrate-repo" \
   "$(jqf "[f['repo_error'] for f in d['fleets'] if f['id']=='legacy'][0]" <<<"$WD_S")"
 t "state: each unit carries its role" "alpha-tri:triage alpha-build:builder alpha-rev:reviewer" \
   "$(jqf "' '.join(u['box']+':'+str(u['role']) for f in d['fleets'] if f['id']=='alpha' for u in f['units'])" <<<"$WD_S")"
@@ -395,10 +396,10 @@ t "rooms: a lot that overlaps is refused before anything is made" "400 no" \
 WD_R="$(wdapi POST /api/world/rooms '{"repo":"heavy-duty/gamma","at":{"x":-26,"z":-60}}')"
 t "rooms: a fleet for one repository, founded" 200 "$(tail -1 <<<"$WD_R")"
 t "rooms: its id is the repository's name" gamma "$(sed '$d' <<<"$WD_R" | jqf "d['id']")"
-t "rooms: its work registry names that repository alone" "heavy-duty/gamma" "$(grep -vE '^[[:space:]]*(#|$)' "$WD_IDX/gamma/repos.txt")"
+t "rooms: its FLEET_REPO names that repository alone" 'FLEET_REPO="heavy-duty/gamma"' "$(grep '^FLEET_REPO=' "$WD_IDX/gamma/fleet.conf")"
 t "rooms: its building is placed, under construction" "0.0" "$(wdbody GET /api/world | jqf "[str(b.get('build')) for b in d['world']['buildings'] if b.get('fleet')=='gamma'][0]")"
 t "one repository: a second is refused on a project fleet" 1 \
-  "$(wdbody POST /f/gamma/api/command '{"action":"registry-set","kind":"work","entries":["heavy-duty/gamma","heavy-duty/delta"]}' | jqf "d['error']" | grep -c 'one repository per fleet')"
+  "$(wdbody POST /f/gamma/api/command '{"action":"registry-set","kind":"work","entries":["heavy-duty/gamma","heavy-duty/delta"]}' | jqf "d['error']" | grep -c 'one fleet, one repository (#1014)')"
 t "one role: a new two-role line is refused on a project fleet" 1 \
   "$(E="$(wdbody GET /f/gamma/api/roster | jqf "d['etag']")"; wdbody POST /f/gamma/api/command "{\"action\":\"roster-set\",\"etag\":\"$E\",\"members\":[{\"box\":\"gamma-x\",\"agent\":\"claude\",\"roles\":[\"builder\",\"reviewer\"]}]}" | jqf "d['error']" | grep -c 'one role per member')"
 t "one role: a legacy two-role line saved unchanged is carried" 200 \

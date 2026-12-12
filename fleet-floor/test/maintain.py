@@ -44,8 +44,8 @@ os.environ["GITHUB_TOKEN"] = "ghp_AMBIENT"
 os.makedirs(os.environ["CREW_CONFIG_DIR"])
 for name in ("fleet.roster", "fleet.conf"):
     open(os.path.join(os.environ["CREW_CONFIG_DIR"], name), "w").close()
-with open(os.path.join(os.environ["CREW_CONFIG_DIR"], "repos.txt"), "w") as f:
-    f.write("# the work registry\nacme/site\nacme/old  # still on 0.7\n")
+with open(os.path.join(os.environ["CREW_CONFIG_DIR"], "fleet.conf"), "w") as f:
+    f.write("# the fleet's one repository (#1014)\nFLEET_REPO=\"acme/site\"  # on 0.8\n")
 
 KEY = os.path.join(TMP, "app.pem")
 PUB = os.path.join(TMP, "app.pub")
@@ -1045,7 +1045,7 @@ try:
     real.drain()
     args = stub_lines("ARGS")[0].split() if stub_lines("ARGS") else []
     t("ask-a-bare-number-is-resolved", "7", args[args.index("--issue") + 1] if "--issue" in args else None)
-    t("ask-floor-reads-the-fleet-registry", ["acme/site", "acme/old"], maintain.fleet_repos())
+    t("ask-floor-reads-the-fleet-repo", ["acme/site"], maintain.fleet_repos())
 
     # --- the bus hands an accepted message over, once ---------------------------------------
     store.init()

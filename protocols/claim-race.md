@@ -5,8 +5,8 @@
 > an implementation: each box owner implements it in their own `duty.sh`. It lives
 > in shared space because a tie-break rule only works if every box computes the
 > same answer. That premise is fleet-local: independently upgraded fleets may
-> implement different rules. Cross-fleet safety comes from disjoint `repos.txt`
-> registries — **one repo, one fleet** — not from this protocol.
+> implement different rules. Cross-fleet safety comes from distinct fleet
+> repositories (`FLEET_REPO`, #1014) — **one repo, one fleet** — not from this protocol.
 
 ## The problem, with evidence
 

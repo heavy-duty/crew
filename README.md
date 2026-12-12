@@ -8,17 +8,24 @@ the same upstream engine without maintaining a fork:
 ```sh
 crew init
 $EDITOR "${XDG_CONFIG_HOME:-$HOME/.config}/crew/fleet.roster"
-$EDITOR "${XDG_CONFIG_HOME:-$HOME/.config}/crew/repos.txt"   # ships EMPTY — name your repos
+$EDITOR "${XDG_CONFIG_HOME:-$HOME/.config}/crew/fleet.conf"  # FLEET_REPO ships EMPTY — name the fleet's one repository
 crew up
 ```
 
 `crew init` is not optional. Without an operator definition crew falls back to
 the shipped `examples/` directory, and there it refuses to create a box or arm
 cron — it will only report, and it says so on every read-only verb. A scaffold
-is a thing to read, not a fleet to run, so `repos.txt` ships empty and the
-fleet is aimed at nothing until you name a repository (#216).
+is a thing to read, not a fleet to run, so `FLEET_REPO` ships empty and the
+fleet is aimed at nothing until you name its repository (#216).
 
-The operator definition owns fleet membership, participants, repository scope,
+A fleet works exactly ONE repository: `FLEET_REPO=owner/name` in its
+`fleet.conf` (#1014). Another repository is another fleet
+(`crew init --fleet <id> --repo <owner/name>`); a fleet may still *notify*
+other repositories (`notify-repos.txt`). A definition from before #1014 names
+its work in `repos.txt` and does not run until `crew fleet migrate-repo` moves
+it to `FLEET_REPO`; one that lists several repositories is split first.
+
+The operator definition owns fleet membership, participants, its repository,
 agent profiles, and the doctrine paths named in prompts. Shipped files under
 `examples/` are compatibility defaults and scaffolding, not heavy-duty policy
 compiled into the engine.
@@ -27,7 +34,7 @@ A new agent profile is configuration. A new role changes the engine and its
 duty lifecycle; see [#71](https://github.com/heavy-duty/crew/issues/71) for
 that boundary.
 
-`crew init [config-dir]` creates `fleet.roster`, `fleet.conf`, `repos.txt`,
+`crew init [config-dir]` creates `fleet.roster`, `fleet.conf`,
 `notify-repos.txt`, `doctrine.conf`, and an optional `agents/` directory. It
 never overwrites an existing path. Its login list is a static reading of every
 roster row; live authentication remains a manual, per-box step reported by

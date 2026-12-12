@@ -538,7 +538,6 @@ bs_operator_timeout_case fleet-override 4100 "$BS_DEFAULT_CONF"$'\nTIMEOUT_OPERA
 BS_LAYERED_DIR="$BS_TMP/operator-timeout-config"
 mkdir -p "$BS_LAYERED_DIR/roles"
 printf 'fixture claude reviewer\n' > "$BS_LAYERED_DIR/fleet.roster"
-printf 'heavy-duty/crew\n' > "$BS_LAYERED_DIR/repos.txt"
 printf 'TIMEOUT_OPERATOR=4100\n' > "$BS_LAYERED_DIR/fleet.conf"
 printf 'TIMEOUT_OPERATOR=4200\nTIMEOUT_REVIEW=2700\n' > "$BS_LAYERED_DIR/roles/reviewer.conf"
 BS_ROLE_OVERRIDE_CONF="$(CREW_CONFIG_DIR="$BS_LAYERED_DIR" BS_SERVER="$BS_FLOOR/server" python3 - <<'PY'

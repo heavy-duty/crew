@@ -155,17 +155,10 @@ pool_members_of() {
   return 0
 }
 
-# pool_repos_of NAME — the repositories a member works: its per-box selection
-# where it has one (kept only where the fleet's list still names them, as the
-# floor's `effective` reads it), the fleet's repos.txt where it does not.
+# pool_repos_of NAME — the repository a member works: its fleet's one,
+# FLEET_REPO (#1014). Every member of a fleet works the same one.
 pool_repos_of() {
-  local fleet="$CONFIG_DIR/repos.txt" own="$CONFIG_DIR/repos.d/$1.txt" all
-  all="$(grep -vE '^[[:space:]]*(#|$)' "$fleet" 2>/dev/null | awk '{print $1}' | sort -u)"
-  if [ -f "$own" ]; then
-    comm -12 <(grep -vE '^[[:space:]]*(#|$)' "$own" | awk '{print $1}' | sort -u) <(printf '%s\n' "$all" | sed '/^$/d')
-  else
-    printf '%s\n' "$all" | sed '/^$/d'
-  fi
+  fleet_repo_of "$CONFIG_DIR"
 }
 
 # pool_gh_conflict NAME ID — for a gh entry, the first other member assigned

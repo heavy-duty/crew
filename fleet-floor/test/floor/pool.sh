@@ -75,7 +75,8 @@ t "pool-assign: no value is in any box argv" 0 "$(fs_calls_since "$PL_M" | grep 
 t "pool: the listing says who holds the entry, and the verdict" "ff-idle True False" \
   "$(body GET /api/pool | jqf "' '.join([m['box']+' '+str(m['verdict']['ok'])+' '+str(m['owes']) for e in d['entries'] if e['id']=='gh:bot' for m in e['members']])")"
 # The per-repository gh rule, said by the CLI and carried to the page: every
-# fixture member works the fleet's repos.txt, so a second holder overlaps.
+# fixture member works the fleet's one repository (FLEET_REPO), so a second
+# holder overlaps.
 PL_R="$(pl_keep "$(pl_do '{"action":"pool-assign","box":"ff-working","entries":["gh:bot"]}')")"
 t "pool-assign: an overlapping gh share is refused" 409 "$(printf '%s' "$PL_R" | tail -1)"
 t "pool-assign: ...naming the other member and the repositories" 1 \

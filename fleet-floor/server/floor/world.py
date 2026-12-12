@@ -44,7 +44,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
-from floor import CREW_ROOT
+from floor import CREW_ROOT, fleetrepo
 from floor.fleets import data_dir, fleets_dir, roster_names, service_conf_value, valid_id
 from floor.ping import PING_INTERVAL_S, log
 from floor.roster import FLOOR_VERSION, RE_BOX, RE_SIZE, profile_models, profile_names
@@ -245,17 +245,9 @@ def fleet_inflight(fid):
 
 
 def fleet_repos(d):
-    """A fleet's work entries (repos.txt), comments off — server._registry_repos's parse."""
-    out = []
-    try:
-        with open(os.path.join(d, "repos.txt"), encoding="utf-8") as f:
-            for line in f:
-                tok = line.split("#", 1)[0].strip().split()
-                if tok and RE_REPO.match(tok[0]):
-                    out.append(tok[0])
-    except OSError:
-        pass
-    return out
+    """A fleet's repository, FLEET_REPO (#1014), as a list of none or one."""
+    repo = fleetrepo.of(d)
+    return [repo] if repo else []
 
 
 def _schedule(d):
@@ -780,11 +772,16 @@ def _build_state(fresh):
                 u["hp"] = None
         repos = fleet_repos(d)
         repo_error = ""
-        if not f["chair"]:
-            if not repos:
-                repo_error = "needs one repository"
-            elif len(repos) > 1:
-                repo_error = "needs one repository (it names %d)" % len(repos)
+        legacy = [] if repos else fleetrepo.legacy(d)
+        if len(legacy) > 1:
+            # Still listing several in repos.txt (#1014): it does not run
+            # until it is split.
+            repo_error = ("needs one repository (it names %d): split it — crew fleet migrate-repo"
+                          % len(legacy))
+        elif legacy:
+            repo_error = "needs migrating: crew fleet migrate-repo"
+        elif not f["chair"] and not repos:
+            repo_error = "needs one repository"
         # The members the fleet's own collector served, which is the roster it
         # actually reads (CREW_FLOOR_ROSTER included), not a re-read of the
         # fleet dir's file: a home fleet with a roster override seated nobody.

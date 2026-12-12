@@ -113,5 +113,6 @@ fleet-floor/test/enginedown.py	maintain
 fleet-floor/server/floor/fleet.py	floor-no-browser,bus
 fleet-floor/test/stub-box	floor-no-browser,cli-world
 fleet-floor/server/floor/queue.py	floor-no-browser,cli-world,maintain
+fleet-floor/server/floor/fleetrepo.py	floor-no-browser,cli-world,maintain,engine
 fleet-floor/*	floor-no-browser
-examples/*	conf,cli-lifecycle,cli-reset
+examples/*	conf,cli-lifecycle,cli-reset,cli-host,cli-fleets

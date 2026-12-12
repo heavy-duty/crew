@@ -487,8 +487,8 @@ crew creds assign builder-1 tg:alerts        # any number of members may share o
   the secret on stdin and the box's verdict recorded.
 - **gh is per repository.** One gh entry may feed several members only while
   their repositories do not overlap.
-  - A member's repositories are its `repos.d/<box>.txt` selection, or the
-    fleet's `repos.txt` when it has none.
+  - A member's repository is its fleet's one, `FLEET_REPO` (#1014), so two
+    members of one fleet always overlap.
   - The engine keys claims, "my PRs" and the panel on the login, and GitHub
     refuses an author's own review. So two members answering as one login on
     one repository read each other's work as their own, and cannot review it.
@@ -893,8 +893,8 @@ The host pass prints `host: memory X of Y awake …` and one line per decision;
 
 One member per host above the fleets: `crew planner init [--repo owner/repo]
 [--agent a] [--name n] [--size s] [--login gh-login]` makes the reserved fleet
-`planner` and its member (role `planner`), its own repository first in its
-`repos.txt`. It reads every project fleet's repositories beside it (derived
+`planner` and its member (role `planner`), its own repository as its
+`FLEET_REPO`. It reads every project fleet's repositories beside it (derived
 at each tick and staged to its box as `planner-repos.txt`), and writes intent:
 cross-repo plans in its repository, `Blocked by owner/repo#N` between their
 children, priorities, the order of releases, and where escalated work belongs.

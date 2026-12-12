@@ -41,8 +41,8 @@ os.environ["GITHUB_TOKEN"] = "ghp_AMBIENT"
 os.makedirs(os.environ["CREW_CONFIG_DIR"])
 for name in ("fleet.roster", "fleet.conf"):
     open(os.path.join(os.environ["CREW_CONFIG_DIR"], name), "w").close()
-with open(os.path.join(os.environ["CREW_CONFIG_DIR"], "repos.txt"), "w") as f:
-    f.write("acme/site\n")
+with open(os.path.join(os.environ["CREW_CONFIG_DIR"], "fleet.conf"), "w") as f:
+    f.write("FLEET_REPO=acme/site\n")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "server"))
