@@ -27,8 +27,8 @@ shared/lib/common.sh	full
 shared/lib/duty-attention.sh	full
 shared/lib/common/logging.sh	common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,common/logging
 shared/lib/common/operating-limits.sh	common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,common/operating-limits,vitals
-shared/lib/common/conf.sh	common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,common/conf,conf,builder,triage
-shared/lib/common/checkout.sh	common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,common/checkout,builder,review
+shared/lib/common/conf.sh	common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,common/conf,conf,builder,triage,ghread
+shared/lib/common/checkout.sh	common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,common/checkout,builder,review,mirror
 shared/lib/common/session.sh	common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,common/session,common/detached-run,builder,review,triage
 shared/lib/common/detached-run.sh	common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,common/detached-run,review,reaper
 shared/lib/common/breaker.sh	common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,common/breaker,builder,review,triage
@@ -38,7 +38,7 @@ shared/lib/common/tick-health.sh	common,rehearsal-legs,rehearsal-notify,host-eng
 shared/lib/common/*	full
 shared/lib/duty-triage.sh	triage,hygiene
 shared/lib/duty-builder.sh	builder,builder-flow,rehearsal-legs,cli-disk
-shared/lib/duty-review.sh	review
+shared/lib/duty-review.sh	review,mirror
 shared/lib/duty-hygiene.sh	hygiene,triage
 shared/lib/duty-reaper.sh	reaper
 shared/lib/duty-release.sh	release,builder
@@ -78,6 +78,7 @@ shared/lib/host/mechsvc.sh	mechanic-service,host-sched,host-tick,cli-host
 shared/lib/host/policy.sh	host-sched,host-tick,cli-fleets,cli-disk
 shared/lib/host/backup.sh	cli-backup,drill-backup,cli-host,service
 shared/lib/host/wake.sh	host-tick,host-sched,cli-lifecycle
+shared/lib/host/mirror.sh	mirror,host-tick,cli-lifecycle
 shared/lib/host/disk.sh	cli-disk,host-sched,host-tick,cli-host,cli-reset
 shared/lib/host/sleep.sh	cli-disk,host-sched,host-tick,cli-host,cli-reset
 shared/lib/host/sleep-preserve.sh	cli-disk
@@ -95,11 +96,13 @@ fleet-floor/server/floor/disk.py	cli-disk,host-sched,floor-no-browser
 fleet-floor/server/floor/backup.py	cli-backup,drill-backup,host-sched,floor-no-browser
 fleet-floor/server/floor/pressure.py	host-sched,floor-no-browser
 fleet-floor/server/floor/store.py	floor-no-browser,host-tick,host-sched,cli-reset,cli-store,cli-lifecycle,bus,cli-disk
-fleet-floor/server/floor/bus.py	bus,floor-no-browser,maintain,cli-host
+fleet-floor/server/floor/bus.py	bus,floor-no-browser,maintain,cli-host,ghread
 fleet-floor/server/floor/maintain.py	maintain,cli-host
 fleet-floor/server/floor/server.py	floor-no-browser,maintain,cli-host
 fleet-floor/server/floor/engine.py	maintain,engine,floor-no-browser
 fleet-floor/test/maintain.py	maintain
+fleet-floor/server/floor/ghread.py	ghread,floor-no-browser
+fleet-floor/test/ghread.py	ghread
 fleet-floor/server/floor/rerun.py	maintain,floor-no-browser
 fleet-floor/test/rerun.py	maintain
 fleet-floor/server/floor/merge.py	maintain,floor-no-browser

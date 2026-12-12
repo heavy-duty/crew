@@ -94,6 +94,9 @@ source "$CREW_ROOT/shared/lib/host/backup.sh"
 # The disk guard (#993): pool watermarks, trims, prunes, the disk survey.
 # shellcheck source=shared/lib/host/disk.sh
 source "$CREW_ROOT/shared/lib/host/disk.sh"
+# The host copy of each fleet's repository and its feed into the boxes (#1024).
+# shellcheck source=shared/lib/host/mirror.sh
+source "$CREW_ROOT/shared/lib/host/mirror.sh"
 # shellcheck source=shared/lib/host/sleep.sh
 source "$CREW_ROOT/shared/lib/host/sleep.sh"
 ROLES_DIR="$CREW_ROOT/shared/conf/roles"
@@ -791,6 +794,7 @@ CMDS=(
   "init^[config-dir] | --fleet <id> [--repo <owner/repo>]^Scaffold a new operator fleet definition, or a new empty fleet in the index^cmd_init"
   "box^rm <box> [--logout] [--yes]^Discharge a member: unhire it, stop it, delete its box and everything belonging to it but its history^cmd_box"
   "fleet^rm <id> [--chair] [--yes]^Delete an empty fleet: its roster, registries, store and journals; a host chair needs --chair, last built first^cmd_fleet"
+  "mirror^[status] | sync | feed <box>^The host copy of the fleet's repository (HOST_MIRROR=1): where it is and how fresh, fetch it now, or feed a member's replica now^cmd_mirror"
   "queue^[--json] | reject <planner|mechanic|sentinel> <ref> [--reason <text>] | answer <box>:<id> (--option <id> | --text <words>)^Needs you: what waits on the operator, the operator's no to a proposal, a remedy or a finding, and the answer to an ask^cmd_queue"
   "profiles^^List the role and agent profiles this crew resolves^cmd_profiles"
   "help^[<command>]^This help, or 'crew help <command>' for one command^cmd_help"
@@ -5839,10 +5843,18 @@ tick_passed() {
 # wake, not only at its next upgrade. A failure is said and changes nothing:
 # the box keeps what it was last staged with.
 tick_restage() {
-  local name="$1" out
+  local name="$1" out feed_err
   if stage_fleet_definition "$name" >/dev/null 2>&1 &&
      out="$(bxn "$name" 'bash ~/duty/bin/registry-sync.sh' 2>&1)"; then
     case "$out" in *"LEFT UNCHANGED"*) echo "  $name: re-staged — $(grep -m1 'LEFT UNCHANGED' <<<"$out" | tr -d '\r')" ;; esac
+    # A fleet that reads through the host (#1024): the member's replica is
+    # brought to the host's copy before the wake's tick reads it. Said only
+    # when it fails; the checkout waits for a feed rather than read GitHub.
+    if mirror_enabled; then
+      feed_err="$(mktemp)"
+      mirror_feed_member "$name" >/dev/null 2>"$feed_err" || sed "s/^/  $name: /" "$feed_err"
+      rm -f -- "$feed_err"
+    fi
     return 0
   fi
   echo "  $name: its fleet definition could not be re-staged on this wake — it keeps what it was last staged with"
@@ -6307,6 +6319,8 @@ tick_run() { # DRY_RUN
       printf '%s\n' "${DIGEST[$repo]}" >"$(tick_digest_file "$name" "$repo")"
     done
   done <<<"$(read_roster)"
+  # The host copy (#1024): fetched, and fed to every running member.
+  mirror_pass "$dry"
   if [ "$own_run" -eq 0 ]; then
     echo "tick: started 0, woke $woke, held $held, stopped $stopped, vetoed $vetoed, nothing-for $quiet, candidates $candidates for the host; running $running of $FLEET_MAX_RUNNING"
     return 0
@@ -8870,6 +8884,7 @@ fleet_rm() {
 }
 fleet_rm_run() { # ID DIR
   rm -rf -- "$2" || { echo "fleet $1: $2 could not be deleted whole — what is left is listed by: ls $2"; return 1; }
+  mirror_forget "$1"
   host_job_log "fleet $1 deleted by cli:${USER:-?}"
   echo "fleet $1: deleted ($2) — its building comes down from the world's layout"
 }
@@ -8888,6 +8903,34 @@ import sys
 sys.path.insert(0, sys.argv[1])
 from floor import queue
 sys.exit(queue.main(sys.argv[2:]))' "$CREW_ROOT/fleet-floor/server" "$@"
+}
+
+# crew mirror — the host copy of the fleet's repository (#1024); the work is
+# shared/lib/host/mirror.sh's. sync and feed act whether or not the tick
+# would, so an operator can seed a member before turning the switch on.
+cmd_mirror() {
+  local sub="${1:-status}" repo rc=0
+  [ "$#" -eq 0 ] || shift
+  case "$sub" in
+    status) max_args mirror 0 "$@"; mirror_status ;;
+    sync)
+      max_args mirror 0 "$@"
+      while IFS= read -r repo; do
+        [ -n "$repo" ] || continue
+        if mirror_sync "$repo"; then echo "mirror: $repo fetched"; else rc=1; fi
+      done < <(mirror_repos)
+      return "$rc" ;;
+    feed)
+      [ "$#" -eq 1 ] || usage_error "usage: $(synopsis_of mirror)"
+      grep -qxF -- "$1" <<<"$(roster_names)" || die "mirror feed: $1 is not on this fleet's roster"
+      need_box
+      while IFS= read -r repo; do
+        [ -n "$repo" ] || continue
+        mirror_feed "$1" "$repo" || rc=1
+      done < <(mirror_repos)
+      return "$rc" ;;
+    *) usage_error "usage: $(synopsis_of mirror)" ;;
+  esac
 }
 
 # crew backup — off-host backups with restic (#984); the verbs live in

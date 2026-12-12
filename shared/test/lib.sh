@@ -24,7 +24,7 @@ SUITES=(common common/logging common/operating-limits common/conf common/checkou
         triage builder review hygiene reaper release model-prices conf cli-lifecycle cli-reset cli-store cli-fleets cli-world box-entry service drill drill-provision drill-creds drill-backup vitals boot-gate host-tick host-sched
         credentials pool engine
         rehearsal-legs rehearsal-notify host-engine drill-install builder-flow cli-host install-manifest bus cli-backup cli-disk
-        maintain services mechanic-service)
+        maintain services mechanic-service mirror ghread)
 PASS=0 FAIL=0
 
 t() {  # t <name> <expected> <actual>

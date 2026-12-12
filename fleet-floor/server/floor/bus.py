@@ -127,18 +127,21 @@ TYPES = {}
 VIAS = ("box", "service")
 
 
-def register_type(name, roles, required=(), via="box", check=None):
+def register_type(name, roles, required=(), via="box", check=None, payload=True):
     """Add a type to the registry (phase 2's acting types; tests' fixtures).
     VIA "service": taken only from a role service's own outbox (#994); a
     tuple of both ("box", "service"): from either stream (#1016, `ask`).
     CHECK(msg): the type's own validation, run after the required fields:
     None or True passes the message; anything else rejects it (a str is the
     reason), and an exception it raises is a rejection too, never a judge
-    that crashes."""
+    that crashes.
+    PAYLOAD False: an accepted message of this type is logged without its
+    body — a high-volume ask the log need only count (#1024's gh-read)."""
     vias = (via,) if isinstance(via, str) else tuple(via)
     if not vias or any(v not in VIAS for v in vias):
         raise ValueError("via must be one of %s" % ", ".join(VIAS))
-    TYPES[name] = {"roles": set(roles), "required": tuple(required), "via": via, "check": check}
+    TYPES[name] = {"roles": set(roles), "required": tuple(required), "via": via, "check": check,
+                   "payload": bool(payload)}
 
 
 def vias_of(spec):
@@ -301,6 +304,8 @@ def collect(box, msg_id, raw, roles=None, path=None, now=None, conn=None, big_si
     oversize = big_size is not None or len(raw) > MAX_BYTES
     at = fleet_store.now_iso(now)
     payload = None if oversize else raw.decode("utf-8", errors="replace")
+    if verdict == "accepted" and not TYPES.get(mtype, {}).get("payload", True):
+        payload = None
     row = (mtype, verdict, reason or None, payload)
     reply_text = reply_body(msg_id, mtype, "rejected", reason) if verdict == "rejected" else None
     # THE LINE between a message's fault and the host's: everything a message
