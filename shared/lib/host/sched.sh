@@ -568,8 +568,8 @@ sched_start_note() {
 # Run after every host pass. fleet-floor/server/floor/sentinel.py holds the
 # detectors; this hands it the fleets and the state, prints what opened and
 # what cleared, and sends each transition — never a tick's worth of repeats —
-# through the alert channel of the finding's fleet (FLEET_FLOOR_ALERT_CHANNEL,
-# the floor's own), or the first fleet that has one.
+# through the alert of the finding's fleet (its notifier or raw
+# FLEET_FLOOR_ALERT_CHANNEL, the floor's own), else the host's (#1015).
 sentinel_py() { python3 "$CREW_ROOT/fleet-floor/server/floor/sentinel.py" "$@"; }
 sentinel_args() {
   local id dir
@@ -578,23 +578,25 @@ sentinel_args() {
     [ -n "$dir" ] && printf '%s\n' --store "$id=$dir"
   done < <(sched_fleets)
 }
-sentinel_channel() { # FLEET — the alert command, or nothing
-  local id dir ch=""
-  while IFS=$'\t' read -r id dir; do
-    [ -n "$dir" ] || continue
-    if [ -z "$1" ] || [ "$id" = "$1" ]; then
-      ch="$(bash -c 'source "$1" >/dev/null 2>&1; printf "%s" "${FLEET_FLOOR_ALERT_CHANNEL:-}"' _ "$dir/fleet.conf" 2>/dev/null)"
-      [ -z "$ch" ] || { printf '%s\n' "$ch"; return 0; }
-    fi
-  done < <(sched_fleets)
-  [ -z "$1" ] || sentinel_channel ""
+# The finding's fleet's own alert (its notifier, or its raw
+# FLEET_FLOOR_ALERT_CHANNEL), else the HOST's (host.conf HOST_ALERT_NOTIFIER):
+# one fleet's setting never receives another fleet's findings, nor the
+# host's (#1015). A finding no fleet owns goes to the host's alone.
+sentinel_alert_argv() { # FLEET — NUL-separated, the command, or rc 1
+  local id dir
+  if [ -n "$1" ]; then
+    while IFS=$'\t' read -r id dir; do
+      if [ -z "$dir" ] || [ "$id" != "$1" ]; then continue; fi
+      fleetconf_alert_argv "$dir" && return 0
+      break
+    done < <(sched_fleets)
+  fi
+  fleetconf_alert_argv ""
 }
 sentinel_alert() { # FLEET MESSAGE
-  local ch
-  ch="$(sentinel_channel "$1")"
-  [ -n "$ch" ] || return 0
   local -a cmd
-  read -r -a cmd <<<"$ch"
+  mapfile -d '' -t cmd < <(sentinel_alert_argv "$1")
+  [ "${#cmd[@]}" -gt 0 ] || return 0
   printf '%s\n' "$2" | timeout 15 "${cmd[@]}" >/dev/null 2>&1 || true
 }
 sentinel_pass() { # DRY

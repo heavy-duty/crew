@@ -17,6 +17,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -38,7 +39,7 @@ os.environ.pop("CREW_FLEET", None)
 for d in (HOME, os.path.join(FLEETS, "lf")):
     os.makedirs(d)
     with open(os.path.join(d, "fleet.roster"), "w") as f:
-        f.write("# members\nalpha claude builder\nbeta  claude reviewer  sleep=never\n")
+        f.write("# members\nalpha claude builder\nalpha2 claude builder\nbeta  claude reviewer  sleep=never\n")
     with open(os.path.join(d, "fleet.conf"), "w") as f:
         f.write("# the operator's\nFLEET_HUMAN=\"danmt\"\n")
     open(os.path.join(d, "repos.txt"), "w").close()
@@ -87,7 +88,7 @@ try:
     before = digest(CONF)
     st, body = fleet_config.change("default", {"set": {"FLEET_MAX_RUNNING": 4}, "dry_run": True}, "op")
     t("dry-run-is-200", (200, True), (st, body.get("dry_run")))
-    t("dry-run-says-before-and-after", [("FLEET_MAX_RUNNING", "2", "default", "4", "fleet")],
+    t("dry-run-says-before-and-after", [("FLEET_MAX_RUNNING", "2", "default", "4", "console")],
       [(c["key"], c["before"], c["before_source"], c["after"], c["after_source"]) for c in body.get("changes", [])])
     t("dry-run-writes-nothing", before, digest(CONF))
 
@@ -105,14 +106,16 @@ try:
     t("set-is-200", (200, True, False), (st, body.get("ok"), body.get("dry_run")))
     with open(CONF) as f:
         text = f.read()
-    t("set-lands-in-fleet-conf", (True, True), ("\nFLEET_MAX_RUNNING=4\n" in text, "\nBUDGET_WINDOW=7200\n" in text))
+    t("set-lands-in-the-managed-block", True,
+      text.endswith("# --- managed by crew config (do not edit below) ---\nFLEET_MAX_RUNNING=4\nBUDGET_WINDOW=7200\n"))
     t("set-keeps-the-operators-lines", True, text.startswith("# the operator's\nFLEET_HUMAN=\"danmt\"\n"))
-    t("set-answers-the-fresh-config", ("4", "fleet"),
+    t("set-answers-the-fresh-config", ("4", "console"),
       ((key(body["config"], "FLEET_MAX_RUNNING") or {}).get("value"), (key(body["config"], "FLEET_MAX_RUNNING") or {}).get("source")))
     t("set-releases-the-fleet-claim", None, INFLIGHT.snapshot()["fleet"])
     journal = open(os.path.join(HOME, ".config-journal.log")).read()
     t("set-is-journalled-with-the-actor", True,
-      "config set actor=op fleet=default FLEET_MAX_RUNNING before=2(default) after=4(fleet)" in journal)
+      "config set actor=op user=" in journal and
+      'fleet=default key=FLEET_MAX_RUNNING before="2" before_source=default after="4" after_source=console' in journal)
 
     # A member's sleep holds that member, not the fleet.
     INFLIGHT.claim_box("alpha", "restart", "other")
@@ -123,7 +126,8 @@ try:
     st, body = fleet_config.change("default", {"set": {"sleep.alpha": "36h"}}, "op")
     t("a-sleep-write-does-not-need-the-fleet-slot", 200, st)
     INFLIGHT.release_fleet()
-    t("a-sleep-write-lands-on-the-roster-line", True, "alpha claude builder  sleep=36h\n" in open(ROSTER).read())
+    t("a-sleep-write-lands-on-the-roster-line", (True, True),
+      ("alpha claude builder  sleep=36h\n" in open(ROSTER).read(), "alpha2 claude builder\n" in open(ROSTER).read()))
     t("a-sleep-write-releases-the-member", {}, INFLIGHT.snapshot()["boxes"])
 
     st, body = fleet_config.change("default", {"unset": ["FLEET_MAX_RUNNING", "sleep.beta"]}, "op")
@@ -145,9 +149,14 @@ try:
                     ("a-file-only-key", {"set": {"LABEL_READY": "go"}}),
                     ("an-unknown-key", {"set": {"NOPE": "1"}}),
                     ("out-of-range", {"set": {"FLEET_MAX_RUNNING": "0"}}),
-                    ("command-substitution", {"set": {"FLEET_FLOOR_ALERT_CHANNEL": "ntfy $(touch %s/PWN)" % TMP}}),
+                    ("command-substitution", {"set": {"FLEET_ALERT_DEST": "x$(touch %s/PWN)" % TMP}}),
+                    ("the-raw-channel", {"set": {"FLEET_FLOOR_ALERT_CHANNEL": "sh -c id"}}),
+                    ("a-dry-run-not-a-bool", {"set": {"FLEET_MAX_RUNNING": "3"}, "dry_run": "yes"}),
+                    ("a-dry-run-of-one", {"set": {"FLEET_MAX_RUNNING": "3"}, "dry_run": 1}),
+                    ("unset-a-key-twice", {"unset": ["FLEET_MAX_RUNNING", "FLEET_MAX_RUNNING"]}),
+                    ("a-member-by-prefix", {"set": {"sleep.alph": "7d"}}),
                     ("a-backtick", {"set": {"FLEET_HUMAN": "`touch %s/PWN`" % TMP}}),
-                    ("a-quote", {"set": {"FLEET_FLOOR_ALERT_CHANNEL": "x'; touch %s/PWN; '" % TMP}}),
+                    ("a-quote", {"set": {"FLEET_ALERT_DEST": "x'; touch %s/PWN; '" % TMP}}),
                     ("not-a-member", {"set": {"sleep.gamma": "7d"}}),
                     ("a-bad-sleep", {"set": {"sleep.alpha": "7 d"}})):
         st, body = fleet_config.change("default", b, "op")
@@ -162,6 +171,42 @@ try:
     t("an-indexed-fleet-by-id", 200, st)
     t("an-indexed-fleet-writes-its-own-file", (True, False),
       ("TICK_BLIND_TICKS=5" in open(os.path.join(FLEETS, "lf", "fleet.conf")).read(), "TICK_BLIND_TICKS" in open(CONF).read()))
+
+    # --- the floor's alert is read at every alert (#1015, round 1 item 5) ---------
+    from floor import alerts
+    sink = os.path.join(TMP, "sink.log")
+    seen_argv = []
+    real_run = alerts.run
+    alerts.run = lambda argv, timeout, data: (seen_argv.append(list(argv)) or real_run(argv, timeout, data))
+    t("alert-none-configured", ([], ""), alerts.alert_argv(HOME))
+    ra = alerts.ReachabilityAlerts(lambda: alerts.alert_argv(HOME), 2)
+    t("alert-none-sends-nothing", False, ra._send("one"))
+    st, body = fleet_config.change("default", {"set": {"FLEET_ALERT_NOTIFIER": "ntfy", "FLEET_ALERT_DEST": "crew-floor"}}, "op")
+    t("alert-console-write", 200, st)
+    t("alert-the-wrapper-without-a-restart", ["bash", alerts.NOTIFY_SH, "ntfy", "crew-floor"], alerts.alert_argv(HOME)[0])
+    t("alert-the-wrapper-is-shipped", True, os.path.isfile(alerts.NOTIFY_SH))
+    with open(CONF, "r+") as f:
+        body_text = f.read()
+        f.seek(0)
+        f.write('FLEET_FLOOR_ALERT_CHANNEL="tee -a %s"\n' % sink + body_text)
+    t("alert-the-raw-channel-wins", ["tee", "-a", sink], alerts.alert_argv(HOME)[0])
+    t("alert-a-change-reaches-the-next-send", True, ra._send("two"))
+    t("alert-delivered", "two\n", open(sink).read())
+    with open(CONF, "w") as f:
+        f.write(body_text)
+    alerts.run = real_run
+    fleet_config.change("default", {"unset": ["FLEET_ALERT_NOTIFIER", "FLEET_ALERT_DEST"]}, "op")
+
+    # --- the panel writes above the managed block ------------------------------------
+    from floor import panel
+    fleet_config.change("default", {"set": {"FLEET_MAX_RUNNING": "5"}}, "op")
+    st, body = panel.set_panel({"bench": ["rev-bot"], "triage": "tri-bot"}, "op")
+    lines = open(CONF).read().splitlines()
+    mark = lines.index("# --- managed by crew config (do not edit below) ---")
+    t("panel-writes", 200, st)
+    t("panel-lands-above-the-block", (True, True, True, False),
+      ('FLEET_TRIAGE="tri-bot"' in lines[:mark], 'FLEET_BENCH="rev-bot"' in lines[:mark], "FLEET_MAX_RUNNING=5" in lines[mark + 1:],
+       any(ln.startswith(("FLEET_TRIAGE=", "FLEET_BENCH=")) for ln in lines[mark + 1:])))
     t("an-unknown-fleet-is-refused", 500, fleet_config.change("nope", {"set": {"TICK_BLIND_TICKS": "5"}}, "op")[0])
 
     # --- the route ---------------------------------------------------------------
@@ -197,7 +242,7 @@ try:
     st, body = call("POST", "/api/config", {"set": {"IDLE_TICKS_BEFORE_STOP": "6"}}, FLOOR)
     t("route-post", (200, "6"), (st, (key(body.get("config", {}), "IDLE_TICKS_BEFORE_STOP") or {}).get("value")))
     t("route-post-journals-the-login", True,
-      "actor=operator fleet=default IDLE_TICKS_BEFORE_STOP" in open(os.path.join(HOME, ".config-journal.log")).read())
+      re.search(r"actor=operator user=\S+ fleet=default key=IDLE_TICKS_BEFORE_STOP ", open(os.path.join(HOME, ".config-journal.log")).read()) is not None)
     st, body = call("POST", "/api/config", {"set": {"IDLE_TICKS_BEFORE_STOP": "abc"}}, FLOOR)
     t("route-post-a-bad-value-is-400", (400, False), (st, body.get("ok")))
     srv.shutdown()

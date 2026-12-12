@@ -103,7 +103,7 @@ out="$(plan fleet-floor/server/floor/store.py)"
 t plan-the-store-plans-its-cli-suites "bus,cli-disk,cli-lifecycle,cli-reset,cli-store,floor-no-browser,host-sched,host-tick" "$(suites_of "$out")"
 out="$(plan shared/lib/host/pause.sh)"
 t plan-the-pause-shell-plans-its-callers "cli-lifecycle,cli-reset,floor-no-browser,host-tick" "$(suites_of "$out")"
-out="$(plan fleet-floor/server/floor/roster.py)"
+out="$(plan fleet-floor/server/floor/inflight.py)"
 t plan-the-rest-of-the-floor-is-the-floors "floor-no-browser" "$(suites_of "$out")"
 # run-suite.sh refuses an id it does not know and names it.
 t run-suite-refuses-an-unknown-id 2 "$("$HERE/run-suite.sh" no-such-suite >/dev/null 2>&1; echo $?)"

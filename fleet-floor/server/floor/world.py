@@ -900,7 +900,8 @@ def activity(since="", limit=200, fleets=None):
                (_journal_path(), "", "world")]
     for f in fleet_list():
         for name, src in ((".jobs-journal.log", "job"), (".roster-journal.log", "roster"),
-                          (".registry-journal.log", "registry"), (".credentials-journal.log", "credentials")):
+                          (".registry-journal.log", "registry"), (".credentials-journal.log", "credentials"),
+                          (".config-journal.log", "config")):
             sources.append((os.path.join(f["dir"], name), f["id"], src))
     for path, fid, src in sources:
         for line in _tail(path):

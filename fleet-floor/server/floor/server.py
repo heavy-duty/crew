@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlparse
 
 from floor import INDEX
 from floor.actions import do_command
-from floor.alerts import alert_command_from_config
+from floor.alerts import alert_argv
 from floor.fleet import Fleet
 from floor.ping import PING_INTERVAL_S, log, run
 from floor.registry import snapshot as registry_snapshot
@@ -754,10 +754,12 @@ def serve(bind, port, user, password, interval):
         Handler.empty = True
         Handler.home_fid = None
     else:
-        alert_command, alert_error = alert_command_from_config(CONFIG_DIR)
+        # The alert is read from fleet.conf at every alert, not once here, so
+        # a console change (crew config set) needs no restart (#1015).
+        _argv, alert_error = alert_argv(CONFIG_DIR)
         if alert_error:
             log(alert_error)
-        fleet = Fleet(interval, alert_command)
+        fleet = Fleet(interval, lambda: alert_argv(CONFIG_DIR))
         Handler.fleet = fleet
         Handler.home_fid = front.home_id(CONFIG_DIR)
         Handler.jobs = Jobs(Handler.home_fid)

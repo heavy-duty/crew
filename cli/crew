@@ -4339,7 +4339,7 @@ cmd_config() {
     set|unset)
       local rc=0
       fleetconf_change "$fleet" "$dir" "$sub" "$dry" "$json" ${rest[@]+"${rest[@]}"} || rc=$?
-      case "$rc" in 0) ;; 2) exit 2 ;; *) exit 1 ;; esac ;;
+      case "$rc" in 0) ;; 2) exit 2 ;; 75) exit 75 ;; *) exit 1 ;; esac ;;
     *) usage_error "unknown argument '$sub' (usage: $(synopsis_of config))" ;;
   esac
 }
@@ -4555,7 +4555,7 @@ cmd_resize() {
     echo "  dry run: the line would read $([ -n "$spec" ] && echo "size=$spec" || echo "no size= (the $role role's default)"); nothing written"
     return 0
   fi
-  size_roster_set "$ROSTER" "$box" "$spec" || die "could not write $box's line in $ROSTER"
+  fleetconf_with_lock "$CONFIG_DIR" size_roster_set "$ROSTER" "$box" "$spec" || die "could not write $box's line in $ROSTER"
   echo "  its line now reads $([ -n "$spec" ] && echo "size=$spec" || echo "no size= (the $role role's default)")"
   if [ "$exists" -eq 0 ]; then
     echo "  crew new $box (or crew up) mints it at that size"; return 0
@@ -7545,7 +7545,7 @@ creds_assign() {
       die "$id already feeds ${conflict%% *}, which works ${conflict#* } as $box would — one login on one repository reads the other's claims and pull requests as its own and cannot review them (the rule is per repository: give $box its own gh entry)"
     fi
   done
-  creds_roster_set "$box" "$merged" || die "could not write $ROSTER"
+  fleetconf_with_lock "$CONFIG_DIR" creds_roster_set "$box" "$merged" || die "could not write $ROSTER"
   creds_journal assign "$merged" "box=$box"
   echo "pool: $box assigned $merged"
   if box_exists "$box" && [ "$(box_state "$box")" = running ]; then
@@ -7564,7 +7564,7 @@ creds_unassign() {
   for id in ${current//,/ }; do
     [ -z "$drop" ] || [ "$id" = "$drop" ] || { kept="$kept${kept:+,}$id"; continue; }
   done
-  creds_roster_set "$box" "$kept" || die "could not write $ROSTER"
+  fleetconf_with_lock "$CONFIG_DIR" creds_roster_set "$box" "$kept" || die "could not write $ROSTER"
   creds_journal unassign "${drop:-all}" "box=$box"
   echo "pool: $box ${kept:+now assigned $kept}${kept:-assigned nothing from the pool} — the box keeps the value it holds until it is set again"
 }
@@ -8848,15 +8848,18 @@ box_rm_run() { # BOX LOGOUT
   fi
   box_rm_forget "$b"
 }
+# box_rm_roster_line BOX — the roster without BOX's line.
+box_rm_roster_line() {
+  local tmp
+  tmp="$(fleetconf_temp "$ROSTER")" || return 1
+  awk -v n="$1" '/^[[:space:]]*(#|$)/ {print; next} $1 == n {next} {print}' "$ROSTER" >"$tmp" || { rm -f "$tmp"; return 1; }
+  fleetconf_install "$tmp" "$ROSTER"
+}
 # box_rm_forget BOX — everything crew holds for a member, but its history.
 box_rm_forget() {
-  local b="$1" tmp f
-  tmp="$(mktemp "$ROSTER.XXXXXX")" || { echo "  $b: the roster could not be rewritten"; return 1; }
-  if ! awk -v n="$b" '/^[[:space:]]*(#|$)/ {print; next} $1 == n {next} {print}' "$ROSTER" >"$tmp"; then
-    rm -f "$tmp"; echo "  $b: its roster line could not be removed"; return 1
-  fi
-  chmod --reference="$ROSTER" "$tmp" 2>/dev/null || true
-  mv -f "$tmp" "$ROSTER" || { rm -f "$tmp"; echo "  $b: its roster line could not be removed"; return 1; }
+  local b="$1" f
+  # Under the fleet's .config.lock, onto the roster's resolved path (#1015).
+  fleetconf_with_lock "$CONFIG_DIR" box_rm_roster_line "$b" || { echo "  $b: its roster line could not be removed"; return 1; }
   printf '%s roster box-rm actor=cli:%s removed=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "${USER:-?}" "$b" \
     >>"$CONFIG_DIR/.roster-journal.log" 2>/dev/null || echo "  $b: NOTE — the roster journal could not be appended to"
   echo "  $b: its roster line removed"

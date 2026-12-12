@@ -106,14 +106,20 @@ mechsvc_box() {
 # mechsvc_switch_write MDIR [BOX] — fleet.conf without any MECHANIC_SERVICE_BOX
 # line, then BOX's (none: unset). Written whole, in one rename.
 mechsvc_switch_write() {
+  # Under the fleet's .config.lock, above crew config's managed block, onto
+  # the file a link names (#1015).
+  fleetconf_with_lock "$1" mechsvc_switch_write_locked "$@"
+}
+mechsvc_switch_write_locked() {
   local conf="$1/fleet.conf" tmp
-  tmp="$(mktemp "$conf.XXXXXX")" || return 1
-  if ! { grep -vE '^[[:space:]]*(export[[:space:]]+)?MECHANIC_SERVICE_BOX=|^# The mechanic runs as a service' "$conf" 2>/dev/null || true; } >"$tmp"; then
+  tmp="$(fleetconf_temp "$conf")" || return 1
+  if ! { grep -vE '^[[:space:]]*(export[[:space:]]+)?MECHANIC_SERVICE_BOX=|^# The mechanic runs as a service' "$conf" 2>/dev/null || true; } \
+       | awk -v m="$FLEETCONF_MARK" -v box="${2:-}" '
+           function put() { if (box != "" && !done) { print "# The mechanic runs as a service in this box (#994): crew mechanic service off returns it to its box."; print "MECHANIC_SERVICE_BOX=" box }; done = 1 }
+           $0 == m { put() } { print } END { put() }' >"$tmp"; then
     rm -f "$tmp"; return 1
   fi
-  [ -z "${2:-}" ] || printf '# The mechanic runs as a service in this box (#994): crew mechanic service off returns it to its box.\nMECHANIC_SERVICE_BOX=%s\n' "$2" >>"$tmp"
-  chmod --reference="$conf" "$tmp" 2>/dev/null || chmod 0644 "$tmp"
-  mv -f "$tmp" "$conf"
+  fleetconf_install "$tmp" "$conf"
 }
 
 # mechsvc_killmode_why — nothing when a wake can outlive the tick that starts

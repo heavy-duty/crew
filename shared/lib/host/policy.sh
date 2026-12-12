@@ -51,8 +51,15 @@
 #   DEEP_SLEEP_RETRY_AFTER    24h    a member whose deep sleep failed (its trees
 #                                     could not be preserved, its drain failed) is
 #                                     not tried again for this long; 0 is every pass
+#   ALERT_WEBHOOK_HOSTS       (none) the hosts a webhook alert may post to, comma-
+#                                     separated: the host admin's list, never a
+#                                     fleet's (#1015); none means no webhook
+#   HOST_ALERT_NOTIFIER       off    the host's own alerts (findings no fleet owns,
+#                                     and a fleet's with none of its own): off,
+#                                     ntfy or webhook (alert-notify.sh)
+#   HOST_ALERT_DEST           (none) its ntfy topic or https URL
 
-POLICY_KEYS="HOST_MEMORY_RESERVE HOST_MEMORY_RESERVE_PCT HOST_CPU_RATIO_PCT HOST_DISK_RESERVE HOST_MAX_RUNNING HOST_SHARES HOST_AGING_TICKS HOST_MIN_STAY_TICKS HOST_LIMITED_RETRY_S PLANNER_AUTONOMY PLANNER_PLAN_HOUR TRUSTED_MINTERS MECHANIC_AUTONOMY FLEET_DAILY_TOKENS DISK_WARN_PCT DISK_CRITICAL_PCT DISK_TRIM_HOURS DEEP_SLEEP_AFTER DEEP_SLEEP_WARN_AFTER DEEP_SLEEP_PER_PASS DEEP_SLEEP_WAKES_PER_PASS DEEP_SLEEP_RETRY_AFTER"
+POLICY_KEYS="HOST_MEMORY_RESERVE HOST_MEMORY_RESERVE_PCT HOST_CPU_RATIO_PCT HOST_DISK_RESERVE HOST_MAX_RUNNING HOST_SHARES HOST_AGING_TICKS HOST_MIN_STAY_TICKS HOST_LIMITED_RETRY_S PLANNER_AUTONOMY PLANNER_PLAN_HOUR TRUSTED_MINTERS MECHANIC_AUTONOMY FLEET_DAILY_TOKENS DISK_WARN_PCT DISK_CRITICAL_PCT DISK_TRIM_HOURS DEEP_SLEEP_AFTER DEEP_SLEEP_WARN_AFTER DEEP_SLEEP_PER_PASS DEEP_SLEEP_WAKES_PER_PASS DEEP_SLEEP_RETRY_AFTER ALERT_WEBHOOK_HOSTS HOST_ALERT_NOTIFIER HOST_ALERT_DEST"
 
 policy_file() {
   if [ -n "${CREW_HOST_CONF:-}" ]; then printf '%s\n' "$CREW_HOST_CONF"
@@ -80,6 +87,7 @@ policy_default() {
     DEEP_SLEEP_PER_PASS) echo 2 ;;
     DEEP_SLEEP_WAKES_PER_PASS) echo 1 ;;
     DEEP_SLEEP_RETRY_AFTER) echo 24h ;;
+    HOST_ALERT_NOTIFIER) echo off ;;
     *) echo "" ;;
   esac
 }
@@ -116,6 +124,9 @@ policy_valid() {
       for pair in $v; do
         [[ "$pair" =~ ^[a-z0-9][a-z0-9-]{0,39}=[1-9][0-9]{0,2}$ ]] || return 1
       done ;;
+    ALERT_WEBHOOK_HOSTS) [ -z "$v" ] || [[ "$v" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(,([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})*$ ]] ;;
+    HOST_ALERT_NOTIFIER) [ "$v" = off ] || [ "$v" = ntfy ] || [ "$v" = webhook ] ;;
+    HOST_ALERT_DEST) [ -z "$v" ] || alert_dest_valid ntfy "$v" || alert_dest_valid webhook "$v" ;;
     *) return 1 ;;
   esac
 }
@@ -194,6 +205,9 @@ policy_hint() {
     DEEP_SLEEP_WAKES_PER_PASS) echo "1 to 99 sleepers a pass" ;;
     TRUSTED_MINTERS) echo "GitHub logins, comma-separated" ;;
     HOST_SHARES) echo "'<fleet>=<weight> …', weights 1 to 999" ;;
+    ALERT_WEBHOOK_HOSTS) echo "host names, comma-separated (a webhook alert may post only to these)" ;;
+    HOST_ALERT_NOTIFIER) echo "off, ntfy or webhook" ;;
+    HOST_ALERT_DEST) echo "an ntfy topic, or an https URL on a host in ALERT_WEBHOOK_HOSTS" ;;
   esac
 }
 

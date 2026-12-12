@@ -77,6 +77,8 @@ def _args(body):
     {"unset": [KEY…]}, never both."""
     if not isinstance(body, dict):
         return None, None, "the body is a JSON object"
+    if "dry_run" in body and not isinstance(body["dry_run"], bool):
+        return None, None, "dry_run is true or false"
     has_set, has_unset = body.get("set") is not None, body.get("unset") is not None
     if has_set == has_unset:
         return None, None, 'one of {"set": {"KEY": "VALUE"}} or {"unset": ["KEY"]}'
@@ -103,6 +105,8 @@ def _args(body):
     for k in keys:
         if not isinstance(k, str) or not KEY_RE.match(k):
             return None, None, "not a setting: %r" % (k,)
+    if len(set(keys)) != len(keys):
+        return None, None, "a key is named twice in unset"
     return "unset", list(keys), ""
 
 

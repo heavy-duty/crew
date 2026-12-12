@@ -859,6 +859,8 @@ command.
 | `DISK_WARN_PCT` | `75` | the storage pool's warn mark: the disk guard prunes snapshots (#993) |
 | `DISK_CRITICAL_PCT` | `90` | its critical mark: nothing admitted, no snapshot cut, the operator told (#993) |
 | `DISK_TRIM_HOURS` | `24` | running guests are trimmed this often; `0` is off (#993) |
+| `ALERT_WEBHOOK_HOSTS` | none | the hosts a webhook alert may post to (#1015) |
+| `HOST_ALERT_NOTIFIER` / `HOST_ALERT_DEST` | `off` / none | the host's own alert: findings no fleet owns, and a fleet's with no alert of its own (#1015) |
 
 **Admission.** A candidate starts when, with it awake, the memory limits of
 every awake box — running or frozen, every fleet — fit the budget, CPUs fit the
@@ -894,29 +896,62 @@ The host pass prints `host: memory X of Y awake …` and one line per decision;
 The host's policy is `host.conf`; a fleet's own settings are its `fleet.conf`
 over the shipped `shared/conf/fleet.defaults.conf`, which is never edited.
 `crew config get <fleet> [KEY] [--json]` shows each setting's effective value
-and where it comes from: `default` (shipped, or the host's
-`DEEP_SLEEP_AFTER` for a member's sleep) or `set here`. `crew config set
-<fleet> KEY=VALUE… [--dry-run]` writes overrides into the fleet's own
-`fleet.conf`; `crew config unset <fleet> KEY…` drops them, back to the default.
-Every pair is checked against the schema (type, range) before any is written;
-a dry run prints the before and after values and writes nothing. The write is
-a rename from beside the file, under the fleet's `.config.lock`, and each
-change is a line in its `.config-journal.log` (who, the key, before and after).
-A member reads the change at its next wake; the host tick at its next pass.
-The floor's `/api/config` runs the same command for its fleet.
+(the file sourced as the box sources it) and where it comes from: `default`
+(shipped, or the host's `DEEP_SLEEP_AFTER` for a member's sleep) or `set
+here`. `crew config set <fleet> KEY=VALUE… [--dry-run]` writes overrides,
+`crew config unset <fleet> KEY…` drops them. The floor's `/api/config` runs the
+same command for its fleet.
+
+**The managed block.** crew writes only a block at the end of `fleet.conf`:
+
+    # --- managed by crew config (do not edit below) ---
+    FLEET_MAX_RUNNING=4
+
+Everything above the marker is the operator's and is never rewritten, whatever
+its shape; the block wins by coming last. Unsetting every key removes the block
+and gives the operator's file back byte for byte. A hand edit below the marker
+is refused (move it above). Before anything is written the new file must parse
+(`bash -n`) and, sourced in a clean shell, every key in the block must read
+back as written: a `readonly` (or a conditional one) above the block is
+refused, and said. The reply and the journal state what read back.
+
+**Writes.** Every pair is checked against the schema (type, range, enum) before
+any is written; a dry run does all of it and writes nothing. Every writer of a
+fleet's `fleet.conf` or roster — `crew config`, `resize`, `creds`, `box rm`, the
+mechanic's service switch, the floor's roster editor and panel — takes the
+fleet's `.config.lock`. A file is written beside its target (a symlink's target),
+fsynced, keeps its mode, owner and group, and is renamed into place. Each change
+is a line in `.config-journal.log` (the floor login and the unix user, the key,
+before and after, URLs and secret-named values redacted; rotated at 1 MiB), and
+a member's sleep in `.roster-journal.log` too. A member reads a change at its
+next wake, the host tick at its next pass, the floor at its next alert.
 
 | Group | Keys |
 | --- | --- |
-| the human and the alert channel | `FLEET_HUMAN`, `FLEET_FLOOR_ALERT_CHANNEL` |
+| the human and the alert | `FLEET_HUMAN`, `FLEET_ALERT_NOTIFIER` (`off`, `ntfy`, `webhook`), `FLEET_ALERT_DEST` |
 | running and sleep | `FLEET_MAX_RUNNING`, `IDLE_TICKS_BEFORE_STOP`, `TICK_BLIND_TICKS` |
 | budgets and limits | `BUDGET_WINDOW`, `SESSION_BUDGET_ALERT_PCT`, `BUDGET_SESSIONS_ATTENTION`, `BUDGET_MINUTES_ATTENTION`, `OPERATING_LIMIT_WARN_PCT`, `SESSION_MEM_MAX_PCT` (and `_TRIAGE`, `_BUILDER`, `_REVIEWER`), `VITALS_DISK_LOW_PCT`, `VITALS_MEMORY_LOW_PCT` |
 | deep sleep per member | `sleep.<member>`: `7d`, `36h`, `0` or `never`, on its roster line's `sleep=` token |
 
-Everything else — labels, marks, timeouts, doctrine, releases, housekeeping —
-is file-only: `get` shows it, `set` refuses it and names the file to edit.
-Values are held to one alphabet (letters, digits, space and `._/:@%+=,-`) on
-top of their type, and strings are written single-quoted, so nothing written
-here can carry shell into a file the box sources.
+Everything else — labels, marks, timeouts, doctrine, releases, housekeeping,
+and the raw alert command `FLEET_FLOOR_ALERT_CHANNEL` — is file-only: `get`
+shows it (an operator's own keys by name only), `set` refuses it and names the
+file to edit.
+
+**The alert.** From the console an alert is a wrapper crew ships
+(`shared/lib/host/alert-notify.sh`) and one destination, never a program:
+`ntfy` posts to `https://ntfy.sh/<topic>` (`FLEET_ALERT_DEST` a topic), `webhook`
+posts to an https URL whose host the host admin lists in `host.conf`
+`ALERT_WEBHOOK_HOSTS` (`crew policy set ALERT_WEBHOOK_HOSTS=hooks.example`). The
+message is the body, on stdin; curl is held to https with no redirects. A raw
+`FLEET_FLOOR_ALERT_CHANNEL` in the file still wins. The floor reads it at every
+alert. The sentinel sends a finding to its fleet's alert, else to the host's
+(`host.conf` `HOST_ALERT_NOTIFIER` / `HOST_ALERT_DEST`), and a finding no fleet
+owns to the host's alone: one fleet's setting never receives another's.
+
+Values are held to one alphabet (letters, digits, space and `._/:@%+=,-`, read
+in the C locale) on top of their type, and strings are written single-quoted,
+so nothing written here can carry shell into a file the box sources.
 
 ## The planner (#938)
 
