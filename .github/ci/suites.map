@@ -29,7 +29,7 @@ shared/lib/common/logging.sh	common,rehearsal-legs,rehearsal-notify,host-engine,
 shared/lib/common/operating-limits.sh	common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,common/operating-limits,vitals
 shared/lib/common/conf.sh	common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,common/conf,conf,builder,triage
 shared/lib/common/checkout.sh	common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,common/checkout,builder,review
-shared/lib/common/session.sh	common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,common/session,common/detached-run,builder,review,triage
+shared/lib/common/session.sh	common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,common/session,common/detached-run,builder,review,triage,push-gate
 shared/lib/common/detached-run.sh	common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,common/detached-run,review,reaper
 shared/lib/common/breaker.sh	common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,common/breaker,builder,review,triage
 shared/lib/common/ledger.sh	common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,common/ledger,builder,review,triage
@@ -37,7 +37,7 @@ shared/lib/common/identity.sh	common,rehearsal-legs,rehearsal-notify,host-engine
 shared/lib/common/tick-health.sh	common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,common/tick-health,boot-gate,cli-lifecycle,cli-reset,cli-store
 shared/lib/common/*	full
 shared/lib/duty-triage.sh	triage,hygiene
-shared/lib/duty-builder.sh	builder,builder-flow,rehearsal-legs,cli-disk
+shared/lib/duty-builder.sh	builder,builder-flow,rehearsal-legs,cli-disk,push-gate
 shared/lib/duty-review.sh	review
 shared/lib/duty-hygiene.sh	hygiene,triage
 shared/lib/duty-reaper.sh	reaper
@@ -51,6 +51,7 @@ shared/lib/box-mint.sh	cli-lifecycle,cli-reset,common,rehearsal-legs,rehearsal-n
 shared/lib/install-payload.sh	install-lifecycle,artifact,install-drill
 shared/lib/platform.sh	common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,cli-lifecycle,cli-reset,cli-store,host-tick,boot-gate,box-entry,drill-provision
 shared/lib/version-skew.sh	common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,cli-lifecycle,boot-gate,box-entry,install-lifecycle
+shared/bin/push-gate.sh	push-gate,common/session,install-manifest,install-lifecycle,artifact
 shared/bin/*	full
 shared/prompts/planner.txt	host-sched,builder,triage
 shared/prompts/sentinel.txt	host-sched,builder,triage
@@ -59,6 +60,7 @@ shared/prompts/mechanic-service.txt	services,builder,mechanic-service
 shared/prompts/plan.txt	host-sched,builder
 shared/prompts/fragment-escalate.txt	triage,host-sched,builder
 shared/prompts/fragment-ask.txt	triage,host-sched,builder
+shared/prompts/fragment-wt-rules.txt	builder,review,triage,hygiene,release,push-gate
 shared/prompts/*	builder,review,triage,hygiene,release
 shared/conf/fleet.defaults.conf	conf,model-prices,common/conf,boot-gate,vitals,credentials,host-tick,cli-fleets,reaper,review
 shared/conf/agents/*	conf,model-prices,common/conf,boot-gate,vitals,credentials,services,mechanic-service
@@ -90,7 +92,7 @@ install.sh	install-lifecycle,artifact,install-drill,service,install-manifest
 shared/install.sh	install-lifecycle,artifact,install-drill,boot-gate,host-engine,install-manifest,drill-install,bus
 dist/*	artifact,install-lifecycle
 fleet-floor/server/floor/boxentry.py	floor-no-browser,box-entry
-fleet-floor/server/floor/sentinel.py	host-sched,floor-no-browser,cli-backup,cli-disk,maintain
+fleet-floor/server/floor/sentinel.py	host-sched,floor-no-browser,cli-backup,cli-disk,maintain,push-gate
 fleet-floor/server/floor/disk.py	cli-disk,host-sched,floor-no-browser
 fleet-floor/server/floor/backup.py	cli-backup,host-sched,floor-no-browser
 fleet-floor/server/floor/pressure.py	host-sched,floor-no-browser

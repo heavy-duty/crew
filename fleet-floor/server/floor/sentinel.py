@@ -39,6 +39,10 @@ Detectors, each from an incident the operator had to dig out by hand:
                         3 attempts failed, or no step ran (#985; floor/maintain.py)
     engine-blind        the engine's maintain notes unreadable (or fresh after
                         being moved aside); the engine-down findings stay open
+    push-refused        a session's git push refused by the secrets gate in the
+                        last 24 h (#1006; shared/bin/push-gate.sh): it needs a
+                        human, since it is either an accident or a session
+                        told to publish a secret
 """
 
 import json
@@ -61,6 +65,7 @@ UNREACHABLE_S = 30 * 60
 SPIKE_FACTOR = 3.0
 SPIKE_FLOOR = 1_000_000
 NEAR_LIMIT = 0.9
+PUSH_REFUSED_S = 24 * 3600
 
 
 def _iso(e):
@@ -143,6 +148,15 @@ def detect(fleets, state_dir, policy, now=None, was=None):
                         flag("budget-spent", "%s/%s" % (box, lane), "warn",
                              "%s's %s lane has spent its session budget: every run skips it" % (box, lane),
                              {"lines": [l for l in reversed(run) if "SESSION SKIP" in l][-3:]}, fleet)
+                    refused = [r for r in conn.execute(
+                        "SELECT ts, line FROM duty_log WHERE box=? AND line LIKE '% PUSH REFUSED %' "
+                        "ORDER BY ts DESC LIMIT 20", (box,)).fetchall()
+                        if now - _epoch(r[0]) <= PUSH_REFUSED_S]
+                    if refused:
+                        flag("push-refused", box, "warn",
+                             "%s's git push was refused by the secrets gate %d time(s) in the last 24 h"
+                             % (box, len(refused)),
+                             {"lines": [r[1] for r in refused[:3]]}, fleet, human=True)
                     if box in awake:
                         t = conn.execute("SELECT MAX(ts) FROM ticks WHERE box=?", (box,)).fetchone()[0]
                         if t and now - _epoch(t) > SILENT_S:

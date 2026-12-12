@@ -436,6 +436,37 @@ or the floor's **Credentials** overlay, which runs the same shell
   already stopped cannot be read, and the reset says the checkpoint's
   credentials came back.
 
+## A session's pushes — the secrets gate (#1006)
+
+Every session a member runs carries crew's git hooks: `run_session` sets
+`core.hooksPath` through `GIT_CONFIG_COUNT`/`KEY`/`VALUE`, which outranks
+every config file and reaches any `git` binary the session calls, to links
+under `~/duty/.push-gate/hooks` to `bin/push-gate.sh`. Every other hook
+chains to the repository's own (its `core.hooksPath`, husky's say, or
+`.git/hooks`).
+
+- **What a push is read for.** Before git sends anything, the pre-push hook
+  reads every commit of every pushed ref that the target does not already
+  hold, not only the tip, with the same rules as the `wip/` gate (#993):
+  new secret-shaped paths, token-shaped added lines, commit messages, and an
+  annotated tag's message. "Already holds" is what the target itself says
+  over the wire, plus the upstream the engine recorded, asked only at
+  `https://github.com/<owner>/<name>`. Local `refs/remotes/*` are never
+  trusted. A target that cannot be read refuses the push.
+- **On a hit.** The push is refused, the tree and commits stay, and the
+  session is told the path, never the secret. A `PUSH REFUSED` line lands
+  in `duty.log`, and the sentinel opens a `push-refused` finding (needs a
+  human) for 24 h.
+- **No allow list.** There is none in the repository, since a session could
+  write one. A false refusal is fixed in the shared rules.
+- **What it does not stop.** The session has a shell and its own GitHub
+  token. `git push --no-verify`, `git -c core.hooksPath=…`, unsetting the
+  environment, `gh api` (the git data and contents endpoints), a comment, a
+  gist, or any other network call get around it. The gate stops the
+  accident and a plain `git push`. It is not a boundary against a session
+  that sets out to publish a secret. That needs the push credential out of
+  the box, behind a gated host-side push (crew#1006).
+
 ## The credential pool — set once, carried by the system (#774)
 
 `crew login` sets one member's credential. The **pool** sets a credential once

@@ -875,6 +875,29 @@ _session_resume_preamble() {
   esac
 }
 
+# _session_push_gate_env — sets _SESSION_GATE_ENV, the environment that puts
+# every git a session runs on crew's hooks (#1006): a core.hooksPath given as
+# GIT_CONFIG_COUNT/KEY/VALUE, which outranks every config file (a repo's own
+# hooksPath included — push-gate.sh chains to it) and reaches any git binary
+# the session calls. The pre-push hook is the secrets gate. Appended after any
+# GIT_CONFIG_* entries the engine itself was given, never over them. rc 1
+# when the hooks cannot be laid down: the caller refuses the session rather
+# than launch one whose pushes go out unread.
+# The gate ships beside the engine's lib/ (bin/ in an install, shared/bin/ in
+# a checkout); found from this file, so a session never asks PATH for it.
+# Resolved once: a copy of this file sourced from elsewhere (the suite's
+# mutants) keeps the engine's gate.
+[ -x "${_SESSION_GATE_SCRIPT:-}" ] \
+  || _SESSION_GATE_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../bin" 2>/dev/null && pwd -P)/push-gate.sh"
+_session_push_gate_env() {
+  local gate="$_SESSION_GATE_SCRIPT" dir n="${GIT_CONFIG_COUNT:-0}"
+  _SESSION_GATE_ENV=()
+  dir="$DUTY_DIR/.push-gate/hooks"
+  [ -x "$gate" ] && bash "$gate" --install "$dir" >/dev/null 2>&1 && [ -L "$dir/pre-push" ] || return 1
+  [[ "$n" =~ ^[0-9]+$ ]] || n=0
+  _SESSION_GATE_ENV=("GIT_CONFIG_COUNT=$((n + 1))" "GIT_CONFIG_KEY_$n=core.hooksPath" "GIT_CONFIG_VALUE_$n=$dir")
+}
+
 # run_session KIND KEY DIR TIMEOUT PROMPT — the only way a duty launches the
 # box CLI. Adds what every hand-rolled variant lacked somewhere: a timeout (a
 # hung session used to hold the flock forever, invisibly), captured exit
@@ -893,6 +916,11 @@ run_session() {
   # before, resolve what it is bought with (#469).
   _session_cli_cmd "$kind"
   _session_structured_cmd
+  if ! _session_push_gate_env; then
+    log "SESSION SKIP kind=$kind key=$key reason=push-gate"
+    warn "session $kind $key not launched: crew's push gate hooks could not be laid down under $DUTY_DIR/.push-gate (#1006)"
+    return 0
+  fi
   # D4 — THE RESUME DECISION LIVES HERE, NOT IN THE DUTY LANES. Everything it
   # needs is already an argument to this function: `kind`, `key` and `dir`. So
   # every lane — build, review, triage, mention, hygiene, attention — gets both
@@ -971,7 +999,7 @@ $prompt"
   # diagnostics remain on that prose surface. The restored result is appended
   # after the CLI exits, so neither accounting nor diagnostics erase the other.
   ( cd "$dir" && _session_oom_arm && env -u DUTY_LOCKED -u NOTIFY_LOCKED -u DUTY_SNAPSHOT \
-      DUTY_SESSION_STAMP="$session_stamp" \
+      DUTY_SESSION_STAMP="$session_stamp" "${_SESSION_GATE_ENV[@]}" \
       timeout -k "$OPERATING_LIMIT_SESSION_KILL_GRACE_SECONDS" "$tmo" \
         "${_SESSION_CLI_CMD[@]}" "$prompt" ) </dev/null >"$cli_log" 2>&"$cli_stderr_fd" &
   _SESSION_DISPATCH_PID=$!

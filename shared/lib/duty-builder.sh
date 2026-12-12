@@ -1274,23 +1274,32 @@ _wt_scan_tagged() {
 }
 
 # _wt_secret_hits PATH SPEC… — what a push from PATH would publish, read for
-# secrets. A SPEC is `A..B` (the diff between two trees or commits) or
+# secrets. A SPEC is `A..B` (the diff between two trees or commits),
 # `log:SHA` (every commit of SHA no remote ref has, merges against their first
-# parent, so a stash's index and untracked commits are read too). Prints one
-# line per hit, naming the path and never the content; prints "unscanned …"
-# and counts as a hit when git could not answer. rc 0 hits (said) · 1 clean.
+# parent, so a stash's index and untracked commits are read too), or
+# `revs:FILE` (the commits FILE's revisions name, one per line as
+# `git rev-list --stdin` reads them: the push gate's `SHA` and `^SHA` lines,
+# #1006). Prints one line per hit, naming the path and never the content;
+# prints "unscanned …" and counts as a hit when git could not answer.
+# rc 0 hits (said) · 1 clean.
 _wt_secret_hits() {
-  local path="$1" spec hits="" names f line m tagged; shift
+  local path="$1" spec hits="" names f line m tagged revin; shift
   # The box's own attributes and textconv never decide what is read.
   local -a g=(git -C "$path" -c core.quotepath=off -c core.attributesFile=/dev/null)
   for spec in "$@"; do
-    local -a range=()
+    local -a range=() msgs=()
+    revin=/dev/null
     case "$spec" in
-      log:*) range=(log --no-renames --diff-merges=first-parent --format= "${spec#log:}" --not --remotes) ;;
+      log:*) range=(log --no-renames --diff-merges=first-parent --format= "${spec#log:}" --not --remotes)
+        msgs=(rev-list "${spec#log:}" --not --remotes) ;;
+      revs:*) revin="${spec#revs:}"
+        [ -r "$revin" ] || { hits="${hits}unscanned: no revision list"$'\n'; continue; }
+        range=(log --no-renames --diff-merges=first-parent --format= --stdin)
+        msgs=(rev-list --stdin) ;;
       *..*) range=(diff-tree -r --no-renames "${spec%%..*}" "${spec#*..}") ;;
       *) continue ;;
     esac
-    if ! names="$("${g[@]}" "${range[@]}" --diff-filter=A --name-only 2>/dev/null)"; then
+    if ! names="$("${g[@]}" "${range[@]}" --diff-filter=A --name-only 2>/dev/null <"$revin")"; then
       hits="${hits}unscanned: git could not list what $spec adds"$'\n'; continue
     fi
     while IFS= read -r f; do
@@ -1301,7 +1310,7 @@ _wt_secret_hits() {
     # only inside a file's header block (from `diff --git` to its first
     # `@@`), so an added line that itself starts with "++ " is still read.
     tagged="$(mktemp "${TMPDIR:-/tmp}/wt-secret.XXXXXX")" || { hits="${hits}unscanned: no scratch file"$'\n'; continue; }
-    if ! (set -o pipefail; "${g[@]}" "${range[@]}" -p --text --no-textconv --no-color --no-ext-diff 2>/dev/null \
+    if ! (set -o pipefail; "${g[@]}" "${range[@]}" -p --text --no-textconv --no-color --no-ext-diff 2>/dev/null <"$revin" \
       | LC_ALL=C awk '/^diff --git /{ h = 1; next }
              h && /^\+\+\+ /{ f = substr($0, 5); sub(/^b\//, "", f); next }
              h && /^@@/{ h = 0; next }
@@ -1313,23 +1322,94 @@ _wt_secret_hits() {
       [ -n "$f" ] && hits="${hits}token-shaped content in: $f"$'\n'
     done < <(_wt_scan_tagged "$tagged")
     # A commit's message is published with it: read it too (#993 r4).
-    case "$spec" in
-      log:*)
-        local sha
-        : >"$tagged"
-        while IFS= read -r sha; do
-          [ -n "$sha" ] || continue
-          "${g[@]}" log -1 --format=%B "$sha" 2>/dev/null | sed "s/^/commit message ${sha:0:12}	/" >>"$tagged"
-        done < <("${g[@]}" rev-list "${spec#log:}" --not --remotes 2>/dev/null)
-        while IFS= read -r f; do
-          [ -n "$f" ] && hits="${hits}token-shaped content in: $f"$'\n'
-        done < <(_wt_scan_tagged "$tagged")
-        ;;
-    esac
+    if [ "${#msgs[@]}" -gt 0 ]; then
+      local sha
+      : >"$tagged"
+      while IFS= read -r sha; do
+        [ -n "$sha" ] || continue
+        "${g[@]}" log -1 --format=%B "$sha" 2>/dev/null | sed "s/^/commit message ${sha:0:12}	/" >>"$tagged"
+      done < <("${g[@]}" "${msgs[@]}" 2>/dev/null <"$revin")
+      while IFS= read -r f; do
+        [ -n "$f" ] && hits="${hits}token-shaped content in: $f"$'\n'
+      done < <(_wt_scan_tagged "$tagged")
+    fi
     rm -f "$tagged"
   done
   [ -n "$hits" ] || return 1
   printf '%s' "$hits" | sort -u
+  return 0
+}
+
+# --- the push gate (#1006) ----------------------------------------------------
+#
+# The gate above guarded only the engine's own wip/ pushes. A builder's
+# session pushes its PR branch itself, to the bot's fork — often PUBLIC — and
+# that push went out unread. So every git a session runs carries crew's hooks
+# (run_session's GIT_CONFIG_* core.hooksPath, shared/bin/push-gate.sh), and
+# the pre-push hook asks this function about the push before git sends it.
+#
+# WHAT IT READS is everything the push would publish: every commit of every
+# ref pushed that the TARGET does not already hold — not only the tip, so a
+# token committed and then deleted in a later commit is still found — with
+# the same two halves, the same placeholder rules, the commit messages, and
+# an annotated tag's own message.
+#
+# WHAT IT TRUSTS as already published is only what a remote SAYS it holds,
+# asked over the wire: the push target itself (git hands the hook its URL),
+# and the upstream the engine recorded (`crew.fork-upstream`), asked only at
+# https://github.com/<owner>/<name>, so pointing it at a local repository
+# that holds the secret exempts nothing. Local refs/remotes/* are never
+# trusted: a session can write one onto any commit. When the target cannot be
+# read, the push is refused (fail closed); an unreadable upstream only means
+# more is read.
+#
+# _wt_push_gate_hits PATH URL — stdin is the pre-push hook's own lines
+# (`<local ref> <local sha> <remote ref> <remote sha>`). Prints the hits, path
+# only, as _wt_secret_hits does. rc 0 hits (said) · 1 clean, or nothing pushed.
+_wt_push_gate_hits() {
+  local path="$1" url="$2" lsha rsha up adv sha typ revs hits="" rc=1 tagged f
+  local -a pushed=() excl=()
+  while read -r _ lsha _ rsha; do
+    [ -n "${lsha:-}" ] || continue
+    [[ "$lsha" =~ ^0+$ ]] && continue # a delete publishes nothing
+    pushed+=("$lsha")
+    [[ "${rsha:-0}" =~ ^0+$ ]] || excl+=("$rsha")
+  done
+  [ "${#pushed[@]}" -gt 0 ] || return 1
+  if adv="$(GIT_TERMINAL_PROMPT=0 timeout 60 git -C "$path" ls-remote --heads --tags "$url" 2>/dev/null)"; then
+    while read -r sha _; do [ -n "$sha" ] && excl+=("$sha"); done <<<"$adv"
+  else
+    printf 'unscanned: could not read what %s already holds\n' "$url"
+    return 0
+  fi
+  up="$(git -C "$path" config --get crew.fork-upstream 2>/dev/null || true)"
+  if [[ "$up" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] \
+    && adv="$(GIT_TERMINAL_PROMPT=0 timeout 60 git -C "$path" ls-remote --heads --tags "https://github.com/$up.git" 2>/dev/null)"; then
+    while read -r sha _; do [ -n "$sha" ] && excl+=("$sha"); done <<<"$adv"
+  fi
+  revs="$(mktemp "${TMPDIR:-/tmp}/wt-push-gate.XXXXXX")" || { echo "unscanned: no scratch file"; return 0; }
+  printf '%s\n' "${pushed[@]}" >"$revs"
+  # Only what this repository has can be subtracted; the rest it never had.
+  if [ "${#excl[@]}" -gt 0 ]; then
+    printf '%s\n' "${excl[@]}" | sort -u \
+      | git -C "$path" cat-file --batch-check='%(objectname) %(objecttype)' 2>/dev/null \
+      | awk '$2 != "missing" { print "^" $1 }' >>"$revs"
+  fi
+  hits="$(_wt_secret_hits "$path" "revs:$revs")" && rc=0
+  # An annotated tag's message is published with it.
+  tagged="$(mktemp "${TMPDIR:-/tmp}/wt-push-gate.XXXXXX")" || { rm -f "$revs"; echo "unscanned: no scratch file"; return 0; }
+  for sha in "${pushed[@]}"; do
+    typ="$(git -C "$path" cat-file -t "$sha" 2>/dev/null)" || { hits="${hits:+$hits$'\n'}unscanned: $sha is not here"; rc=0; continue; }
+    [ "$typ" = tag ] || continue
+    git -C "$path" cat-file tag "$sha" 2>/dev/null | sed '1,/^$/d' | sed "s/^/tag message ${sha:0:12}	/" >>"$tagged"
+  done
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    hits="${hits:+$hits$'\n'}token-shaped content in: $f"; rc=0
+  done < <(_wt_scan_tagged "$tagged")
+  rm -f "$revs" "$tagged"
+  [ "$rc" -eq 0 ] || return 1
+  printf '%s\n' "$hits" | sed '/^$/d' | sort -u
   return 0
 }
 
