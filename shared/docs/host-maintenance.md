@@ -860,7 +860,7 @@ command.
 | `DISK_CRITICAL_PCT` | `90` | its critical mark: nothing admitted, no snapshot cut, the operator told (#993) |
 | `DISK_TRIM_HOURS` | `24` | running guests are trimmed this often; `0` is off (#993) |
 | `ALERT_WEBHOOK_HOSTS` | none | the hosts a webhook alert may post to (#1015) |
-| `HOST_ALERT_NOTIFIER` / `HOST_ALERT_DEST` | `off` / none | the host's own alert: findings no fleet owns, and a fleet's with no alert of its own (#1015) |
+| `HOST_ALERT_NOTIFIER` / `HOST_ALERT_DEST` | `off` / none | the host's own alert: findings no fleet owns, and a fleet's with no alert of its own (#1015); a webhook destination must be on `ALERT_WEBHOOK_HOSTS` (read as none once it is not), shown and logged redacted |
 
 **Admission.** A candidate starts when, with it awake, the memory limits of
 every awake box — running or frozen, every fleet — fit the budget, CPUs fit the
@@ -910,19 +910,24 @@ same command for its fleet.
 Everything above the marker is the operator's and is never rewritten, whatever
 its shape; the block wins by coming last. Unsetting every key removes the block
 and gives the operator's file back byte for byte. A hand edit below the marker
-is refused (move it above). Before anything is written the new file must parse
+is refused (move it above), and so is a value in the block its key does not
+take — a quoted `'3600;touch x'` is text when sourced and would be code once
+rewritten bare. Before anything is written the new file must parse
 (`bash -n`) and, sourced in a clean shell, every key in the block must read
 back as written: a `readonly` (or a conditional one) above the block is
 refused, and said. The reply and the journal state what read back.
 
 **Writes.** Every pair is checked against the schema (type, range, enum) before
 any is written; a dry run does all of it and writes nothing. Every writer of a
-fleet's `fleet.conf` or roster — `crew config`, `resize`, `creds`, `box rm`, the
-mechanic's service switch, the floor's roster editor and panel — takes the
-fleet's `.config.lock`. A file is written beside its target (a symlink's target),
+fleet's `fleet.conf` or roster — `crew config`, `resize`, `creds`, `box rm`, a
+chair's `init`, the mechanic's service switch, the floor's roster editor and
+panel — takes the fleet's `.config.lock` (opened read-only; never inherited by
+what the holder starts, so a job `fleet.conf` puts in the background cannot keep
+it). A writer that finds it held says `busy, try again`; the floor answers 409. A file is written beside its target (a symlink's target),
 fsynced, keeps its mode, owner and group, and is renamed into place. Each change
 is a line in `.config-journal.log` (the floor login and the unix user, the key,
-before and after, URLs and secret-named values redacted; rotated at 1 MiB), and
+before and after, URLs, ntfy topics and secret-named values redacted; rotated
+at 1 MiB), and
 a member's sleep in `.roster-journal.log` too. A member reads a change at its
 next wake, the host tick at its next pass, the floor at its next alert.
 
@@ -943,9 +948,15 @@ file to edit.
 `ntfy` posts to `https://ntfy.sh/<topic>` (`FLEET_ALERT_DEST` a topic), `webhook`
 posts to an https URL whose host the host admin lists in `host.conf`
 `ALERT_WEBHOOK_HOSTS` (`crew policy set ALERT_WEBHOOK_HOSTS=hooks.example`). The
-message is the body, on stdin; curl is held to https with no redirects. A raw
-`FLEET_FLOOR_ALERT_CHANNEL` in the file still wins. The floor reads it at every
-alert. The sentinel sends a finding to its fleet's alert, else to the host's
+message is the body, on stdin; curl is held to https with no redirects. The
+notifier and destination are checked as one pair, as the new file reads: with
+the notifier `off` the destination is empty, a topic, or a URL on the list. The
+list is checked again at every alert: a host the admin takes off it gets
+nothing more, the refusal is logged, and the alert goes to the host's own. A
+topic is shown and journalled as its first three characters, a URL as its
+scheme and host. A raw `FLEET_FLOOR_ALERT_CHANNEL` in the file still wins.
+`crew config alert <fleet>` says where a fleet's alerts go now; the floor asks
+it at every alert. The sentinel sends a finding to its fleet's alert, else to the host's
 (`host.conf` `HOST_ALERT_NOTIFIER` / `HOST_ALERT_DEST`), and a finding no fleet
 owns to the host's alone: one fleet's setting never receives another's.
 

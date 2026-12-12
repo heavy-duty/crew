@@ -9,8 +9,10 @@
 # argument: the console picks a wrapper, never a program. The message is the
 # body, on stdin; the destination is one argument, checked again here however
 # it got into the file; curl is held to https with no redirects. A webhook's
-# host is checked against the host's ALERT_WEBHOOK_HOSTS when it is WRITTEN
-# (crew config set, crew policy set) — that list is the host admin's.
+# host is checked against the host's ALERT_WEBHOOK_HOSTS (the host admin's
+# list) when it is written (crew config set, crew policy set) and again at
+# every alert, by whoever resolves this command (fleetconf_alert_argv; the
+# floor asks `crew config alert`): a host taken off the list gets nothing.
 #
 # Sourced (by shared/lib/host/fleetconf.sh) it only defines alert_dest_valid,
 # the one rule both halves use.

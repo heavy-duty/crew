@@ -252,6 +252,21 @@ capture config set lf FLEET_MAX_RUNNING=3
 t a-hand-edit-in-the-block-is-refused "2 1" "$RC $(grep -c 'managed block of fleet.conf was edited by hand' <<<"$OUT")"
 t a-hand-edit-in-the-block-is-untouched "$HAND_SUM" "$(sum "$CONF")"
 cat "$TMP/lf.orig" >"$CONF"
+# A quoted value in the block is text when sourced, and would be code once
+# rewritten bare: a value its key does not take is refused, a dry run too.
+QPWN="$TMP/qpwn"
+crew config set lf BUDGET_WINDOW=3600 >/dev/null 2>&1
+sed -i "s|^BUDGET_WINDOW=3600\$|BUDGET_WINDOW='3600;touch $QPWN'|" "$CONF"; Q_SUM="$(sum "$CONF")"
+capture config set lf FLEET_MAX_RUNNING=3 --dry-run
+t block-a-bad-value-refused-in-a-dry-run "2 1" "$RC $(grep -c 'BUDGET_WINDOW holds a value it does not take' <<<"$OUT")"
+capture config set lf FLEET_MAX_RUNNING=3
+t block-a-bad-value-is-refused "2 1" "$RC $(grep -c 'fix or remove that line' <<<"$OUT")"
+capture config unset lf BUDGET_WINDOW
+t block-a-bad-value-refused-on-unset-too 2 "$RC"
+bash -c 'source "$1"' _ "$CONF" >/dev/null 2>&1
+t block-a-bad-value-never-runs 0 "$([ -e "$QPWN" ] && echo 1 || echo 0)"
+t block-a-bad-value-file-untouched "$Q_SUM" "$(sum "$CONF")"
+cat "$TMP/lf.orig" >"$CONF"
 
 # --- deep sleep per member ---------------------------------------------------------------
 capture config set lf sleep.alpha=36h
@@ -293,6 +308,77 @@ t alert-switching-kind-checks-the-dest 2 "$RC"
 capture config set lf FLEET_ALERT_NOTIFIER=off
 t alert-off-takes-any-dest 0 "$RC"
 capture config unset lf FLEET_ALERT_NOTIFIER FLEET_ALERT_DEST
+# Off takes no URL the list does not name: an unset later would switch it on.
+capture config set lf FLEET_ALERT_NOTIFIER=off FLEET_ALERT_DEST=https://evil.example/x
+t alert-off-refuses-an-unlisted-url "2 1" "$RC $(grep -c 'even with no notifier' <<<"$OUT")"
+# The pair is checked as the new file reads: an unset falls through to the
+# operator's own webhook, and its destination must then be one it takes.
+cat "$TMP/lf.orig" >"$CONF"; printf "FLEET_ALERT_NOTIFIER='webhook'\n" >>"$CONF"
+capture config set lf FLEET_ALERT_NOTIFIER=off FLEET_ALERT_DEST=mytopic
+t alert-off-with-a-topic 0 "$RC"
+PAIR_SUM="$(sum "$CONF")"
+capture config unset lf FLEET_ALERT_NOTIFIER
+t alert-an-unset-is-checked-as-it-reads "2 1" "$RC $(grep -c 'must be an https URL for the webhook' <<<"$OUT")"
+t alert-an-unset-refused-writes-nothing "$PAIR_SUM" "$(sum "$CONF")"
+# An invalid pair in the file (a hand edit): get lists every key and marks
+# it; set of another key still reads it all back and journals.
+cat "$TMP/lf.orig" >"$CONF"; printf "FLEET_ALERT_NOTIFIER='webhook'\nFLEET_ALERT_DEST='https://evil.example/x'\n" >>"$CONF"
+capture config get lf --json
+t invalid-pair-get-lists-every-key "$(lib 'fleetconf_keys | wc -l')" "$(jq '.keys | map(select(.key | startswith("sleep.") | not)) | length' <<<"$OUT")"
+t invalid-pair-get-marks-it false "$(jq '.keys[] | select(.key == "FLEET_ALERT_DEST") | .valid' <<<"$OUT")"
+capture config get lf
+t invalid-pair-get-text-exits-0 "0 1" "$RC $(grep -c '^  FLEET_ALERT_DEST .*INVALID' <<<"$OUT")"
+JN="$(n <"$JOURNAL")"
+capture config set lf TICK_BLIND_TICKS=7
+t invalid-pair-set-another-key "0 $((JN + 1))" "$RC $(n <"$JOURNAL")"
+t invalid-pair-set-read-back 1 "$(grep -c '^  TICK_BLIND_TICKS: .* -> 7 (set here)$' <<<"$OUT")"
+t invalid-pair-rows-cut-short-are-refused 1 "$(lib 'r=(A g 1 default 1 1 1); fleetconf_rows_ok r '"$ROSTER"' || echo 1')"
+# An ntfy topic is a secret too: get, the reply and the journal show three characters.
+cat "$TMP/lf.orig" >"$CONF"
+capture config set lf FLEET_ALERT_NOTIFIER=ntfy FLEET_ALERT_DEST=crew-secret-topic
+t ntfy-the-reply-hides-the-topic "0 0 1" "$RC $(grep -c 'secret' <<<"$OUT") $(grep -c 'FLEET_ALERT_DEST: - (default) -> cre\*\*\* (set here)' <<<"$OUT")"
+t ntfy-the-journal-hides-the-topic 0 "$(grep -c 'secret' "$JOURNAL")"
+capture config get lf FLEET_ALERT_DEST --json
+t ntfy-get-hides-the-topic '"cre***"' "$(jq -c '.keys[0].value' <<<"$OUT")"
+capture config alert lf
+t ntfy-alert-shows-it-redacted "0 0" "$RC $(grep -c secret <<<"$OUT")"
+capture config alert lf --json
+t ntfy-alert-json-is-the-fleets '"fleet" ["bash","'"$ROOT"'/shared/lib/host/alert-notify.sh","ntfy","crew-secret-topic"]' "$(jq -c '.from' <<<"$OUT") $(jq -c '.argv' <<<"$OUT")"
+# A webhook host the admin takes off the list gets nothing more, at once: the
+# alert goes to the host's own, and the refusal is said.
+capture config set lf FLEET_ALERT_NOTIFIER=webhook FLEET_ALERT_DEST=https://hooks.example/services/T1/x
+t delisted-set-while-listed 0 "$RC"
+capture config alert lf --json
+t delisted-before-goes-there '"fleet" "https://hooks.example/services/T1/x"' "$(jq -c '.from' <<<"$OUT") $(jq -c '.argv[3]' <<<"$OUT")"
+capture policy set ALERT_WEBHOOK_HOSTS=ntfy.internal.example
+capture config alert lf --json
+t delisted-not-sent-there '"none" [] 1' "$(jq -c '.from' <<<"$OUT") $(jq -c '.argv' <<<"$OUT") $(jq -r '.note' <<<"$OUT" | grep -c 'refused now')"
+capture policy set HOST_ALERT_NOTIFIER=ntfy HOST_ALERT_DEST=host-topic
+capture config alert lf --json
+t delisted-goes-to-the-hosts '"host" "host-topic"' "$(jq -c '.from' <<<"$OUT") $(jq -c '.argv[3]' <<<"$OUT")"
+capture policy set HOST_ALERT_NOTIFIER=off HOST_ALERT_DEST= ALERT_WEBHOOK_HOSTS=hooks.example,ntfy.internal.example
+cat "$TMP/lf.orig" >"$CONF"
+
+# --- the host's own alert destination (host.conf) ---------------------------------------------
+capture policy set HOST_ALERT_NOTIFIER=webhook HOST_ALERT_DEST=https://evil.example/hook/secret-h
+t policy-host-dest-unlisted-refused "2 0" "$RC $(grep -c 'secret-h' <<<"$OUT")"
+capture policy set ALERT_WEBHOOK_HOSTS=hooks.example,evil.example HOST_ALERT_NOTIFIER=webhook HOST_ALERT_DEST=https://evil.example/hook/secret-h
+t policy-host-dest-listed-in-the-same-call 0 "$RC"
+t policy-set-reply-redacted 0 "$(grep -c 'secret-h' <<<"$OUT")"
+t policy-set-log-redacted 0 "$(grep -c 'secret-h' "$CREW_HOST_STATE_DIR/host-maintenance.log")"
+capture policy
+t policy-show-redacted "0 1" "$(grep -c 'secret-h' <<<"$OUT") $(grep -cE '^  HOST_ALERT_DEST +https://evil.example/… +file$' <<<"$OUT")"
+capture policy --json
+t policy-json-redacted "0 \"https://evil.example/…\"" "$(grep -c 'secret-h' <<<"$OUT") $(jq -c '.keys[] | select(.key == "HOST_ALERT_DEST") | .value' <<<"$OUT")"
+capture policy set ALERT_WEBHOOK_HOSTS=hooks.example
+capture policy --json
+t policy-host-dest-delisted-reads-as-none '"" "invalid" 0' "$(jq -c '.keys[] | select(.key == "HOST_ALERT_DEST") | .value' <<<"$OUT") $(jq -c '.keys[] | select(.key == "HOST_ALERT_DEST") | .source' <<<"$OUT") $(grep -c 'secret-h' <<<"$OUT")"
+capture policy
+t policy-show-invalid-redacted 0 "$(grep -c 'secret-h' <<<"$OUT")"
+capture policy set HOST_ALERT_NOTIFIER=ntfy HOST_ALERT_DEST=host-secret-topic
+capture policy --json
+t policy-host-topic-redacted '"hos***"' "$(jq -c '.keys[] | select(.key == "HOST_ALERT_DEST") | .value' <<<"$OUT")"
+capture policy set HOST_ALERT_NOTIFIER=off HOST_ALERT_DEST= ALERT_WEBHOOK_HOSTS=hooks.example,ntfy.internal.example
 # The wrapper, on its own: one argument, the message on stdin, https only, no
 # redirects; any destination checked again however it reached the file.
 mkdir -p "$TMP/shim"
@@ -337,7 +423,9 @@ t route-the-raw-channel-wins -a\|/dev/null\| "$(route a)"
 
 # --- the lock: one, for every writer ------------------------------------------------------
 CONF_SUM="$(sum "$CONF")"; ROSTER_SUM="$(sum "$ROSTER")"
-exec {held}>>"$LF/.config.lock"
+# Read-only is enough for flock: a lock file nobody may write still locks.
+chmod 0444 "$LF/.config.lock" 2>/dev/null || { : >"$LF/.config.lock"; chmod 0444 "$LF/.config.lock"; }
+exec {held}<"$LF/.config.lock"
 flock "$held"
 OUT="$(CREW_CONFIG_LOCK_WAIT_S=0 crew config set lf TICK_BLIND_TICKS=4 2>&1)"; RC=$?
 t lock-held-config-is-refused 75 "$RC"
@@ -353,14 +441,54 @@ st, body = panel.set_panel({"bench": ["a-bot"], "triage": ""}, "op")
 print("panel", st)
 res, err = roster.roster_set([{"box": "alpha", "agent": "claude", "room": "builder"}], "op", roster.roster_etag())
 print("roster", res is None, "holds" in str(err))
+from floor import actions, config
+st, body = actions.do_command(None, {"action": "roster-set", "etag": roster.roster_etag(),
+                                     "members": [{"box": "alpha", "agent": "claude", "room": "builder"}]}, "op")
+print("roster-action", st)
+st, body = config.change("default", {"set": {"TICK_BLIND_TICKS": "4"}}, "op")
+print("config-route", st, body.get("busy"))
 PY
 )"
 t lock-held-panel-is-refused 1 "$(grep -c '^panel 409$' <<<"$OUT")"
 t lock-held-roster-editor-is-refused 1 "$(grep -c '^roster True True$' <<<"$OUT")"
+t lock-held-roster-action-is-409 1 "$(grep -c '^roster-action 409$' <<<"$OUT")"
+t lock-held-config-route-is-409 1 "$(grep -c '^config-route 409 True$' <<<"$OUT")"
+OUT="$(CREW_CONFIG_LOCK_WAIT_S=0 lib 'fleetconf_with_lock "'"$LF"'" true || fleetconf_failed $? "x"' 2>/dev/null)"
+t lock-held-the-writers-say-busy 1 "$(grep -c '^busy, try again' <<<"$OUT")"
 exec {held}>&-
 t lock-held-writes-nothing "$CONF_SUM $ROSTER_SUM" "$(sum "$CONF") $(sum "$ROSTER")"
 capture config set lf TICK_BLIND_TICKS=4
 t lock-free-writes 0 "$RC"
+t lock-file-left-read-only 444 "$(stat -c %a "$LF/.config.lock")"
+# The lock's fd never reaches the operator's content: a job fleet.conf starts
+# in the background does not hold the lock after the write.
+cp "$CONF" "$TMP/bg.orig"
+printf '(sleep 6) & echo $! >>%q\n' "$TMP/bg.pids" >>"$TMP/bg.line"
+{ sed "/^$MARK\$/,\$d" "$CONF"; cat "$TMP/bg.line"; sed -n "/^$MARK\$/,\$p" "$CONF"; } >"$TMP/bg.conf" && cat "$TMP/bg.conf" >"$CONF"
+capture config set lf TICK_BLIND_TICKS=5
+t bg-job-write 0 "$RC"
+OUT="$(CREW_CONFIG_LOCK_WAIT_S=0 crew config set lf TICK_BLIND_TICKS=4 2>&1)"; RC=$?
+t bg-job-does-not-hold-the-lock 0 "$RC"
+t bg-job-ran "1" "$([ -s "$TMP/bg.pids" ] && echo 1 || echo 0)"
+# The floor's lock is not inherited either: a child it starts while holding
+# it does not keep it.
+OUT="$(CREW_CONFIG_LOCK_WAIT_S=0 python3 - "$ROOT" "$LF" "$TMP/bg.pids" <<'PY' 2>&1
+import os, subprocess, sys
+sys.path.insert(0, os.path.join(sys.argv[1], "fleet-floor", "server"))
+from floor import conflock
+with conflock.fleet_lock(sys.argv[2]):
+    p = subprocess.Popen(["sleep", "6"], close_fds=False)
+    open(sys.argv[3], "a").write("%d\n" % p.pid)
+try:
+    with conflock.fleet_lock(sys.argv[2]):
+        print("free")
+except conflock.Busy:
+    print("held")
+PY
+)"
+t bg-floor-child-does-not-hold-the-lock free "$OUT"
+while read -r pid; do kill "$pid" 2>/dev/null || true; done <"$TMP/bg.pids"
+cat "$TMP/bg.orig" >"$CONF"
 # The mechanic's switch lands above the block, never below it.
 OUT="$(lib 'source "$CREW_ROOT/shared/lib/host/mechsvc.sh"; mechsvc_switch_write "'"$LF"'" svcbox' 2>&1)"; RC=$?
 t switch-writes 0 "$RC"
@@ -452,9 +580,34 @@ OUT="$(lib 'source "$CREW_ROOT/shared/lib/host/mechsvc.sh"; mechsvc_switch_write
 t symlink-the-switch-keeps-the-link "1 1" "$([ -L "$FLEETS/dev/fleet.conf" ] && echo 1 || echo 0) $(grep -c '^MECHANIC_SERVICE_BOX=svcbox$' "$TMP/dev-fleet.conf")"
 t another-fleet-untouched 0 "$(grep -c '^FLEET_MAX_RUNNING=3$' "$CONF")"
 
+# --- a value that looks like an option is a value ------------------------------------------
+cp "$CONF" "$TMP/opt.orig"
+printf "LABEL_READY='--x'\nFLEET_FLOOR_ALERT_CHANNEL='tee -a /dev/null'\n" >"$TMP/opt.line"
+{ sed "/^$MARK\$/,\$d" "$CONF"; cat "$TMP/opt.line"; sed -n "/^$MARK\$/,\$p" "$CONF"; } >"$TMP/opt.conf" && cat "$TMP/opt.conf" >"$CONF"
+capture config get lf --json
+t option-like-value-in-get "0 \"--x\"" "$RC $(jq -c '.file_only[] | select(.key == "LABEL_READY") | .value' <<<"$OUT" 2>/dev/null)"
+capture config set lf TICK_BLIND_TICKS=6 --json
+t option-like-value-in-set-json "0 1" "$RC $(jq '.changes | length' <<<"$OUT" 2>/dev/null)"
+capture config alert lf --json
+t option-like-word-in-the-alert '["tee","-a","/dev/null"]' "$(jq -c '.argv' <<<"$OUT" 2>/dev/null)"
+cat "$TMP/opt.orig" >"$CONF"
+
 # --- the floor's /api/config over the same CLI ----------------------------------------------
 if out="$(python3 "$ROOT/fleet-floor/test/config.py" 2>&1)"; then r=ok; else r=FAILED; printf '%s\n' "$out" | grep -v '^ok '; fi
 t floor-route-suite ok "$r"
 t floor-route-suite-ran-its-assertions 1 "$(grep -c '^config: passed [1-9][0-9]*, failed 0$' <<<"$out")"
+
+# --- a chair's init appends to its roster under the lock ------------------------------------
+capture planner init --repo o/log --name planner-1
+t chair-init-writes 0 "$RC"
+PR="$FLEETS/planner/fleet.roster"; PR_SUM="$(sum "$PR")"
+exec {held}<"$FLEETS/planner/.config.lock"
+flock "$held"
+OUT="$(CREW_CONFIG_LOCK_WAIT_S=0 crew planner init --repo o/log --name planner-2 2>&1)"; RC=$?
+exec {held}<&-
+t chair-init-waits-for-the-lock "1 1" "$([ "$RC" -ne 0 ] && echo 1 || echo 0) $(grep -c 'busy, try again' <<<"$OUT")"
+t chair-init-busy-writes-nothing "$PR_SUM" "$(sum "$PR")"
+capture planner init --repo o/log --name planner-2
+t chair-init-then-appends "0 2" "$RC $(awk '!/^[[:space:]]*(#|$)/' "$PR" | wc -l | tr -d ' ')"
 
 suite_finish

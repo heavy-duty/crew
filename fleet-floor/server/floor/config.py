@@ -141,7 +141,10 @@ def change(fid, body, actor):
         if held_fleet:
             INFLIGHT.release_fleet()
     if rc != 0:
-        return (400 if rc == 2 else 500), {"ok": False, "error": _said(rc, out, err)}
+        # 75: another writer holds the fleet's .config.lock — busy, as a
+        # claim held by another action is.
+        code = 400 if rc == 2 else 409 if rc == 75 else 500
+        return code, {"ok": False, "error": _said(rc, out, err), "busy": rc == 75}
     try:
         result = json.loads(out)
     except ValueError:

@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from floor import FLOOR_ENVELOPE
 from floor.ping import log, run
 from floor.registry import KINDS, clear_override, set_fleet, set_override
+from floor import conflock
 from floor.roster import CONFIG_DIR, CREW_ROOT, RosterChanged, box_states, read_roster, roster_set
 from floor.credentials import credentials_set
 from floor.pool import ACTIONS as POOL_ACTIONS, pool_command
@@ -388,7 +389,8 @@ def _do_command(fleet, body, actor=""):
         if result is None:
             # 409 when the file moved under the editor (#486's code for "what
             # you confirmed is no longer what is there"), 400 for a bad line.
-            code = 409 if isinstance(err, RosterChanged) else 400
+            # 409 too when another writer holds the fleet's lock (#1015).
+            code = 409 if isinstance(err, (RosterChanged, conflock.Busy)) else 400
             return code, {"ok": False, "action": action, "error": str(err), "refused": True}
         fleet.request_refresh()
         if err:

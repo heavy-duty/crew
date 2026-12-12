@@ -8,6 +8,7 @@ console the choice is a wrapper shipped with crew and its destination (#1015:
 FLEET_ALERT_NOTIFIER, FLEET_ALERT_DEST); the raw command is file-only.
 """
 
+import json
 import os
 import shlex
 import subprocess
@@ -22,36 +23,37 @@ NOTIFY_SH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path
     os.path.abspath(__file__))))), "shared", "lib", "host", "alert-notify.sh")
 
 
+# The real CLI beside this checkout, never a stub: the alert's rule is its.
+CLI = os.path.normpath(os.path.join(os.path.dirname(NOTIFY_SH), "..", "..", "..", "cli", "crew"))
+
+
 def alert_argv(config_dir):
-    """(argv, error): where this fleet's alerts go NOW, read from its
-    fleet.conf on every call, so a console change takes effect at the next
-    alert with no restart (#1015). The raw FLEET_FLOOR_ALERT_CHANNEL (file-
-    only, the operator's) wins; else the wrapper FLEET_ALERT_NOTIFIER names
-    (alert-notify.sh, which checks FLEET_ALERT_DEST again), the destination
-    one argument and the message on stdin; else nothing."""
-    path = os.path.join(config_dir, "fleet.conf")
-    script = ('source "$1" >/dev/null || exit; '
-              'printf "%s\\0%s\\0%s\\0" "${FLEET_FLOOR_ALERT_CHANNEL:-}" '
-              '"${FLEET_ALERT_NOTIFIER:-}" "${FLEET_ALERT_DEST:-}"')
+    """(argv, error): where this fleet's alerts go NOW, asked of the CLI on
+    every call (`crew config alert default --json`), so a console change
+    takes effect at the next alert with no restart, and the floor and the
+    sentinel follow one rule (#1015): the raw FLEET_FLOOR_ALERT_CHANNEL
+    (file-only, the operator's) wins; else the wrapper FLEET_ALERT_NOTIFIER
+    names, a webhook only while its host is on host.conf ALERT_WEBHOOK_HOSTS;
+    else the host's own HOST_ALERT_*; else nothing. A refusal is logged."""
+    env = dict(os.environ)
+    env["CREW_CONFIG_DIR"] = config_dir
+    env.pop("CREW_ACTOR", None)
     try:
-        proc = subprocess.run(["bash", "-c", script, "crew-floor-config", path],
+        proc = subprocess.run(["bash", CLI, "config", "alert", "default", "--json"],
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, check=False, timeout=15)
+                              stderr=subprocess.PIPE, check=False, timeout=30, env=env,
+                              close_fds=True, start_new_session=True)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return [], "cannot read the alert from %s: %s" % (path, exc)
+        return [], "cannot read the alert of %s: %s" % (config_dir, exc)
     if proc.returncode != 0:
-        detail = proc.stderr.decode("utf-8", "replace").strip()
-        return [], "cannot read the alert from %s%s" % (path, ": %s" % detail if detail else "")
-    parts = proc.stdout.decode("utf-8", "replace").split("\0")
-    channel, notifier, dest = (parts + ["", "", ""])[:3]
-    if channel.strip():
-        try:
-            return shlex.split(channel), ""
-        except ValueError as exc:
-            return [], "invalid alert channel: %s" % exc
-    if notifier in ("ntfy", "webhook"):
-        return ["bash", NOTIFY_SH, notifier, dest], ""
-    return [], ""
+        detail = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+        return [], "cannot read the alert of %s%s" % (config_dir, ": %s" % detail[-1] if detail else "")
+    try:
+        got = json.loads(proc.stdout.decode("utf-8", "replace"))
+    except ValueError:
+        return [], "crew config alert did not answer JSON"
+    argv = [a for a in got.get("argv", []) if isinstance(a, str)]
+    return argv, got.get("note", "") or ""
 
 
 def _duration(seconds):

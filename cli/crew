@@ -765,7 +765,7 @@ CMDS=(
   "sentinel^[--json] | init [--repo <owner/repo>] [--agent <a>] [--name <n>] [--size s|m|l|xl]^The sentinel: its instruments' open findings, or make the chair that diagnoses them; it never acts^cmd_sentinel"
   "mechanic^[init [--repo <owner/repo>] [--agent <a>] [--name <n>] [--size s|m|l|xl] [--service [--box <b>]] | service [off|retry] | retire]^The mechanic: make the chair that turns a diagnosis into one named remedy, run by the host once approved; or run it as a service in a host box (#994)^cmd_mechanic"
   "policy^[--json] | set <KEY=VALUE>...^The host's policy: the memory budget and reserve, CPU ratio, shares per fleet, the planner's autonomy^cmd_policy"
-  "config^get <fleet> [<KEY>] [--json] | set <fleet> <KEY=VALUE>... [--dry-run] [--json] | unset <fleet> <KEY>... [--dry-run] [--json]^A fleet's settings: each key's effective value and whether it is the default or set here; set or unset the console-writable ones in its fleet.conf, sleep.<member> on its roster line^cmd_config"
+  "config^get <fleet> [<KEY>] [--json] | set <fleet> <KEY=VALUE>... [--dry-run] [--json] | unset <fleet> <KEY>... [--dry-run] [--json] | alert <fleet> [--json]^A fleet's settings: each key's effective value and whether it is the default or set here; set or unset the console-writable ones in its fleet.conf, sleep.<member> on its roster line; where its alerts go now^cmd_config"
   "pressure^[--json] [--hours <n>]^How much the host's limits slow the work: waits by cause, time to wake, memory against the budget, each login's headroom^cmd_pressure"
   "flow^[--json] [--refresh]^Work through the fleets' repositories in 7 days: merged PRs, lead time from ready, review rounds, CI wait, cost per merged PR^cmd_flow"
   "down^[--force]^Drain and stop every roster box; --force skips the drain^cmd_down"
@@ -4242,7 +4242,8 @@ chair_cmd() {
   if awk -v n="$name" '!/^[[:space:]]*(#|$)/ && $1 == n {f=1} END {exit !f}' "$dir/fleet.roster"; then
     echo "$chair: $name is already on the $chair's roster"
   else
-    printf '%s %s %s size=%s\n' "$name" "$agent" "$chair" "$size" >>"$dir/fleet.roster"
+    fleetconf_with_lock "$dir" chair_roster_append "$dir/fleet.roster" "$name $agent $chair size=$size" ||
+      die "$chair: $(fleetconf_failed $? "could not add $name to $dir/fleet.roster")"
     echo "$chair: $name ($agent, size $size) on the $chair's roster"
   fi
   printf '# The %s'"'"'s own repository (#934): its records, by label.\n%s\n' "$chair" "$repo" >"$dir/repos.txt"
@@ -4295,7 +4296,7 @@ cmd_policy() {
       local rc=0
       policy_set "$@" || rc=$?
       case "$rc" in
-        0) echo "policy: set $* in $(policy_file)"; host_job_log "policy set $* by ${CREW_ACTOR:-${SUDO_USER:-$(id -un)}}" 2>/dev/null || true ;;
+        0) echo "policy: set $(policy_redact_pairs "$@") in $(policy_file)"; host_job_log "policy set $(policy_redact_pairs "$@") by ${CREW_ACTOR:-${SUDO_USER:-$(id -un)}}" 2>/dev/null || true ;;
         2) exit 2 ;;
         *) die "policy: could not write $(policy_file)" ;;
       esac ;;
@@ -4319,7 +4320,7 @@ cmd_config() {
   for arg in "$@"; do
     case "$arg" in
       --json) json=1 ;;
-      --dry-run) [ "$sub" != get ] || usage_error "config get takes no --dry-run"; dry=1 ;;
+      --dry-run) case "$sub" in get|alert) usage_error "config $sub takes no --dry-run" ;; esac; dry=1 ;;
       --*) usage_error "unknown argument '$arg' (usage: $(synopsis_of config))" ;;
       *) rest+=("$arg") ;;
     esac
@@ -4340,6 +4341,9 @@ cmd_config() {
       local rc=0
       fleetconf_change "$fleet" "$dir" "$sub" "$dry" "$json" ${rest[@]+"${rest[@]}"} || rc=$?
       case "$rc" in 0) ;; 2) exit 2 ;; 75) exit 75 ;; *) exit 1 ;; esac ;;
+    alert)
+      [ "${#rest[@]}" -eq 0 ] || usage_error "config alert takes only the fleet (usage: $(synopsis_of config))"
+      fleetconf_alert "$fleet" "$dir" "$json" ;;
     *) usage_error "unknown argument '$sub' (usage: $(synopsis_of config))" ;;
   esac
 }
@@ -4555,7 +4559,7 @@ cmd_resize() {
     echo "  dry run: the line would read $([ -n "$spec" ] && echo "size=$spec" || echo "no size= (the $role role's default)"); nothing written"
     return 0
   fi
-  fleetconf_with_lock "$CONFIG_DIR" size_roster_set "$ROSTER" "$box" "$spec" || die "could not write $box's line in $ROSTER"
+  fleetconf_with_lock "$CONFIG_DIR" size_roster_set "$ROSTER" "$box" "$spec" || die "$(fleetconf_failed $? "could not write $box's line in $ROSTER")"
   echo "  its line now reads $([ -n "$spec" ] && echo "size=$spec" || echo "no size= (the $role role's default)")"
   if [ "$exists" -eq 0 ]; then
     echo "  crew new $box (or crew up) mints it at that size"; return 0
@@ -7545,7 +7549,7 @@ creds_assign() {
       die "$id already feeds ${conflict%% *}, which works ${conflict#* } as $box would — one login on one repository reads the other's claims and pull requests as its own and cannot review them (the rule is per repository: give $box its own gh entry)"
     fi
   done
-  fleetconf_with_lock "$CONFIG_DIR" creds_roster_set "$box" "$merged" || die "could not write $ROSTER"
+  fleetconf_with_lock "$CONFIG_DIR" creds_roster_set "$box" "$merged" || die "$(fleetconf_failed $? "could not write $ROSTER")"
   creds_journal assign "$merged" "box=$box"
   echo "pool: $box assigned $merged"
   if box_exists "$box" && [ "$(box_state "$box")" = running ]; then
@@ -7564,7 +7568,7 @@ creds_unassign() {
   for id in ${current//,/ }; do
     [ -z "$drop" ] || [ "$id" = "$drop" ] || { kept="$kept${kept:+,}$id"; continue; }
   done
-  fleetconf_with_lock "$CONFIG_DIR" creds_roster_set "$box" "$kept" || die "could not write $ROSTER"
+  fleetconf_with_lock "$CONFIG_DIR" creds_roster_set "$box" "$kept" || die "$(fleetconf_failed $? "could not write $ROSTER")"
   creds_journal unassign "${drop:-all}" "box=$box"
   echo "pool: $box ${kept:+now assigned $kept}${kept:-assigned nothing from the pool} — the box keeps the value it holds until it is set again"
 }
@@ -8855,11 +8859,20 @@ box_rm_roster_line() {
   awk -v n="$1" '/^[[:space:]]*(#|$)/ {print; next} $1 == n {next} {print}' "$ROSTER" >"$tmp" || { rm -f "$tmp"; return 1; }
   fleetconf_install "$tmp" "$ROSTER"
 }
+# chair_roster_append ROSTER LINE — LINE at the end of ROSTER, written beside
+# it and renamed over it; run under the fleet's .config.lock (#1015).
+chair_roster_append() {
+  local tmp
+  tmp="$(fleetconf_temp "$1")" || return 1
+  { cat "$1"; [ ! -s "$1" ] || [ "$(tail -c1 "$1" | od -An -c | tr -d ' ')" = '\n' ] || printf '\n'; printf '%s\n' "$2"; } >"$tmp" ||
+    { rm -f "$tmp"; return 1; }
+  fleetconf_install "$tmp" "$1"
+}
 # box_rm_forget BOX — everything crew holds for a member, but its history.
 box_rm_forget() {
   local b="$1" f
   # Under the fleet's .config.lock, onto the roster's resolved path (#1015).
-  fleetconf_with_lock "$CONFIG_DIR" box_rm_roster_line "$b" || { echo "  $b: its roster line could not be removed"; return 1; }
+  fleetconf_with_lock "$CONFIG_DIR" box_rm_roster_line "$b" || { echo "  $b: $(fleetconf_failed $? "its roster line could not be removed")"; return 1; }
   printf '%s roster box-rm actor=cli:%s removed=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "${USER:-?}" "$b" \
     >>"$CONFIG_DIR/.roster-journal.log" 2>/dev/null || echo "  $b: NOTE — the roster journal could not be appended to"
   echo "  $b: its roster line removed"

@@ -37,7 +37,9 @@ def _wait_s():
 def fleet_lock(config_dir):
     """Hold `<config_dir>/.config.lock`, or raise Busy."""
     path = os.path.join(config_dir, ".config.lock")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    # Read-only (flock needs no more), created when missing, and never
+    # inherited by a child the holder runs.
+    fd = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_CLOEXEC, 0o644)
     try:
         deadline = time.monotonic() + _wait_s()
         while True:

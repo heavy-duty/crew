@@ -128,13 +128,19 @@ fleetconf_valid() { fleetconf_safe "$2" && fleetconf_type_valid "$1" "$2"; }
 
 fleetconf_sleep_valid() { local LC_ALL=C; [[ "$1" =~ ^(never|0|[1-9][0-9]{0,3}d|[1-9][0-9]{0,4}h)$ ]]; }
 
-# fleetconf_dest_ok NOTIFIER DEST — the pair a fleet may run: no notifier
-# (off or empty) takes any dest; ntfy a topic; a webhook an https URL on a
-# host the host admin lists in host.conf ALERT_WEBHOOK_HOSTS. Says why not.
+# fleetconf_dest_ok NOTIFIER DEST — the pair a fleet may run: ntfy a topic;
+# a webhook an https URL on a host the host admin lists in host.conf
+# ALERT_WEBHOOK_HOSTS. No notifier (off or empty) takes no destination, or
+# one that either notifier would take — never a URL the list does not name,
+# which a later `unset FLEET_ALERT_NOTIFIER` could switch on. Says why not.
 fleetconf_dest_ok() {
   local n="$1" d="$2" host
   case "$n" in
-    ''|off) return 0 ;;
+    ''|off)
+      [ -n "$d" ] || return 0
+      alert_dest_valid ntfy "$d" && return 0
+      fleetconf_dest_ok webhook "$d" >/dev/null && return 0
+      echo "FLEET_ALERT_DEST must be empty, an ntfy topic, or an https URL on a host in host.conf ALERT_WEBHOOK_HOSTS, even with no notifier"; return 1 ;;
     ntfy) alert_dest_valid ntfy "$d" || { echo "FLEET_ALERT_DEST must be an ntfy topic (letters, digits, _ and -, not starting with -, at most 64) for the ntfy notifier"; return 1; } ;;
     webhook)
       alert_dest_valid webhook "$d" || { echo "FLEET_ALERT_DEST must be an https URL for the webhook notifier"; return 1; }
@@ -175,13 +181,19 @@ fleetconf_line() {
 }
 
 # fleetconf_redact KEY VALUE — VALUE as it may be shown or journalled: a
-# secret-named key's value withheld, and every URL cut to its scheme and host
-# (a webhook's path or a URL's user or query is where its token lives).
+# secret-named key's value withheld, every URL cut to its scheme and host
+# (a webhook's path or a URL's user or query is where its token lives), and
+# an ntfy topic — anyone who knows it can read the alerts — cut to its first
+# three characters.
 fleetconf_redact() {
   local LC_ALL=C
   case "$1" in
     *_TOKEN|*_TOKENS|*_KEY|*_SECRET|*_SECRETS|*PASSWORD*|*_PASS|*_PAT)
       if [ -n "$2" ]; then printf '(redacted)\n'; else printf '\n'; fi; return ;;
+  esac
+  case "$1:$2" in
+    *_ALERT_DEST:*://*) ;;
+    *_ALERT_DEST:?*) printf '%s***\n' "${2:0:3}"; return ;;
   esac
   case "$2" in
     *://*) printf '%s\n' "$2" | sed -E 's#([A-Za-z][A-Za-z0-9+.-]*://)([^/@[:space:]]*@)?([^/?#[:space:]]+)[^[:space:]]*#\1\3/…#g' ;;
@@ -191,12 +203,20 @@ fleetconf_redact() {
 
 # fleetconf_sourced KEY... — NUL-separated, each KEY's value after sourcing
 # FC_FILES (colon-separated) in order, in a clean shell: what the box reads.
+# The fleet's lock fd (FLEETCONF_LOCK_FD, when one is held) is closed for it:
+# a job the file starts in the background must not hold the lock after.
 fleetconf_sourced() {
+  local lfd="${FLEETCONF_LOCK_FD:-}"
   # shellcheck disable=SC2016  # expanded by the clean shell, not this one
-  env -i PATH="$PATH" HOME="${HOME:-/}" FC_FILES="$FC_FILES" bash -c '
+  local script='
     IFS=: read -r -a fs <<<"$FC_FILES"
     for f in "${fs[@]}"; do [ ! -f "$f" ] || source "$f" >/dev/null 2>&1 </dev/null; done
-    for k in "$@"; do printf "%s\0" "${!k-}"; done' fleetconf "$@"
+    for k in "$@"; do printf "%s\0" "${!k-}"; done'
+  if [[ "$lfd" =~ ^[0-9]+$ ]]; then
+    env -i PATH="$PATH" HOME="${HOME:-/}" FC_FILES="$FC_FILES" bash -c "$script" fleetconf "$@" {lfd}>&-
+  else
+    env -i PATH="$PATH" HOME="${HOME:-/}" FC_FILES="$FC_FILES" bash -c "$script" fleetconf "$@"
+  fi
 }
 
 # --- the managed block ----------------------------------------------------------
@@ -211,8 +231,10 @@ fleetconf_split() {
 }
 
 # fleetconf_block_read BLOCK — FC_BLOCK[KEY]=VALUE from the block's lines, in
-# FC_BLOCK_ORDER. rc 2, said, when a line is not one crew writes: the block
-# is crew's, and a hand edit there is moved above the marker by a person.
+# FC_BLOCK_ORDER. rc 2, said, when a line is not one crew writes, or its value
+# is not one its key takes (a quoted `'3600;touch x'` is text here, and would
+# be code once rewritten bare): the block is crew's, and a hand edit there is
+# fixed or moved above the marker by a person.
 declare -gA FC_BLOCK=()
 FC_BLOCK_ORDER=()
 fleetconf_block_read() {
@@ -224,6 +246,10 @@ fleetconf_block_read() {
     if [[ "$line" =~ ^([A-Z][A-Z0-9_]*)=([0-9]*|\"\"|\'[^\']*\')$ ]] && fleetconf_known "${BASH_REMATCH[1]}"; then
       k="${BASH_REMATCH[1]}"; v="${BASH_REMATCH[2]}"
       case "$v" in \"\") v="" ;; \'*) v="${v#\'}"; v="${v%\'}" ;; esac
+      if ! fleetconf_valid "$k" "$v"; then
+        echo "the managed block of fleet.conf was edited by hand (line $n below the marker: $k holds a value it does not take) — fix or remove that line, or move it above '$FLEETCONF_MARK'"
+        return 2
+      fi
       [ -n "${FC_BLOCK[$k]+x}" ] || FC_BLOCK_ORDER+=("$k")
       FC_BLOCK[$k]="$v"
     else
@@ -265,17 +291,30 @@ fleetconf_dir_of() {
 # fleetconf_with_lock DIR CMD… — CMD under the fleet's .config.lock, the one
 # lock every fleet.conf and roster writer takes. rc 75, said, when another
 # writer holds it past CREW_CONFIG_LOCK_WAIT_S (10).
+# The lock file is opened read-only (flock needs no more), created first when
+# it is missing; FLEETCONF_LOCK_FD names the fd for the children that must not
+# inherit it (fleetconf_sourced).
 fleetconf_with_lock() {
-  local dir="$1" fd rc=0; shift
-  exec {fd}>>"$dir/.config.lock" || { echo "crew: cannot open $dir/.config.lock" >&2; return 1; }
+  local dir="$1" fd rc=0 lock="$1/.config.lock" prev="${FLEETCONF_LOCK_FD:-}"; shift
+  [ -e "$lock" ] || : >>"$lock" 2>/dev/null || true
+  exec {fd}<"$lock" || { echo "crew: cannot open $lock" >&2; return 1; }
   if ! flock -w "${CREW_CONFIG_LOCK_WAIT_S:-10}" "$fd"; then
-    exec {fd}>&-
-    echo "crew: another change to this fleet's definition holds $dir/.config.lock — nothing written; try again" >&2
+    exec {fd}<&-
+    echo "crew: another change to this fleet's definition holds $lock — nothing written; try again" >&2
     return 75
   fi
+  FLEETCONF_LOCK_FD="$fd"
   "$@" || rc=$?
-  exec {fd}>&-
+  FLEETCONF_LOCK_FD="$prev"
+  exec {fd}<&-
   return "$rc"
+}
+
+# fleetconf_failed RC MESSAGE — what a writer says when fleetconf_with_lock
+# failed: busy (rc 75, another writer holds the lock) is said as such.
+fleetconf_failed() {
+  if [ "$1" -eq 75 ]; then printf 'busy, try again: another change to this fleet'"'"'s definition holds its lock — nothing written\n'
+  else printf '%s\n' "$2"; fi
 }
 
 # fleetconf_temp TARGET — a new temporary file beside TARGET's resolved path.
@@ -347,7 +386,9 @@ fleetconf_rows() {
     if [ -n "${FC_BLOCK[$k]+x}" ]; then src=console
     elif fleetconf_assigns "$op" "$k"; then src=fleet
     else src=default; fi
-    if [ "$k" = FLEET_ALERT_DEST ]; then why="$(fleetconf_dest_ok "$n" "$d")"; else why=""; fi
+    # Total: an invalid pair marks the row, it never ends the listing.
+    why=""
+    if [ "$k" = FLEET_ALERT_DEST ]; then why="$(fleetconf_dest_ok "$n" "$d")" || true; fi
     printf '%s\0%s\0%s\0%s\0%s\0%s\0%s\0' "$k" "$(fleetconf_group "$k")" "${vals[$i]}" "$src" "${defs[$i]}" \
       "$(fleetconf_valid "$k" "${vals[$i]}" && [ -z "$why" ] && echo 1 || echo 0)" 1
   done
@@ -379,31 +420,43 @@ fleetconf_rows() {
   done
 }
 
+# fleetconf_rows_ok NAME ROSTER — 0 when the array NAME holds whole records,
+# one per schema key and per member: a listing cut short is never written from.
+fleetconf_rows_ok() {
+  local -n fc_rows_ref="$1"
+  local want j got=0
+  want=$(( $(fleetconf_keys | wc -l) + $(fleetconf_members "$2" | wc -l) ))
+  [ $(( ${#fc_rows_ref[@]} % 7 )) -eq 0 ] || return 1
+  for ((j = 0; j < ${#fc_rows_ref[@]}; j += 7)); do [ "${fc_rows_ref[j+6]}" != 1 ] || got=$((got + 1)); done
+  [ "$got" -eq "$want" ]
+}
+
 # fleetconf_show FLEET DIR [KEY] [--json]
 fleetconf_show() {
   local fleet="$1" dir="$2" want="$3" json="$4" k v s ok w g i found=0
   local -a f
   mapfile -d '' -t f < <(fleetconf_rows "$dir/fleet.conf" "$(fleetconf_roster "$dir")")
   if [ "$json" -eq 1 ]; then
-    local -a hints=() shown=()
+    local -a shown=()
     for ((i = 0; i < ${#f[@]}; i += 7)); do
-      if [ "${f[i+6]}" = 1 ]; then hints+=("$(fleetconf_hint "${f[i]}")"); else hints+=(""); fi
       # A writable key is shown redacted too: a webhook's path is its secret.
       if [ "${f[i+6]}" = 1 ]; then f[i+2]="$(fleetconf_redact "${f[i]}" "${f[i+2]}")"; fi
       shown+=("${f[@]:i:7}")
+      if [ "${f[i+6]}" = 1 ]; then shown+=("$(fleetconf_hint "${f[i]}")"); else shown+=(""); fi
     done
-    jq -n --arg fleet "$fleet" --arg file "$dir/fleet.conf" --arg want "$want" \
-      --argjson hints "$(jq -n '$ARGS.positional' --args ${hints[@]+"${hints[@]}"})" '
-      [$ARGS.positional as $a | range(0; $a | length; 7) as $i | $a[$i:$i+7]]
-      | to_entries | map(.value as $r | {key: $r[0], group: $r[1], value: $r[2], source: $r[3],
-          default: $r[4], valid: ($r[5] == "1"), writable: ($r[6] == "1"), hint: $hints[.key]})
+    # The records through stdin, NUL-split: a value like `-x` or `--y` is
+    # never read as one of jq's options (as `--args` would).
+    { [ "${#shown[@]}" -eq 0 ] || printf '%s\0' "${shown[@]}"; } |
+    jq -Rs --arg fleet "$fleet" --arg file "$dir/fleet.conf" --arg want "$want" '
+      [(split("\u0000") | .[:-1]) as $a | range(0; $a | length; 8) as $i | $a[$i:$i+8]]
+      | map(. as $r | {key: $r[0], group: $r[1], value: $r[2], source: $r[3],
+          default: $r[4], valid: ($r[5] == "1"), writable: ($r[6] == "1"), hint: $r[7]})
       | map(select($want == "" or .key == $want))
       | {fleet: $fleet, file: $file,
          keys: map(select(.writable)),
          file_only: map(select(.writable | not)
                         | if .group == "custom" then {key, group, value: null, source, default: null}
-                          else del(.hint, .valid, .writable) end)}' \
-      --args ${shown[@]+"${shown[@]}"}
+                          else del(.hint, .valid, .writable) end)}'
     return 0
   fi
   [ -n "$want" ] || echo "fleet $fleet: $dir/fleet.conf (default = shipped, or the host's for sleep; set here = this fleet's own)"
@@ -524,6 +577,7 @@ fleetconf_apply() {
   local -a rows newrows was=() was_src=() now=() now_src=()
   [ -f "$conf" ] || { echo "config: no $conf" >&2; return 1; }
   mapfile -d '' -t rows < <(fleetconf_rows "$conf" "$roster")
+  fleetconf_rows_ok rows "$roster" || { echo "config: could not read every setting of $conf — nothing written" >&2; return 1; }
   op="$(mktemp)"; blk="$(mktemp)"
   fleetconf_split "$conf" "$op" "$blk"
   if ! why="$(fleetconf_block_read "$blk")"; then rm -f "$op" "$blk"; echo "config: $why — nothing written" >&2; return 2; fi
@@ -537,15 +591,6 @@ fleetconf_apply() {
          if [ "$mode" = set ]; then FC_BLOCK[${ks[$i]}]="${vs[$i]}"; else unset 'FC_BLOCK[${ks[$i]}]'; fi ;;
     esac
   done
-  # The notifier and its destination are one pair: checked as they would read.
-  if [ -n "${req[FLEET_ALERT_NOTIFIER]+x}${req[FLEET_ALERT_DEST]+x}" ]; then
-    n_new="${FC_BLOCK[FLEET_ALERT_NOTIFIER]-}"; d_new="${FC_BLOCK[FLEET_ALERT_DEST]-}"
-    for ((j = 0; j < ${#rows[@]}; j += 7)); do
-      [ "${rows[j]}" != FLEET_ALERT_NOTIFIER ] || [ -n "${FC_BLOCK[FLEET_ALERT_NOTIFIER]+x}" ] || n_new="${rows[j+2]}"
-      [ "${rows[j]}" != FLEET_ALERT_DEST ] || [ -n "${FC_BLOCK[FLEET_ALERT_DEST]+x}" ] || d_new="${rows[j+2]}"
-    done
-    if ! why="$(fleetconf_dest_ok "$n_new" "$d_new")"; then echo "config: $why — nothing written" >&2; return 2; fi
-  fi
   cand="$(fleetconf_temp "$conf")" || { echo "config: cannot write beside $conf" >&2; return 1; }
   fleetconf_candidate "$conf" "$cand"
   if ! why="$(bash -n "$cand" 2>&1)"; then
@@ -558,7 +603,22 @@ fleetconf_apply() {
   # Read back, as the box reads it: every key in the block, and every member's
   # sleep asked for, must be what was written.
   mapfile -d '' -t newrows < <(fleetconf_rows "$cand" "${rcand:-$roster}")
+  if ! fleetconf_rows_ok newrows "${rcand:-$roster}"; then
+    rm -f "$cand" ${rcand:+"$rcand"}; echo "config: could not read every setting back from the new fleet.conf — nothing written" >&2; return 1
+  fi
   local bad=""
+  # The notifier and its destination are one pair, checked as the new file
+  # reads (an unset falls through to the operator's lines or the default).
+  if [ -n "${req[FLEET_ALERT_NOTIFIER]+x}${req[FLEET_ALERT_DEST]+x}" ]; then
+    n_new=""; d_new=""
+    for ((j = 0; j < ${#newrows[@]}; j += 7)); do
+      [ "${newrows[j]}" != FLEET_ALERT_NOTIFIER ] || n_new="${newrows[j+2]}"
+      [ "${newrows[j]}" != FLEET_ALERT_DEST ] || d_new="${newrows[j+2]}"
+    done
+    if ! why="$(fleetconf_dest_ok "$n_new" "$d_new")"; then
+      rm -f "$cand" ${rcand:+"$rcand"}; echo "config: $why — nothing written" >&2; return 2
+    fi
+  fi
   for ((j = 0; j < ${#newrows[@]}; j += 7)); do
     k="${newrows[j]}"
     if [ -n "${FC_BLOCK[$k]+x}" ] && [ "${newrows[j+2]}" != "${FC_BLOCK[$k]}" ]; then
@@ -619,11 +679,11 @@ fleetconf_apply() {
   if [ "$json" -eq 1 ]; then
     local -a flat=()
     for i in "${!ks[@]}"; do flat+=("${ks[$i]}" "${shown_was[$i]}" "${was_src[$i]}" "${shown_now[$i]}" "${now_src[$i]}"); done
-    jq -n --arg fleet "$fleet" --arg file "$conf" --argjson dry "$([ "$dry" -eq 1 ] && echo true || echo false)" '
+    printf '%s\0' "${flat[@]}" |
+    jq -Rs --arg fleet "$fleet" --arg file "$conf" --argjson dry "$([ "$dry" -eq 1 ] && echo true || echo false)" '
       {ok: true, fleet: $fleet, file: $file, dry_run: $dry,
-       changes: [$ARGS.positional as $a | range(0; $a | length; 5) as $i
-                 | {key: $a[$i], before: $a[$i+1], before_source: $a[$i+2], after: $a[$i+3], after_source: $a[$i+4]}]}' \
-      --args "${flat[@]}"
+       changes: [(split("\u0000") | .[:-1]) as $a | range(0; $a | length; 5) as $i
+                 | {key: $a[$i], before: $a[$i+1], before_source: $a[$i+2], after: $a[$i+3], after_source: $a[$i+4]}]}'
     return 0
   fi
   echo "config $fleet:$([ "$dry" -eq 1 ] && echo ' dry run, nothing written')"
@@ -641,7 +701,10 @@ fleetconf_src_word() { case "$1" in default) echo default ;; *) echo 'set here' 
 # fleetconf_alert_argv DIR — NUL-separated, the command a fleet's alerts go
 # to: its raw FLEET_FLOOR_ALERT_CHANNEL (file-only, the operator's) when set,
 # else the wrapper its notifier names; with DIR empty, the HOST's notifier
-# (host.conf HOST_ALERT_NOTIFIER / HOST_ALERT_DEST). rc 1 for none.
+# (host.conf HOST_ALERT_NOTIFIER / HOST_ALERT_DEST). rc 1 for none. A webhook
+# is checked against host.conf ALERT_WEBHOOK_HOSTS here, at every alert, not
+# only when written: a host the admin takes off the list gets nothing more,
+# and the refusal is said on stderr (the caller falls back to the host's).
 fleetconf_alert_argv() {
   local ch="" n d
   local -a v words
@@ -657,7 +720,43 @@ fleetconf_alert_argv() {
     n="$(policy_value HOST_ALERT_NOTIFIER)"; d="$(policy_value HOST_ALERT_DEST)"
   fi
   case "$n" in
-    ntfy|webhook) printf '%s\0' bash "$CREW_ROOT/shared/lib/host/alert-notify.sh" "$n" "$d" ;;
+    ntfy|webhook)
+      if ! fleetconf_dest_ok "$n" "$d" >/dev/null; then
+        echo "alert: $([ -n "$1" ] && echo "the fleet at $1" || echo "the host")'s $n destination $(fleetconf_redact FLEET_ALERT_DEST "$d") is refused now ($(fleetconf_dest_ok "$n" "$d" || true)) — not sent there" >&2
+        return 1
+      fi
+      printf '%s\0' bash "$CREW_ROOT/shared/lib/host/alert-notify.sh" "$n" "$d" ;;
     *) return 1 ;;
+  esac
+}
+
+# fleetconf_alert FLEET DIR [--json] — where FLEET's alerts go now: its own,
+# else the host's (the sentinel's and the floor's one rule). --json carries
+# the command itself, for the floor; the text shows it redacted.
+fleetconf_alert() {
+  local fleet="$1" dir="$2" json="${3:-0}" from=fleet note
+  local -a acmd=()
+  note="$( { fleetconf_alert_argv "$dir" >/dev/null; } 2>&1 || true)"
+  mapfile -d '' -t acmd < <(fleetconf_alert_argv "$dir" 2>/dev/null)
+  if [ "${#acmd[@]}" -eq 0 ]; then
+    from=host
+    mapfile -d '' -t acmd < <(fleetconf_alert_argv "" 2>/dev/null)
+    [ "${#acmd[@]}" -gt 0 ] || from=none
+  fi
+  if [ "$json" -eq 1 ]; then
+    # The argv through stdin, NUL-split: a word like `-a` is never jq's option.
+    { [ "${#acmd[@]}" -eq 0 ] || printf '%s\0' "${acmd[@]}"; } |
+      jq -Rs --arg fleet "$fleet" --arg from "$from" --arg note "$note" \
+        '{fleet: $fleet, from: $from, note: $note, argv: (split("\u0000") | .[:-1])}' 
+    return 0
+  fi
+  [ -z "$note" ] || echo "$note"
+  case "$from" in
+    none) echo "fleet $fleet: alerts go nowhere (set FLEET_ALERT_NOTIFIER/FLEET_ALERT_DEST, or the host's HOST_ALERT_*)" ;;
+    *) if [ "${acmd[1]:-}" = "$CREW_ROOT/shared/lib/host/alert-notify.sh" ]; then
+         echo "fleet $fleet: alerts go to ${acmd[2]} $(fleetconf_redact FLEET_ALERT_DEST "${acmd[3]}") (the $from's)"
+       else
+         echo "fleet $fleet: alerts go to the raw FLEET_FLOOR_ALERT_CHANNEL command ${acmd[0]} … (the $from's)"
+       fi ;;
   esac
 }

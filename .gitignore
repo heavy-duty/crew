@@ -17,3 +17,5 @@ node_modules/
 # on the scope-map and stamps-only guards, and a builder running either by
 # hand. Build artifacts of a check, never committed.
 __pycache__/
+# The fleet definition lock every fleet.conf/roster writer takes (#1015).
+.config.lock
