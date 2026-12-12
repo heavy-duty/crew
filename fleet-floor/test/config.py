@@ -330,6 +330,47 @@ try:
     del os.environ["POLICY_PENDING_HOSTS"]
     st, body = call("POST", "/api/policy", {"set": {"PLANNER_PLAN_HOUR": "07"}}, FLOOR)
     t("policy-with-the-guard-writes", (200, True), (st, "PLANNER_PLAN_HOUR=\"07\"" in host_conf()))
+
+    # The raw alert command is never shown by the route: it may carry a token.
+    conf_text = open(CONF).read()
+    with open(CONF, "w") as f:
+        f.write("FLEET_FLOOR_ALERT_CHANNEL=\"curl -H 'Authorization: Bearer SEKRIT' https://hooks.example/x\"\n" + conf_text)
+    req = urllib.request.Request(base + "/api/config", method="GET")
+    req.add_header("Authorization", "Basic " + H.auth_token)
+    with urllib.request.urlopen(req, timeout=60) as r:
+        raw = r.read().decode()
+    t("route-get-withholds-the-raw-channel", (False, True), ("SEKRIT" in raw, "set: runs curl" in raw))
+    with open(CONF, "w") as f:
+        f.write(conf_text)
+
+    # The CLI runs in its own process group, killed whole on a timeout.
+    from floor import policy as host_policy2
+    stub = os.path.join(TMP, "slow-crew")
+    with open(stub, "w") as f:
+        f.write("sleep 60 & echo $! >>%s; wait\n" % os.path.join(TMP, "slow.pids"))
+    for mod in (fleet_config, host_policy2):
+        real_cli, real_to = mod.CLI, mod.TIMEOUT_S
+        mod.CLI, mod.TIMEOUT_S = stub, 1
+        t0 = time.monotonic()
+        rc, out, err = mod._run(["get"])
+        mod.CLI, mod.TIMEOUT_S = real_cli, real_to
+        t("%s-timeout-is-said" % mod.__name__, (124, True, True),
+          (rc, "did not finish" in err, time.monotonic() - t0 < 15))
+    left = []
+    for line in open(os.path.join(TMP, "slow.pids")).read().split():
+        pid = int(line)
+        for _ in range(30):
+            try:
+                with open("/proc/%d/stat" % pid) as f:
+                    if f.read().split(") ", 1)[1][:1] == "Z":
+                        raise OSError
+            except OSError:
+                break
+            time.sleep(0.1)
+        else:
+            left.append(pid)
+            os.kill(pid, 9)
+    t("timeout-leaves-nothing", [], left)
     srv.shutdown()
 
     # --- the front forwards the guard's headers to a fleet's child --------------

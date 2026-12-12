@@ -85,11 +85,23 @@ printf 'MY_API_TOKEN=sekrit-123\nFLEET_FLOOR_ALERT_CHANNEL="curl -d @- https://u
 capture config get dev --json
 t get-a-custom-key-by-name-only 'null' "$(jq -c '.file_only[] | select(.key == "MY_API_TOKEN") | .value' <<<"$OUT")"
 t get-no-custom-value-anywhere 0 "$(grep -c 'sekrit-123' <<<"$OUT")"
-t get-a-url-cut-to-its-host '"curl -d @- https://hooks.example/…"' "$(jq -c '.file_only[] | select(.key == "FLEET_FLOOR_ALERT_CHANNEL") | .value' <<<"$OUT")"
+t get-the-raw-channel-withheld '"(set: runs curl …; its arguments are not shown)"' "$(jq -c '.file_only[] | select(.key == "FLEET_FLOOR_ALERT_CHANNEL") | .value' <<<"$OUT")"
 t get-no-url-token-anywhere 0 "$(grep -c 'tok-456\|u:pw' <<<"$OUT")"
 capture config get dev
 t get-text-no-custom-value 0 "$(grep -c 'sekrit-123' <<<"$OUT")"
 t get-text-names-own-keys 1 "$(grep -c "^  the operator's own keys (names only):.*MY_API_TOKEN" <<<"$OUT")"
+# The raw alert command may carry a bearer token: never shown, on any path.
+cp "$FLEETS/dev/fleet.conf" "$TMP/dev.bearer"
+printf '%s\n' "FLEET_FLOOR_ALERT_CHANNEL=\"curl -H 'Authorization: Bearer SEKRIT' -d @- https://hooks.example/x\"" >>"$FLEETS/dev/fleet.conf"
+capture config get dev --json
+t bearer-not-in-get-json "0 0" "$RC $(grep -c 'SEKRIT' <<<"$OUT")"
+capture config get dev
+t bearer-not-in-get-text "0 0" "$RC $(grep -c 'SEKRIT' <<<"$OUT")"
+capture config get dev FLEET_FLOOR_ALERT_CHANNEL
+t bearer-not-in-get-the-key "0 0 1" "$RC $(grep -c 'SEKRIT' <<<"$OUT") $(grep -c 'set: runs curl' <<<"$OUT")"
+capture config alert dev
+t bearer-not-in-alert-text "0 0" "$RC $(grep -c 'SEKRIT' <<<"$OUT")"
+cat "$TMP/dev.bearer" >"$FLEETS/dev/fleet.conf"
 cp "$TMP/dev.orig" "$FLEETS/dev/fleet.conf"
 
 # --- set: the schema --------------------------------------------------------------
@@ -383,12 +395,12 @@ capture policy set HOST_ALERT_NOTIFIER=off HOST_ALERT_DEST= ALERT_WEBHOOK_HOSTS=
 # the error path, in the file's invalid value, in --json and in the log.
 LEAK='https://user@hooks.example/x?token=SEKRET#frag'
 capture policy set HOST_ALERT_DEST="$LEAK"
-t policy-error-redacts-user-query-fragment "2 0 1" "$RC $(grep -cE 'SEKRET|user@|frag' <<<"$OUT") $(grep -c 'https://hooks.example/…' <<<"$OUT")"
+t policy-error-redacts-user-query-fragment "2 0 1" "$RC $(grep -cE 'SEKRET|user@|frag' <<<"$OUT") $(grep -c 'https://<redacted>' <<<"$OUT")"
 printf 'HOST_ALERT_DEST="%s"\n' "$LEAK" >>"$CREW_HOST_STATE_DIR/host.conf"
 capture policy
-t policy-show-invalid-redacts-user-query-fragment "0 1" "$(grep -cE 'SEKRET|user@|frag' <<<"$OUT") $(grep -c 'INVALID in the file (https://hooks.example/…)' <<<"$OUT")"
+t policy-show-invalid-redacts-user-query-fragment "0 1" "$(grep -cE 'SEKRET|user@|frag' <<<"$OUT") $(grep -c 'INVALID in the file (https://<redacted>)' <<<"$OUT")"
 capture policy --json
-t policy-json-invalid-redacts-user-query-fragment '0 "https://hooks.example/…"' "$(grep -cE 'SEKRET|user@|frag' <<<"$OUT") $(jq -c '.keys[] | select(.key == "HOST_ALERT_DEST") | .written' <<<"$OUT")"
+t policy-json-invalid-redacts-user-query-fragment '0 "https://<redacted>"' "$(grep -cE 'SEKRET|user@|frag' <<<"$OUT") $(jq -c '.keys[] | select(.key == "HOST_ALERT_DEST") | .written' <<<"$OUT")"
 capture policy set HOST_ALERT_DEST=
 t policy-log-never-saw-it 0 "$(grep -cE 'SEKRET|user@|frag' "$CREW_HOST_STATE_DIR/host-maintenance.log")"
 # The host-only keys, refused when the floor runs the CLI; the host list is
@@ -406,6 +418,21 @@ OUT="$(POLICY_PENDING_HOSTS=evil.example crew policy set HOST_ALERT_DEST=https:/
 t policy-pending-hosts-from-the-env-never-lets-a-set-through 2 "$RC"
 capture policy set HOST_ALERT_DEST=
 
+# Odd URLs are redacted whole: only a plain host name after the scheme is kept.
+t redact-odd-urls "https://<redacted>|https://<redacted>|https://<redacted>|https://<redacted>|https://<redacted>|https://ok.example/…" \
+  "$(lib 'for u in "https://u:p@ss@host/x" "https://h.example\\evil/x" "https://h.ex;x=1/y" "https://h%2Fevil/x" "https://[::1]:80/x" "https://ok.example:8443/p?q=1#f"; do printf "%s|" "$(alert_redact_urls "$u")"; done' | sed 's/|$//')"
+# An error never repeats a value (it may be a pasted secret), nor an
+# argument that is not a plain name.
+for args in "set lf FLEET_HUMAN=Bearer-SEKRIT!" "set lf sleep.alpha=SEKRIT" "set lf Bearer SEKRIT" "unset lf FLEET_HUMAN=SEKRIT" "set lf FLEET_ALERT_DEST=https://u:SEKRIT@evil.example/x"; do
+  read -r -a av <<<"$args"
+  capture config "${av[@]}"
+  t "error-repeats-no-value[$args]" "2 0" "$RC $(grep -c 'SEKRIT' <<<"$OUT")"
+done
+# The built pages carry the guard's header on the Policy save (#1015).
+for page in fleet-floor/index.html fleet-floor/phone/index.html; do
+  t "built-page-policy-sends-the-header[$page]" 1 "$(grep -c 'fetch(apiURL("/api/policy"),{method:"POST",headers:{"Content-Type":"application/json","X-Crew-Floor":"1"}' "$ROOT/$page")"
+done
+
 # --- a fleet.conf that exits, or shadows printf, is said: never empty keys ---------------------
 for bad in 'exit 0' 'printf() { :; }'; do
   cp "$CONF" "$TMP/short.orig"
@@ -421,6 +448,19 @@ for bad in 'exit 0' 'printf() { :; }'; do
 done
 
 # --- turning off an alert whose webhook host was delisted ------------------------------------
+for bad in 'exit 0' 'printf() { :; }'; do
+  cp "$CONF" "$TMP/ashort.orig"
+  { sed "/^$MARK\$/,\$d" "$CONF"; printf '%s\n' "$bad"; sed -n "/^$MARK\$/,\$p" "$CONF"; } >"$TMP/ashort.conf" && cat "$TMP/ashort.conf" >"$CONF"
+  capture policy set HOST_ALERT_NOTIFIER=ntfy HOST_ALERT_DEST=host-topic
+  capture config alert lf --json
+  t "alert-short-read-goes-to-the-hosts[$bad]" '"host" 1' "$(jq -c '.from' <<<"$OUT") $(jq -r '.note' <<<"$OUT" | grep -c 'broken fleet.conf')"
+  capture policy set HOST_ALERT_NOTIFIER=off HOST_ALERT_DEST=
+  cat "$TMP/ashort.orig" >"$CONF"
+done
+capture config set lf FLEET_ALERT_NOTIFIER=webhook FLEET_ALERT_DEST=https://hooks.example/a/b
+capture config unset lf FLEET_ALERT_DEST
+t delisted-off-unset-dest-says-how "2 1" "$RC $(grep -c 'unset FLEET_ALERT_NOTIFIER FLEET_ALERT_DEST together' <<<"$OUT")"
+capture config unset lf FLEET_ALERT_NOTIFIER FLEET_ALERT_DEST
 capture config set lf FLEET_ALERT_NOTIFIER=webhook FLEET_ALERT_DEST=https://hooks.example/a/b
 t delisted-off-set 0 "$RC"
 capture policy set ALERT_WEBHOOK_HOSTS=ntfy.internal.example

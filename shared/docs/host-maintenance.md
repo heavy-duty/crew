@@ -959,7 +959,10 @@ scheme and host. A raw `FLEET_FLOOR_ALERT_CHANNEL` in the file still wins.
 it at every alert, and splits a raw `FLEET_FLOOR_ALERT_CHANNEL` with shell-like
 quoting as it always has (the sentinel splits it on spaces, as before). A URL
 anywhere in `crew config` or `crew policy` output, or in their logs, shows only
-its scheme and host. `ALERT_WEBHOOK_HOSTS` and `HOST_ALERT_*` are set on the
+its scheme and a plain host name (anything odder after the scheme — a user, a
+backslash, a `;`, an escape, an IPv6 literal — shows as `<redacted>`). The raw
+`FLEET_FLOOR_ALERT_CHANNEL` is never shown: `get` says it is set and the
+program it runs. An error never repeats a value. `ALERT_WEBHOOK_HOSTS` and `HOST_ALERT_*` are set on the
 host with `crew policy set`; the floor's Policy page refuses them. The sentinel sends a finding to its fleet's alert, else to the host's
 (`host.conf` `HOST_ALERT_NOTIFIER` / `HOST_ALERT_DEST`), and a finding no fleet
 owns to the host's alone: one fleet's setting never receives another's.

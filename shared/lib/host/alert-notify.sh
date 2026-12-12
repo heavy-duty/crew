@@ -33,9 +33,23 @@ alert_dest_valid() {
 
 # alert_redact_urls TEXT — TEXT with every URL cut to its scheme and host:
 # its user, port, path, query and fragment (where a token lives) dropped.
-# The one redaction crew config and crew policy show and log.
+# Conservative: unless what follows the scheme is a plain host name
+# ([A-Za-z0-9.-], optionally :port) up to the first / ? or #, the whole URL
+# is `<scheme>://<redacted>` (a user, a second @, a backslash, a `;`, a %-escape,
+# an IPv6 literal…). The one redaction crew config and crew policy show and log.
 alert_redact_urls() {
-  printf '%s\n' "$1" | LC_ALL=C sed -E 's#([A-Za-z][A-Za-z0-9+.-]*://)([^/?#@[:space:]]*@)?([^/?#:@[:space:]]+)[^[:space:]]*#\1\3/…#g'
+  printf '%s\n' "$1" | LC_ALL=C awk '{
+    out = ""; s = $0
+    while (match(s, /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^ \t]*/)) {
+      pre = substr(s, 1, RSTART - 1); u = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
+      i = index(u, "://"); sch = substr(u, 1, i + 2); a = substr(u, i + 3)
+      sub(/[\/?#].*/, "", a)
+      if (a ~ /^[A-Za-z0-9.-]+(:[0-9]+)?$/ && length(a) <= 260) { h = a; sub(/:.*/, "", h); r = sch h "/…" }
+      else r = sch "<redacted>"
+      out = out pre r
+    }
+    print out s
+  }'
 }
 
 # alert_dest_host URL — the host part of a webhook URL.

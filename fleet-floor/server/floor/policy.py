@@ -11,8 +11,8 @@ disagree, and the page never writes host.conf itself.
 import json
 import os
 import re
-import subprocess
 
+from floor import ping
 from floor.roster import CONFIG_DIR, CREW_ROOT
 
 CLI = os.environ.get("CREW_FLOOR_CREW_CLI") or os.path.join(CREW_ROOT, "cli", "crew")
@@ -36,16 +36,12 @@ def _env(actor=None):
 
 
 def _run(args, actor=None):
-    try:
-        p = subprocess.run(["bash", CLI, "policy"] + args, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_env(actor),
-                           timeout=TIMEOUT_S, start_new_session=True)
-    except subprocess.TimeoutExpired:
+    # Through ping.run: its own process group, killed whole on a timeout, so
+    # nothing the CLI (or a sourced fleet.conf) started outlives it (#1015).
+    rc, out, err = ping.run(["bash", CLI, "policy"] + args, TIMEOUT_S, env=_env(actor))
+    if rc == 124:
         return 124, "", "crew policy did not finish within %ds" % TIMEOUT_S
-    except OSError as e:
-        return 127, "", "crew policy could not run: %s" % e
-    return (p.returncode, p.stdout.decode("utf-8", "replace"),
-            p.stderr.decode("utf-8", "replace"))
+    return rc, out, err
 
 
 def snapshot():

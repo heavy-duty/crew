@@ -19,8 +19,8 @@ and writes nothing: it answers the before and after values.
 import json
 import os
 import re
-import subprocess
 
+from floor import ping
 from floor.inflight import INFLIGHT, busy_reply
 from floor.roster import CONFIG_DIR, CREW_ROOT
 
@@ -44,16 +44,12 @@ def _env(actor=None):
 
 
 def _run(args, actor=None):
-    try:
-        p = subprocess.run(["bash", CLI, "config"] + args, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_env(actor),
-                           timeout=TIMEOUT_S, start_new_session=True)
-    except subprocess.TimeoutExpired:
+    # Through ping.run: its own process group, killed whole on a timeout, so
+    # nothing the CLI (or a sourced fleet.conf) started outlives it (#1015).
+    rc, out, err = ping.run(["bash", CLI, "config"] + args, TIMEOUT_S, env=_env(actor))
+    if rc == 124:
         return 124, "", "the CLI's config did not finish within %ds" % TIMEOUT_S
-    except OSError as e:
-        return 127, "", "the CLI's config could not run: %s" % e
-    return (p.returncode, p.stdout.decode("utf-8", "replace"),
-            p.stderr.decode("utf-8", "replace"))
+    return rc, out, err
 
 
 def _said(rc, out, err):

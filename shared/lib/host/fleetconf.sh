@@ -201,6 +201,21 @@ fleetconf_redact() {
   esac
 }
 
+# fleetconf_withheld KEY VALUE — a file-only VALUE as get shows it. The raw
+# alert command is never shown (its arguments may carry a bearer token): only
+# that it is set, and the program it runs when that is a plain name.
+fleetconf_withheld() {
+  local LC_ALL=C w
+  if [ "$1" = FLEET_FLOOR_ALERT_CHANNEL ]; then
+    [ -n "$2" ] || { printf '\n'; return; }
+    read -r w _ <<<"$2"
+    if [[ "$w" =~ ^[A-Za-z0-9._/-]{1,64}$ ]]; then printf '(set: runs %s …; its arguments are not shown)\n' "${w##*/}"
+    else printf '(set; not shown)\n'; fi
+    return
+  fi
+  fleetconf_redact "$1" "$2"
+}
+
 # fleetconf_sourced KEY... — NUL-separated, each KEY's value after sourcing
 # FC_FILES (colon-separated) in order, in a clean shell: what the box reads.
 # The fleet's lock fd (FLEETCONF_LOCK_FD, when one is held) is closed for it:
@@ -417,9 +432,9 @@ fleetconf_rows() {
   for ((i = nk; i < ${#every[@]}; i++)); do
     k="${every[$i]}"
     if fleetconf_file_only "$k"; then
-      printf '%s\0%s\0%s\0%s\0%s\0%s\0%s\0' "$k" file-only "$(fleetconf_redact "$k" "${vals[$i]}")" \
+      printf '%s\0%s\0%s\0%s\0%s\0%s\0%s\0' "$k" file-only "$(fleetconf_withheld "$k" "${vals[$i]}")" \
         "$(grep -Eq "^[[:space:]]*((export|readonly)[[:space:]]+)?$k=" "$conf" && echo fleet || echo default)" \
-        "$(fleetconf_redact "$k" "${defs[$i]}")" 1 0
+        "$(fleetconf_withheld "$k" "${defs[$i]}")" 1 0
     else
       printf '%s\0%s\0%s\0%s\0%s\0%s\0%s\0' "$k" custom "" fleet "" 1 0
     fi
@@ -527,6 +542,14 @@ fleetconf_roster_sleep() {
     { print }' "$1"
 }
 
+# fleetconf_named TEXT — a key or argument as an error may repeat it: only
+# when it is a plain name; anything else (it may be a pasted secret) is not
+# echoed at all.
+fleetconf_named() {
+  local LC_ALL=C
+  if [[ "$1" =~ ^[A-Za-z0-9._-]{1,80}$ ]]; then printf "'%s'\n" "$1"; else printf '(an argument that is not a name; not repeated here)\n'; fi
+}
+
 # fleetconf_change FLEET DIR MODE DRY JSON ARGS… — MODE set (KEY=VALUE…) or
 # unset (KEY…). Every argument is checked before anything is written; the new
 # file must parse and read back as written; a dry run does all of that and
@@ -541,34 +564,34 @@ fleetconf_change() {
   members=" $(fleetconf_members "$roster" | tr '\n' ' ')"
   for arg in "$@"; do
     if [ "$mode" = set ]; then
-      case "$arg" in *=*) ;; *) echo "config: '$arg' is not KEY=VALUE" >&2; return 2 ;; esac
+      case "$arg" in *=*) ;; *) echo "config: $(fleetconf_named "$arg") is not KEY=VALUE" >&2; return 2 ;; esac
       k="${arg%%=*}"; v="${arg#*=}"
     else
       k="$arg"; v=""
-      case "$k" in *=*) echo "config: unset takes KEY, not KEY=VALUE ('$arg')" >&2; return 2 ;; esac
+      case "$k" in *=*) echo "config: unset takes KEY, not KEY=VALUE ($(fleetconf_named "${k%%=*}")=…)" >&2; return 2 ;; esac
     fi
-    case "$seen" in *" $k "*) echo "config: $k is named twice" >&2; return 2 ;; esac
+    case "$seen" in *" $k "*) echo "config: $(fleetconf_named "$k") is named twice" >&2; return 2 ;; esac
     seen="$seen$k "
     case "$k" in
       "$FLEETCONF_SLEEP_PREFIX"*)
         box="${k#"$FLEETCONF_SLEEP_PREFIX"}"
         if ! [[ "$box" =~ ^[a-z][a-z0-9-]{0,62}$ && "$members" == *" $box "* ]]; then
-          echo "config: $k: '$box' is not a member of fleet $fleet (its roster: $roster)" >&2; return 2
+          echo "config: $(fleetconf_named "$k") is not a member of fleet $fleet (its roster: $roster)" >&2; return 2
         fi
         if [ "$mode" = set ] && ! { fleetconf_safe "$v" && fleetconf_sleep_valid "$v"; }; then
-          echo "config: $k: '$(printf '%s' "$v" | tr -c '[:print:]' '?' | cut -c1-80)' is not a value it takes ($(fleetconf_hint "$k"))" >&2; return 2
+          echo "config: $k: not a value it takes ($(fleetconf_hint "$k")); the value is not repeated here" >&2; return 2
         fi ;;
       *)
         if ! fleetconf_known "$k"; then
           if fleetconf_file_only "$k"; then
             echo "config: $k is file-only (#1015): it is shown, never written from the console — edit $dir/fleet.conf by hand" >&2
           else
-            echo "config: unknown key '$(printf '%s' "$k" | tr -c '[:print:]' '?' | cut -c1-80)' (writable: $(fleetconf_keys | paste -sd' ' -) and ${FLEETCONF_SLEEP_PREFIX}<member>)" >&2
+            echo "config: unknown key $(fleetconf_named "$k") (writable: $(fleetconf_keys | paste -sd' ' -) and ${FLEETCONF_SLEEP_PREFIX}<member>)" >&2
           fi
           return 2
         fi
         if [ "$mode" = set ] && ! fleetconf_valid "$k" "$v"; then
-          echo "config: $k: '$(printf '%s' "$v" | tr -c '[:print:]' '?' | cut -c1-80)' is not a value it takes ($(fleetconf_hint "$k"))" >&2; return 2
+          echo "config: $k: not a value it takes ($(fleetconf_hint "$k")); the value is not repeated here" >&2; return 2
         fi ;;
     esac
     ks+=("$k"); vs+=("$v"); req[$k]=1
@@ -624,6 +647,7 @@ fleetconf_apply() {
       [ "${newrows[j]}" != FLEET_ALERT_DEST ] || d_new="${newrows[j+2]}"
     done
     if ! why="$(fleetconf_dest_ok "$n_new" "$d_new")"; then
+      case "$why" in *together*) ;; *) why="$why — to turn the alert off, unset FLEET_ALERT_NOTIFIER FLEET_ALERT_DEST together" ;; esac
       rm -f "$cand" ${rcand:+"$rcand"}; echo "config: $why — nothing written" >&2; return 2
     fi
   fi
@@ -718,7 +742,11 @@ fleetconf_alert_argv() {
   local -a v words
   if [ -n "$1" ]; then
     mapfile -d '' -t v < <(FC_FILES="$1/fleet.conf" fleetconf_sourced FLEET_FLOOR_ALERT_CHANNEL FLEET_ALERT_NOTIFIER FLEET_ALERT_DEST)
-    ch="${v[0]:-}"; n="${v[1]:-}"; d="${v[2]:-}"
+    if [ "${#v[@]}" -ne 3 ]; then
+      echo "alert: the fleet at $1 has a broken fleet.conf (it does not read back: it exits, or redefines a shell builtin) — its alerts go to the host's" >&2
+      return 1
+    fi
+    ch="${v[0]}"; n="${v[1]}"; d="${v[2]}"
     if [ -n "$ch" ]; then
       read -r -a words <<<"$ch"
       [ "${#words[@]}" -gt 0 ] || return 1

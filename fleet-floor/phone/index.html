@@ -3343,7 +3343,7 @@ document.getElementById("stage").addEventListener("submit",function(e){
   var note=document.getElementById("pol-note"),btn=document.getElementById("pol-save");
   if(!n){note.textContent="Nothing changed.";return;}
   btn.disabled=true;note.textContent="Saving "+Object.keys(set).join(", ")+"…";
-  fetch(apiURL("/api/policy"),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({set:set})})
+  fetch(apiURL("/api/policy"),{method:"POST",headers:{"Content-Type":"application/json","X-Crew-Floor":"1"},body:JSON.stringify({set:set})})
     .then(function(r){return r.json().catch(function(){return {ok:false,error:"HTTP "+r.status};});})
     .then(function(r){btn.disabled=false;
       if(!r.ok){note.textContent="Refused: "+(r.error||"no reason given");return;}
