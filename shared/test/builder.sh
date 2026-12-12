@@ -20,6 +20,10 @@ source "$SHARED/lib/duty-builder.sh"
 source "$SHARED/lib/duty-attention.sh"
 # shellcheck source=shared/lib/duty-review.sh
 source "$SHARED/lib/duty-review.sh"
+# #981: the positive CI signal (ready-ci.sh) is pinned by its own tests below
+# and in review.sh. Every other fixture in this file drives a head on which CI
+# has already run, so the signal reads `fresh` unless a test says otherwise.
+ready_ci_signal() { READY_CI_WORD="${READY_CI_FIXTURE:-fresh}"; }
 ATT_MOD="$SHARED/lib/duty-attention.sh"
 mkdir -p "$TMP/prompts"
 
@@ -522,13 +526,23 @@ t engine-bots-reviewing-best-effort best-effort "$r1"
 if grep -q '^MARK_ANSWERED=' "$SHARED/conf/fleet.defaults.conf" \
   && grep -q 'wire_answered' "$SHARED/lib/common/conf.sh"; then r1=wire; else r1=UNPROTECTED; fi
 t mark-answered-is-wire-protocol wire "$r1"
-# The session posts the signal and no longer requests; the argued-exception and
-# the resume re-signal survive.
+# The session posts the signal and no longer requests; the resume re-signal
+# survives. The by-hand request on a red head does not (#981): see below.
 if grep -q 'MARK_ANSWERED' "$SHARED/prompts/fragment-round-rules.txt" \
   && grep -qi 'YOU DO NOT REQUEST' "$SHARED/prompts/fragment-round-rules.txt"; then r1=signals; else r1=STILL-REQUESTS; fi
 t round-rules-session-signals signals "$r1"
-if grep -qi 'argued exception' "$SHARED/prompts/fragment-round-rules.txt"; then r1=kept; else r1=LOST; fi
-t round-rules-argued-exception-kept kept "$r1"
+# #981 retired the green-head exception: a red head holds every request, the
+# engine's and the reviewer's, so a by-hand request is a dead end. A red that
+# is outside the PR is escalated to a person instead — in the round rules and
+# in ci-red, which must not tell the builder to proceed on a red head either.
+RR981X="$(PROMPTS_DIR="$SHARED/prompts" render_prompt fragment-round-rules.txt TRIAGE=t BENCH=b MARK_ADDRESSING=a MARK_ANSWERED=m ROUND_CAP=-)"
+CR981X="$(PROMPTS_DIR="$SHARED/prompts" render_prompt ci-red.txt NUM=7 REPO=o/r)"
+t p981-no-by-hand-request "0 0" "$(grep -ciE 'BY HAND|argued exception' <<<"$RR981X") $(grep -ciE 'by-hand|argued exception|proceed with the round on a red head, because' <<<"$CR981X")"
+t p981-red-outside-the-pr-escalates "1 1" "$(grep -c 'ESCALATE TO A PERSON' <<<"$RR981X") $(grep -c 'ESCALATE TO A PERSON' <<<"$CR981X")"
+t p981-any-red-holds 1 "$(grep -c 'ANY red check holds; crew has no notion of an optional or third-party check' <<<"$RR981X")"
+# ci-red is rendered without TRIAGE (duty-builder.sh's ci-red call): the
+# escalation must not lean on that slot.
+t p981-ci-red-escalation-needs-no-triage-slot 0 "$(grep -c '{{TRIAGE}}' "$SHARED/prompts/ci-red.txt")"
 if grep -qi 'round-answered signal' "$SHARED/prompts/resume.txt"; then r1=resignals; else r1=MISSING; fi
 t resume-re-signals-after-death resignals "$r1"
 
@@ -554,10 +568,18 @@ t p981-build-opens-draft 1 "$(grep -c 'gh pr create --draft' "$SHARED/prompts/bu
 t p981-build-never-pushes-after-the-flip 1 "$(grep -c 'never push to it; to change it, return it to draft first' "$SHARED/prompts/build.txt")"
 # shellcheck disable=SC2016  # a literal backtick, not an expansion
 t p981-ci-red-undo-before-fix 1 "$(PROMPTS_DIR="$SHARED/prompts" render_prompt ci-red.txt NUM=7 REPO=o/r | grep -c 'gh pr ready 7 -R o/r --undo` FIRST, then push')"
-t p981-ci-red-drafted-infra-marks-ready 1 "$(grep -c 'is marking it ready again with no code change' "$SHARED/prompts/ci-red.txt")"
+# The ci-red lane sees only ready PRs, so a branch for an already-drafted one
+# could never fire: it is gone.
+t p981-ci-red-has-no-drafted-branch 0 "$(grep -c 'ALREADY a draft' "$SHARED/prompts/ci-red.txt")"
+# The pre-push check is not wired yet: the prompt must not say it is (#981).
+t p981-round-rules-push-check-not-claimed-live 1 "$(grep -c 'once it is wired in; until then nothing stops the push but you' <<<"$RR981")"
 t p981-rebase-undo-first 1 "$(PROMPTS_DIR="$SHARED/prompts" render_prompt rebase.txt NUM=7 REPO=o/r | grep -c 'gh pr ready 7 -R o/r --undo')"
 t p981-resume-stranded-undo-first 1 "$(grep -c 'a ready PR is never pushed to (#981): FIRST return it to draft' "$SHARED/prompts/resume.txt")"
-t p981-resume-red-draft 1 "$(grep -c "A draft whose head check is RED was returned to draft" "$SHARED/prompts/resume.txt")"
+# A red draft is work in progress, not a ci-red case, and the resume prompt
+# must not order a comment the POST NOTHING AT ALL rule forbids.
+t p981-resume-red-draft-is-wip 1 "$(grep -c 'A draft with a RED check at its head is ordinary work in progress (#981)' "$SHARED/prompts/resume.txt")"
+t p981-resume-red-draft-posts-nothing-by-default 1 "$(grep -c 'otherwise the POST NOTHING AT ALL rule below governs' "$SHARED/prompts/resume.txt")"
+t p981-resume-no-classify-every-red-draft 0 "$(grep -c 'was returned to draft for that red check' "$SHARED/prompts/resume.txt")"
 
 # End-to-end of the covered transition: a PR flipped ready with the signal
 # already at its head → the engine requests (die-after-ready is safe). The
@@ -1657,6 +1679,7 @@ nm_request() {  # nm_request <payload> <call-log> -> how many API calls it made
       source "$1/lib/common.sh"
       # shellcheck disable=SC1090
       source "$1/lib/duty-builder.sh"
+      ready_ci_signal() { READY_CI_WORD=fresh; }  # CI has run here (#981)
       _request_panel o/r 311 "$2" "$3" green "$4"' \
     nm_request "$SHARED" "$nm_pr" "$PANEL" "$H" >/dev/null 2>&1
   awk 'NF' "$nm_log" | wc -l | tr -d ' '
@@ -4494,9 +4517,11 @@ else
   r1=SILENT
 fi
 t round-rules-state-green-head stated "$r1"
-# ...including the exception, or the rule becomes one agents route around
-# silently instead of arguing with in the open.
-if grep -q 'argued exception' "$SHARED/prompts/fragment-round-rules.txt"; then r1=stated; else r1=SILENT; fi
+# ...including what a red outside the PR becomes, or the rule becomes one
+# agents route around silently: since #981 an escalation to a person, never a
+# by-hand request.
+if grep -q 'Silence about a red check is the thing prohibited' "$SHARED/prompts/fragment-round-rules.txt" \
+  && grep -q 'ESCALATE TO A PERSON' "$SHARED/prompts/fragment-round-rules.txt"; then r1=stated; else r1=SILENT; fi
 t round-rules-state-exception stated "$r1"
 
 # --- #139: a closed fix round returns to draft ------------------------------
@@ -4629,10 +4654,12 @@ t redraft-panel-fallback-contract fallback-owned "$r1"
 
 # The engine owns only the ready -> draft edge. Ready-for-review remains the
 # builder's judgement, and draft exclusion is shared by request and handoff.
-# `gh pr ready --undo` is the ready -> draft edge, named in ready-push-check.sh's
-# refusal (#981); only a mark-READY is the engine overstepping.
+# One exemption, by file and by form: ready-push-check.sh NAMES the ready ->
+# draft edge (`gh pr ready … --undo`) in its refusal, for the builder to run
+# (#981). Any other mention anywhere, an --undo elsewhere included, fails.
 ready_marks="$(grep -Rn 'markPullRequestReadyForReview\|gh pr ready' \
-  "$SHARED/lib" "$SHARED/bin" "$ROOT/cli" | grep -v -- '--undo')"
+  "$SHARED/lib" "$SHARED/bin" "$ROOT/cli" \
+  | grep -Ev '^[^:]*/shared/bin/ready-push-check\.sh:[0-9]+:.*gh pr ready[^|;&]*--undo')"
 if ! grep -q 'convertPullRequestToDraft' "$SHARED/lib/duty-review.sh" \
   && grep -q 'convertPullRequestToDraft' "$SHARED/lib/duty-builder.sh" \
   && [ -z "$ready_marks" ]; then
@@ -4819,7 +4846,8 @@ d533_tick() (
     fi
     if [ "$1 $2" = "pr view" ]; then  # a ready head with green CI (#981)
       jq -cn --arg h "$D533_HEAD" --argjson n "$D533_NUM" \
-        '{number:$n,isDraft:false,reviewRequests:[],updatedAt:"T",headRefOid:$h,statusCheckRollup:[]}'
+        '{number:$n,isDraft:false,reviewRequests:[],updatedAt:"T",headRefOid:$h,
+          statusCheckRollup:[{__typename:"CheckRun",name:"ci",workflowName:"ci",status:"COMPLETED",conclusion:"SUCCESS",startedAt:"2026-08-30T06:40:00Z"}]}'
       return 0
     fi
     return 3
@@ -6292,7 +6320,11 @@ rc_request() (  # payload [at_cap]
   log() { :; }
   warn() { :; }
   gh() {
-    local rc_arg
+    local rc_arg rc_first
+    if [ -n "${RC_GH_FIRST:-}" ]; then  # a caller's reads ahead of this stub (#981)
+      "$RC_GH_FIRST" "$@"; rc_first=$?
+      [ "$rc_first" -eq 99 ] || return "$rc_first"
+    fi
     if [ "$1" = api ] && [[ "$2" == repos/*/requested_reviewers ]]; then
       for rc_arg in "$@"; do
         case "$rc_arg" in
@@ -6308,9 +6340,9 @@ rc_request() (  # payload [at_cap]
     return 3
   }
   if [ "$#" -ge 2 ]; then
-    _request_panel owner/repo 7 "$1" '["rev-a","rev-b"]' green "$AR_H" "$2"
+    _request_panel owner/repo 7 "$1" '["rev-a","rev-b"]' "${RC_CHECK:-green}" "$AR_H" "$2"
   else
-    _request_panel owner/repo 7 "$1" '["rev-a","rev-b"]' green "$AR_H"
+    _request_panel owner/repo 7 "$1" '["rev-a","rev-b"]' "${RC_CHECK:-green}" "$AR_H"
   fi
   paste -sd, "$RC_LOG"
 )
@@ -6328,6 +6360,49 @@ t roundcap-below-cap-requests-as-today 'request:rev-a,label' \
 # which is what makes the argument's default the safe one.
 t roundcap-omitted-census-answer-is-todays-behaviour 'request:rev-a,label' \
   "$(rc_request "$RC_SIGNALLED")"
+
+# --- #981: the panel is requested only once CI has RUN and PASSED on the ready
+# head. Every fixture above drives a head whose CI already ran (the stub at the
+# top of this file); these drive the gate's two halves together: the rollup's
+# grade (check_state) and ready-ci.jq's positive signal (READY_CI_WORD).
+rc981() { # ready-ci-word check-state -> what _request_panel did
+  READY_CI_FIXTURE="$1" RC_CHECK="$2" rc_request "$RC_SIGNALLED"
+}
+t p981-request-on-fresh-green 'request:rev-a,label' "$(rc981 fresh green)"
+t p981-no-request-before-ci-runs '' "$(rc981 awaiting green)"
+t p981-no-request-while-ci-runs '' "$(rc981 inflight green)"
+t p981-no-request-on-fresh-but-ungraded '' "$(rc981 fresh none)"
+t p981-no-request-when-the-signal-is-unknown '' "$(rc981 unknown green)"
+t p981-request-when-the-repo-has-no-pr-ci 'request:rev-a,label' "$(rc981 none none)"
+t p981-request-after-the-grace 'request:rev-a,label' "$(rc981 expired green)"
+t p981-red-still-holds '' "$(rc981 fresh red)"
+# ...and through the real signal, not the stub: a just-readied head whose
+# rollup reads green off the draft run's SKIPPED jobs is held; once CI has run
+# there it is requested.
+# shellcheck disable=SC2317  # the stub is reached only through the library
+rc981_real() ( # ci-suite-created-at -> what _request_panel did
+  unset -f ready_ci_signal
+  # shellcheck source=shared/lib/ready-ci.sh
+  source "$SHARED/lib/ready-ci.sh"
+  # shellcheck disable=SC2034  # read by ready-ci.sh
+  RC981_AT="$1" READY_CI_NOW="$(date -u -d 2026-12-01T10:05:00Z +%s)"
+  gh_rc() { # the gate's reads, ahead of rc_request's own stub
+    case "$1 $2" in
+      "api repos/owner/repo/actions/workflows"*) printf '.github/workflows/ci.yml\n' ;;
+      "api repos/owner/repo/contents/"*) printf 'on: pull_request\n' | base64 -w0 ;;
+      "api graphql")
+        jq -cn --arg h "$AR_H" --arg at "$RC981_AT" '{data:{repository:{pullRequest:{
+          timelineItems:{nodes:[{createdAt:"2026-12-01T10:00:00Z"}]},
+          commits:{nodes:[{commit:{oid:$h, committedDate:"2026-12-01T09:00:00Z",
+            checkSuites:{nodes:[{status:"COMPLETED",createdAt:$at,checkRuns:{totalCount:2},workflowRun:{workflow:{name:"ci"}}}]},
+            status:null}}]}}}}}' ;;
+      *) return 99 ;;
+    esac
+  }
+  RC_GH_FIRST=gh_rc rc_request "$RC_SIGNALLED"
+)
+t p981-real-signal-holds-a-just-readied-head '' "$(rc981_real 2026-12-01T09:01:00Z)"
+t p981-real-signal-requests-once-ci-ran 'request:rev-a,label' "$(rc981_real 2026-12-01T10:00:05Z)"
 
 # --- the whole control-flow outcome, not the predicate alone ----------------
 # Asked for by @codex-bot-andresmgsl on PR #566 round 1, and it is the right

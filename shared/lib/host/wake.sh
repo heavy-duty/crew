@@ -24,7 +24,7 @@ wake_store() { store_py "$@"; }
 # and 1 when any read failed (an unreadable board is "no change": the next
 # tick reads again, and nothing starts on a guess).
 #   I <num> <updatedAt> <labels,csv|-> <assignees,csv|->
-#   P <num> <updatedAt> <author> <draft 0|1> <requested,csv|-> <conflict|ok|unknown> <red|ok> <labels,csv|-> <closes|->
+#   P <num> <updatedAt> <author> <draft 0|1> <requested,csv|-> <conflict|ok|unknown> <red|pending|ok> <labels,csv|-> <closes|->
 # The PR's own labels and the first issue its body closes ride last (#936):
 # the scheduler reads a PR's priority off them at no extra call.
 # A PR's merge state and whether its checks are red ride its row (#763
@@ -32,7 +32,13 @@ wake_store() { store_py "$@"; }
 # changes no `updatedAt`, so without them the board would not move for the
 # builder. The checks are red or not — pending and green are the same answer
 # for the builder, and a board moving on every check that completes woke
-# triage's coarse reason for nothing (#763 round 7). `unknown` is GitHub
+# triage's coarse reason for nothing (#763 round 7). The one exception is
+# `pending`, read only on a ready PR that is waiting on a review request
+# (#981): the reviewer's box holds a request until CI at the head has run and
+# passed, and CI finishing changes no `updatedAt`, so without it a reviewer
+# set aside while the head was pending would never be woken for the green
+# head. It moves the board once per CI run on such a PR, not per check.
+# `unknown` is GitHub
 # still computing; the host tick reads it as the PR's last known state
 # (cli/crew tick_merge_settle), so a recompute after main moves flaps nothing.
 #   D <num> <updatedAt>
@@ -48,7 +54,7 @@ wake_board_rows() {
     || { wake_read_failed issues "$err"; return 1; }
   prs="$(wake_gh pr list -R "$repo" --state open --limit 100 \
     --json number,updatedAt,author,isDraft,reviewRequests,mergeable,statusCheckRollup,labels,body \
-    --jq '.[] | "P \(.number) \(.updatedAt) \(.author.login // "-") \(if .isDraft then 1 else 0 end) \(([.reviewRequests[]?.login // .reviewRequests[]?.name // empty] | join(",")) | if . == "" then "-" else . end) \(if .mergeable == "CONFLICTING" then "conflict" elif .mergeable == "MERGEABLE" then "ok" else "unknown" end) \([.statusCheckRollup[]? | ((.conclusion // .state // "") | ascii_upcase)] as $c | if any($c[]; . == "FAILURE" or . == "ERROR" or . == "CANCELLED" or . == "TIMED_OUT" or . == "ACTION_REQUIRED" or . == "STARTUP_FAILURE") then "red" else "ok" end) \(([.labels[]?.name] | join(",")) | if . == "" then "-" else . end) \((.body // "") | (first(capture("(?i)\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#(?<n>[0-9]+)")) | .n) // "-")"' 2>"$err")" \
+    --jq '.[] | "P \(.number) \(.updatedAt) \(.author.login // "-") \(if .isDraft then 1 else 0 end) \(([.reviewRequests[]?.login // .reviewRequests[]?.name // empty] | join(",")) | if . == "" then "-" else . end) \(if .mergeable == "CONFLICTING" then "conflict" elif .mergeable == "MERGEABLE" then "ok" else "unknown" end) \([.statusCheckRollup[]? | ((.conclusion // .state // "") | ascii_upcase)] as $c | if any($c[]; . == "FAILURE" or . == "ERROR" or . == "CANCELLED" or . == "TIMED_OUT" or . == "ACTION_REQUIRED" or . == "STARTUP_FAILURE") then "red" elif (.isDraft | not) and ((.reviewRequests // []) | length) > 0 and any(.statusCheckRollup[]?; (.workflowName // "") != "housekeeping" and ((((.conclusion // "") == "") and (((.status // "COMPLETED") | ascii_upcase) != "COMPLETED")) or ((.state // "" | ascii_upcase) == "PENDING" or (.state // "" | ascii_upcase) == "EXPECTED"))) then "pending" else "ok" end) \(([.labels[]?.name] | join(",")) | if . == "" then "-" else . end) \((.body // "") | (first(capture("(?i)\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#(?<n>[0-9]+)")) | .n) // "-")"' 2>"$err")" \
     || { wake_read_failed "pull requests" "$err"; return 1; }
   discs="$(wake_gh api graphql -f owner="$owner" -f name="$name" -f query='
     query($owner:String!,$name:String!){ repository(owner:$owner,name:$name){
@@ -140,7 +146,9 @@ wake_reasons() {
 # beside its timestamp, as one token: the host's `passed` set-aside
 # (cli/crew tick_passed) holds a reason only while this is unchanged (#763
 # round 6). A `pr#` rests on the PR's merge state and checks — a rebase owed
-# or a red head is new work at the same `updatedAt`. A `ready#` rests on the
+# or a red head is new work at the same `updatedAt` (pending reads as ok
+# there: it is the reviewer's wait, not the builder's). A `review#` rests on
+# the head's checks (#981). A `ready#` rests on the
 # member's own open PRs on that board: the builder passes on a ready issue
 # because a PR holds its slot, and that PR merging or closing frees it. Every
 # other reason rests on nothing more: `-`.
@@ -148,7 +156,10 @@ wake_reason_ctx() {
   local login="$1" rows="$2" reason="$3" kind item num
   kind="${reason%%#*}"; item="${reason#*#}"; num="${item##*#}"
   case "$kind" in
-    pr) awk -v n="$num" '$1 == "P" && $2 == n { print ($7 == "" ? "-" : $7) "/" ($8 == "" ? "-" : $8); f = 1 } END { if (!f) print "-" }' <<<"$rows" ;;
+    pr) awk -v n="$num" '$1 == "P" && $2 == n { print ($7 == "" ? "-" : $7) "/" ($8 == "" ? "-" : ($8 == "pending" ? "ok" : $8)); f = 1 } END { if (!f) print "-" }' <<<"$rows" ;;
+    # A review request rests on the head's CI (#981): held while pending or
+    # red, so a grade change is a new reason, never one already passed.
+    review) awk -v n="$num" '$1 == "P" && $2 == n { print ($8 == "" ? "-" : $8); f = 1 } END { if (!f) print "-" }' <<<"$rows" ;;
     ready) awk -v me="$login" '$1 == "P" && me != "" && $4 == me { printf "%s%s", (n++ ? "," : ""), $2 } END { print (n ? "" : "-") }' <<<"$rows" ;;
     *) echo - ;;
   esac

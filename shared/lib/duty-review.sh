@@ -35,6 +35,12 @@
 # shellcheck disable=SC2016  # single-quoted GraphQL/jq programs with $vars are intended
 
 REVIEW_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=shared/lib/ready-ci.sh
+source "$REVIEW_LIB_DIR/ready-ci.sh"
+# The `gh pr view` object the pickup gate graded, per `repo#num`, for this
+# tick: the check evidence handed to the session is rendered from it rather
+# than from a second read.
+declare -gA REVIEW_SNAPSHOTS=()
 
 # reclaim_detached_review_worktrees — remove throwaway worktrees left by a
 # review session that ended before its own cleanup. This runs before any
@@ -654,7 +660,8 @@ _review_check_evidence_from_payload() {
 
 _review_check_evidence() {
   local repo="$1" num="$2" snapshot current_head
-  if ! snapshot="$(gh pr view "$num" -R "$repo" \
+  snapshot="${REVIEW_SNAPSHOTS["$repo#$num"]:-}"
+  if [ -z "$snapshot" ] && ! snapshot="$(gh pr view "$num" -R "$repo" \
     --json number,isDraft,reviewRequests,updatedAt,headRefOid,statusCheckRollup 2>/dev/null)"; then
     printf -- '- %s#%s: check evidence unavailable; verify it independently.\n' "$repo" "$num"
     return 0
@@ -671,34 +678,53 @@ _review_check_evidence_list() {
 }
 
 # _review_pickup_state REPO NUM HEAD — may a review start on this PR now
-# (#981)? A review is spent only on a READY head whose CI is green: the builder
-# marks a PR ready to submit it, CI runs on that ready head, and the panel reads
-# what CI passed. Prints one word:
-#   green|none  pick it up (no checks configured reads as green, as the
-#               builder's request gate reads it, head-checks.jq)
+# (#981)? A review is spent only on a READY head on which CI has run since it
+# was submitted and passed: the builder marks a PR ready to submit it, CI runs
+# on that ready head, and the panel reads what CI passed. Sets
+# REVIEW_PICKUP_STATE to one word (a global: this logs, and the log is
+# stdout), and REVIEW_PICKUP_SNAPSHOT to the `gh pr view` object it graded,
+# which the check evidence handed to the session reuses:
+#   green|none  pick it up — `none` only when the repository has no PR CI,
+#               or none ran within the grace (ready-ci.sh logs that)
 #   draft       the PR went back to draft since the pulls page was read
-#   red|pending the ready head's CI failed or has not finished
+#   awaiting    no CI has run on the head since it was submitted, yet
+#   red|pending CI at the head failed, or has not finished
 #   moved       the head checked is not the head this tick would review
-#   unknown     the lookup failed
+#   unknown     a lookup failed
 # Everything but green|none holds the request: nothing is dispatched and
-# nothing is committed to the seen-ledger, so the next tick asks again. The
-# pulls page already drops drafts; this re-reads isDraft beside the rollup
-# because the two reads are minutes apart on a slow tick.
+# nothing is committed to the seen-ledger, so the next tick asks again.
 _review_pickup_state() {
   local repo="$1" num="$2" head="$3" snap row
-  if ! snap="$(gh pr view "$num" -R "$repo" \
-    --json number,isDraft,reviewRequests,updatedAt,headRefOid,statusCheckRollup 2>/dev/null)"; then
-    echo unknown; return 0
+  REVIEW_PICKUP_STATE=unknown
+  REVIEW_PICKUP_SNAPSHOT=""
+  snap="$(gh pr view "$num" -R "$repo" \
+    --json number,isDraft,reviewRequests,updatedAt,headRefOid,statusCheckRollup 2>/dev/null)" || return 0
+  REVIEW_PICKUP_SNAPSHOT="$snap"
+  if jq -e '.isDraft == true' >/dev/null 2>&1 <<<"$snap"; then
+    REVIEW_PICKUP_STATE=draft; return 0
   fi
-  if printf '%s' "$snap" | jq -e '.isDraft == true' >/dev/null 2>&1; then
-    echo draft; return 0
-  fi
-  row="$(printf '%s' "$snap" | jq -c '[.]' 2>/dev/null \
+  row="$(jq -c '[.]' 2>/dev/null <<<"$snap" \
     | jq -r --argjson panel '[]' --arg repo "$repo" --arg human '' \
         -f "$REVIEW_LIB_DIR/jq/head-checks.jq" 2>/dev/null)" || row=""
-  [ -n "$row" ] || { echo unknown; return 0; }
-  [ "$(cut -f3 <<<"$row")" = "$head" ] || { echo moved; return 0; }
-  cut -f4 <<<"$row"
+  [ -n "$row" ] || return 0
+  if [ "$(cut -f3 <<<"$row")" != "$head" ]; then
+    REVIEW_PICKUP_STATE=moved; return 0
+  fi
+  # The positive signal first: the rollup reads green before CI has run.
+  ready_ci_signal "$repo" "$num" "$head"
+  case "$READY_CI_WORD" in
+    fresh|none|expired) : ;;
+    inflight) REVIEW_PICKUP_STATE=pending; return 0 ;;
+    awaiting|moved) REVIEW_PICKUP_STATE="$READY_CI_WORD"; return 0 ;;
+    *) return 0 ;;
+  esac
+  REVIEW_PICKUP_STATE="$(cut -f4 <<<"$row")"
+  # CI ran and finished, yet nothing in the rollup grades it: hold rather than
+  # read a missing grade as a pass.
+  if [ "$REVIEW_PICKUP_STATE" = none ] && [ "$READY_CI_WORD" = fresh ]; then
+    REVIEW_PICKUP_STATE=pending
+  fi
+  return 0
 }
 
 # _mark_addressing REPO NUM — after MY verdict lands, evaluate the
@@ -766,6 +792,7 @@ _mark_addressing() {
 duty_review() {
   local candidates="" page SR sweep_complete=1 acted_prs=""
   local -A candidate_heads=() park_states=() park_results=() park_reasons=() park_digests=()
+  REVIEW_SNAPSHOTS=()
   # The registry is the scope. Object endpoints only — one authoritative
   # pulls page per carried repo, never the lagging search index.
   while IFS= read -r SR; do
@@ -861,7 +888,9 @@ $(printf '%s' "$page" | jq -r --arg me "$ME" --arg sr "$SR" \
     # THE PICKUP GATE (#981): never a draft, never a red or pending head.
     # Ahead of every decision below, the auto-approve included: an approval
     # is a review too, and it is only ever given at a green ready head.
-    pickup="$(_review_pickup_state "$SR" "$N" "$head")"
+    _review_pickup_state "$SR" "$N" "$head"
+    pickup="$REVIEW_PICKUP_STATE"
+    REVIEW_SNAPSHOTS["$SR#$N"]="$REVIEW_PICKUP_SNAPSHOT"
     case "$pickup" in
       green|none) : ;;
       unknown)

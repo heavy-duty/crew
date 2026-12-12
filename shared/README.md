@@ -320,11 +320,19 @@ the operator if they surprise:
   queues a real review at an unchanged head, whatever the flag says (#151).
 - **Draft PRs never wake reviewers** (three boxes used to review a
   deliberately-requested draft; doctrine says drafts are panel-invisible).
-- **A review starts only on a ready head with green CI** (#981). The host
-  wakes no reviewer for a draft, and the reviewer's pickup gate holds a
-  draft, red or pending head without a session or a ledger
-  entry, auto-approve included. A builder never pushes to a ready PR: it
-  returns it to draft first (`gh pr ready --undo`).
+- **A panel is asked, and a review starts, only once CI has run and passed
+  on the ready head** (#981). The rollup alone is not trusted: right after a
+  PR is marked ready it still reads green off the draft run.
+  `lib/ready-ci.sh` wants a positive signal: a check suite or commit status
+  at the head that was created after the PR was submitted, with nothing
+  still running. Third-party CI counts. "No CI" is read from the repo's
+  workflows, and a head that got no run within 900 s (paths filters) is
+  logged and read as no CI. Both the builder's panel request and the
+  reviewer's pickup gate (auto-approve included) hold until then. Any red
+  check holds; there is no by-hand request on a red head. The host wakes no
+  reviewer for a draft, and re-wakes one when a pending head settles. A
+  builder never pushes to a ready PR: it returns it to draft first
+  (`gh pr ready --undo`).
 - **Ready issues with an assignee don't wake builders** (they're mid-claim
   or a board anomaly; anomalies get a NOTE log line for hygiene).
 - **Gate exit codes are unified**: 0 = present (now or already), 1 = hard

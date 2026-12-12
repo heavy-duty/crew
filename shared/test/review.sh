@@ -174,6 +174,8 @@ d601_drive() (
   ensure_checkout() { mkdir -p "$2/.git"; }
   _review_check_evidence_list() { printf -- '- %s#%s: fixture evidence.\n' "$1" "$2"; }
   panel_for_repo() { printf '["rev-a","rev-b"]\n'; }
+  # #981's positive signal is pinned in its own block; this repo has no PR CI.
+  ready_ci_signal() { READY_CI_WORD=none; }
   run_session() {
     printf 'SESSION %s %s\n' "$1" "$2" >>"$D601_CALLS"
     printf '%s' "$5" >"$D601_PROMPT"
@@ -211,48 +213,168 @@ t review-session-removes-its-mutation-copy gone \
 t completed-session-exact-head-verdict-settles \
   'fx/repo#7 2026-08-30T07:00:00Z' "$(cat "$D601/.seen-review")"
 
-# --- #981: a review starts only on a READY head whose CI is GREEN -----------
-# The builder marks a PR ready to submit it and CI runs on that ready head; the
-# panel reads what CI passed. A draft, a red head or a pending one is never
-# picked up: no session, no auto-approve, nothing committed to the ledger, so
-# the request is asked again on the next tick. (The green session below leaves
-# its request owed too: the fixture lands no verdict, so #671's bound applies.)
+# --- #981: a review starts only once CI has RUN and PASSED on the ready head -
+# The builder marks a PR ready to submit it; CI runs on that ready head, and
+# the panel reads what CI passed. The rollup alone cannot say CI ran (it keeps
+# the draft run's SKIPPED jobs, a queued run has no startedAt, a later
+# `needs:` wave is absent, housekeeping alone reads none), so a head passes
+# only on ready-ci.jq's positive signal: something finished that was created
+# at or after the later of the latest ReadyForReviewEvent and the head
+# commit, with nothing still running.
 D981="$TMP/review-981"
 D981_HEAD="9898989898989898989898989898989898989898"
 D981_OLD="8787878787878787878787878787878787878787"
+D981_READY="2026-12-01T10:00:00Z"
+D981_SOON="$(date -u -d 2026-12-01T10:05:00Z +%s)"   # 300 s after ready
+D981_LATE="$(date -u -d 2026-12-01T10:20:00Z +%s)"   # 1200 s after ready
+RCJQ="$SHARED/lib/jq/ready-ci.jq"
+d981_suite() { # status createdAt check-runs workflow-name|"" (third-party app)
+  jq -cn --arg st "$1" --arg at "$2" --argjson n "$3" --arg w "$4" \
+    '{status:$st, createdAt:$at, checkRuns:{totalCount:$n},
+      workflowRun:(if $w == "" then null else {workflow:{name:$w}} end)}'
+}
+d981_ci() { # suites-json [contexts-json] [ready-at|""] [head]
+  jq -cn --argjson s "$1" --argjson c "${2:-null}" --arg r "${3-$D981_READY}" --arg h "${4:-$D981_HEAD}" \
+    '{data:{repository:{pullRequest:{
+      timelineItems:{nodes:(if $r == "" then [] else [{createdAt:$r}] end)},
+      commits:{nodes:[{commit:{oid:$h, committedDate:"2026-12-01T09:00:00Z",
+        checkSuites:{nodes:$s}, status:(if $c == null then null else {contexts:$c} end)}}]}}}}}'
+}
+d981_rci() { # payload has-ci [now]
+  jq -r --arg head "$D981_HEAD" --argjson has_ci "$2" --argjson now "${3:-$D981_SOON}" \
+    --argjson grace 900 -f "$RCJQ" <<<"$1"
+}
+# The draft run (09:01, before the ready event) and what CI does after it.
+D981_STALE="[$(d981_suite COMPLETED 2026-12-01T09:01:00Z 3 ci),$(d981_suite COMPLETED 2026-12-01T09:01:00Z 1 checks)]"
+D981_FRESH="[$(d981_suite COMPLETED 2026-12-01T09:01:00Z 3 ci),$(d981_suite COMPLETED 2026-12-01T10:00:05Z 3 ci)]"
+D981_QUEUED="[$(d981_suite COMPLETED 2026-12-01T09:01:00Z 3 ci),$(d981_suite QUEUED 2026-12-01T10:00:05Z 1 ci)]"
+D981_WAVE="[$(d981_suite IN_PROGRESS 2026-12-01T10:00:05Z 2 ci)]"
+D981_HK="[$(d981_suite COMPLETED 2026-12-01T10:00:05Z 4 housekeeping)]"
+D981_EMPTY="[$(d981_suite QUEUED 2026-12-01T10:00:05Z 0 '')]"
+D981_APP="[$(d981_suite COMPLETED 2026-12-01T10:01:00Z 1 '')]"
+t ready-ci-stale-skipped-at-a-just-readied-head awaiting "$(d981_rci "$(d981_ci "$D981_STALE")" true)"
+t ready-ci-fresh-finished-run fresh "$(d981_rci "$(d981_ci "$D981_FRESH")" true)"
+t ready-ci-queued-run-holds inflight "$(d981_rci "$(d981_ci "$D981_QUEUED")" true)"
+t ready-ci-late-needs-wave-holds inflight "$(d981_rci "$(d981_ci "$D981_WAVE")" true)"
+t ready-ci-housekeeping-only-is-not-ci awaiting "$(d981_rci "$(d981_ci "$D981_HK")" true)"
+t ready-ci-housekeeping-only-no-pr-ci none "$(d981_rci "$(d981_ci "$D981_HK")" false)"
+t ready-ci-empty-suite-is-not-evidence awaiting "$(d981_rci "$(d981_ci "$D981_EMPTY")" true)"
+t ready-ci-grace-expires expired "$(d981_rci "$(d981_ci "$D981_STALE")" true "$D981_LATE")"
+t ready-ci-third-party-suite-counts fresh "$(d981_rci "$(d981_ci "$D981_APP")" true)"
+t ready-ci-third-party-status-pending-holds inflight \
+  "$(d981_rci "$(d981_ci "$D981_FRESH" '[{"state":"PENDING","createdAt":"2026-12-01T10:01:00Z"}]')" true)"
+t ready-ci-third-party-status-success-counts fresh \
+  "$(d981_rci "$(d981_ci "$D981_STALE" '[{"state":"SUCCESS","createdAt":"2026-12-01T10:01:00Z"}]')" true)"
+t ready-ci-status-from-the-draft-era-is-stale awaiting \
+  "$(d981_rci "$(d981_ci '[]' '[{"state":"SUCCESS","createdAt":"2026-12-01T09:30:00Z"}]')" true)"
+# A PR opened ready never had a ReadyForReviewEvent: the head commit anchors.
+t ready-ci-opened-ready-anchors-on-the-commit fresh "$(d981_rci "$(d981_ci "$D981_STALE" null '')" true)"
+t ready-ci-moved-head moved "$(d981_rci "$(d981_ci "$D981_FRESH" null "$D981_READY" "$D981_OLD")" true)"
+# ...and what the rollup alone says on the first two shapes: green, which is
+# the bug. Old SKIPPED jobs beside the guards, and a queued run (startedAt
+# null) losing the newest-per-check collapse to the SKIPPED one.
+D981_SKIP_RUN='{"__typename":"CheckRun","name":"ci-shell","workflowName":"ci","status":"COMPLETED","conclusion":"SKIPPED","startedAt":"2026-12-01T09:01:00Z"}'
+D981_GUARD_RUN='{"__typename":"CheckRun","name":"guards","workflowName":"checks","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-01T09:01:00Z"}'
+D981_QUEUED_RUN='{"__typename":"CheckRun","name":"ci-shell","workflowName":"ci","status":"QUEUED","conclusion":null,"startedAt":null}'
+d981_grade() { jq -cn --argjson r "$1" '[{number:9,isDraft:false,updatedAt:"T",headRefOid:"h",statusCheckRollup:$r}]' \
+  | jq -r --argjson panel '[]' --arg repo o/r --arg human '' -f "$SHARED/lib/jq/head-checks.jq" | cut -f4; }
+t ready-ci-why-the-rollup-alone-is-not-enough "green green" \
+  "$(d981_grade "[$D981_SKIP_RUN,$D981_GUARD_RUN]") $(d981_grade "[$D981_SKIP_RUN,$D981_QUEUED_RUN,$D981_GUARD_RUN]")"
+
+# Whether the repository has PR CI is read from its workflows, never from an
+# empty rollup, once per tick.
+D981_WF_CALLS="$TMP/review-981-wf-calls"
+# shellcheck disable=SC2317  # the stub is reached only through the library
+d981_has_ci() ( # workflow-file-body... -> READY_CI_HAS_CI, then the call count
+  local i=0 body
+  : >"$D981_WF_CALLS"
+  for body in "$@"; do i=$((i + 1)); printf '%s' "$body" | base64 -w0 >"$TMP/review-981-wf-$i"; done
+  gh() {
+    printf '%s\n' "$*" >>"$D981_WF_CALLS"
+    case "$2" in
+      repos/o/r/actions/workflows*)
+        local n; for ((n = 1; n <= i; n++)); do printf '.github/workflows/w%s.yml\n' "$n"; done
+        printf 'dynamic/github-code-scanning/codeql\n' ;;
+      repos/o/r/contents/.github/workflows/w*) local f="${2##*/w}"; cat "$TMP/review-981-wf-${f%.yml}" ;;
+      *) return 1 ;;
+    esac
+  }
+  ready_ci_repo_has_ci o/r || { echo ERR; return; }
+  ready_ci_repo_has_ci o/r
+  printf '%s %s' "$READY_CI_HAS_CI" "$(grep -c 'actions/workflows' "$D981_WF_CALLS")"
+)
+t ready-ci-repo-with-pull-request-ci "true 1" "$(d981_has_ci $'on:\n  pull_request:\n    types: [opened]')"
+t ready-ci-list-form-trigger "true 1" "$(d981_has_ci 'on: [push, pull_request]')"
+t ready-ci-pull-request-target-is-not-ci "false 1" "$(d981_has_ci $'on:\n  pull_request_target:\n')"
+t ready-ci-commented-trigger-is-not-ci "false 1" "$(d981_has_ci $'on:\n  push:\n  # pull_request: disabled')"
+t ready-ci-any-workflow-will-do "true 1" "$(d981_has_ci 'on: push' 'on: pull_request')"
+
+# The gate, end to end over its reads: the pickup snapshot, the CI payload and
+# the workflows. D981_SNAP / D981_CIP drive it; ERR fails that read.
 d981_snap() { # draft rollup-json head
   jq -cn --argjson d "$1" --argjson r "$2" --arg h "$3" \
     '{number:9,isDraft:$d,reviewRequests:[],updatedAt:"T",headRefOid:$h,statusCheckRollup:$r}'
 }
-D981_GREEN='[{"__typename":"CheckRun","name":"ci","workflowName":"ci","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-01T00:00:00Z"}]'
-D981_RED='[{"__typename":"CheckRun","name":"ci","workflowName":"ci","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-12-01T00:00:00Z"}]'
-D981_PEND='[{"__typename":"CheckRun","name":"ci","workflowName":"ci","status":"IN_PROGRESS","conclusion":null,"startedAt":"2026-12-01T00:00:00Z"}]'
+D981_GREEN='[{"__typename":"CheckRun","name":"ci","workflowName":"ci","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-01T10:00:10Z"}]'
+D981_RED='[{"__typename":"CheckRun","name":"ci","workflowName":"ci","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-12-01T10:00:10Z"}]'
+D981_PEND='[{"__typename":"CheckRun","name":"ci","workflowName":"ci","status":"IN_PROGRESS","conclusion":null,"startedAt":"2026-12-01T10:00:10Z"}]'
+D981_WF="$(printf 'on: pull_request\n' | base64 -w0)"
+D981_NOWF="$(printf 'on: push\n' | base64 -w0)"
 # shellcheck disable=SC2317  # the stub is reached only through the library
-d981_pickup() ( # snapshot|ERR -> the gate's word
-  local d981_in="$1"
-  gh() { [ "$d981_in" != ERR ] || return 1; printf '%s\n' "$d981_in"; }
+d981_gh() { # the gate's reads; the duty_review fixture adds its own first
+  case "$1 $2" in
+    "pr view") [ "$D981_SNAP" != ERR ] || return 1; printf '%s\n' "$D981_SNAP" ;;
+    "api graphql") [ "$D981_CIP" != ERR ] || return 1; printf '%s\n' "$D981_CIP" ;;
+    "api repos/fx/repo/actions/workflows"*) printf '.github/workflows/ci.yml\n' ;;
+    "api repos/fx/repo/contents/"*) printf '%s\n' "${D981_WFBODY:-$D981_WF}" ;;
+    *) return 3 ;;
+  esac
+}
+d981_pickup() ( # snapshot|ERR ci-payload|ERR [workflow-body] -> state (and the log)
+  D981_SNAP="$1" D981_CIP="$2" D981_WFBODY="${3:-}"
+  READY_CI_NOW="$D981_SOON"
+  gh() { d981_gh "$@"; }
+  log() { printf 'LOG %s\n' "$*" >>"$TMP/review-981-log"; }
   _review_pickup_state fx/repo 9 "$D981_HEAD"
+  printf '%s' "$REVIEW_PICKUP_STATE"
 )
-t review-981-pickup-green green "$(d981_pickup "$(d981_snap false "$D981_GREEN" "$D981_HEAD")")"
-t review-981-pickup-no-checks none "$(d981_pickup "$(d981_snap false '[]' "$D981_HEAD")")"
-t review-981-pickup-draft draft "$(d981_pickup "$(d981_snap true "$D981_GREEN" "$D981_HEAD")")"
-t review-981-pickup-red red "$(d981_pickup "$(d981_snap false "$D981_RED" "$D981_HEAD")")"
-t review-981-pickup-pending pending "$(d981_pickup "$(d981_snap false "$D981_PEND" "$D981_HEAD")")"
-t review-981-pickup-moved moved "$(d981_pickup "$(d981_snap false "$D981_GREEN" "$D981_OLD")")"
-t review-981-pickup-lookup-failed unknown "$(d981_pickup ERR)"
+D981_CI_FRESH="$(d981_ci "$D981_FRESH")"
+D981_CI_STALE="$(d981_ci "$D981_STALE")"
+D981_CI_QUEUED="$(d981_ci "$D981_QUEUED")"
+t review-981-pickup-green green "$(d981_pickup "$(d981_snap false "$D981_GREEN" "$D981_HEAD")" "$D981_CI_FRESH")"
+t review-981-pickup-no-pr-ci none "$(d981_pickup "$(d981_snap false '[]' "$D981_HEAD")" "$(d981_ci '[]')" "$D981_NOWF")"
+t review-981-pickup-draft draft "$(d981_pickup "$(d981_snap true "$D981_GREEN" "$D981_HEAD")" "$D981_CI_FRESH")"
+t review-981-pickup-red red "$(d981_pickup "$(d981_snap false "$D981_RED" "$D981_HEAD")" "$D981_CI_FRESH")"
+t review-981-pickup-pending pending "$(d981_pickup "$(d981_snap false "$D981_PEND" "$D981_HEAD")" "$D981_CI_FRESH")"
+t review-981-pickup-queued-run-holds pending "$(d981_pickup "$(d981_snap false "$D981_GREEN" "$D981_HEAD")" "$D981_CI_QUEUED")"
+t review-981-pickup-stale-skipped-holds awaiting \
+  "$(d981_pickup "$(d981_snap false "[$D981_SKIP_RUN,$D981_GUARD_RUN]" "$D981_HEAD")" "$D981_CI_STALE")"
+t review-981-pickup-fresh-ci-but-ungraded-holds pending "$(d981_pickup "$(d981_snap false '[]' "$D981_HEAD")" "$D981_CI_FRESH")"
+t review-981-pickup-moved moved "$(d981_pickup "$(d981_snap false "$D981_GREEN" "$D981_OLD")" "$D981_CI_FRESH")"
+t review-981-pickup-snapshot-failed unknown "$(d981_pickup ERR "$D981_CI_FRESH")"
+t review-981-pickup-ci-read-failed unknown "$(d981_pickup "$(d981_snap false "$D981_GREEN" "$D981_HEAD")" ERR)"
+: >"$TMP/review-981-log"
+t review-981-pickup-grace-expired-passes green \
+  "$(READY_CI_GRACE_SECONDS=60 d981_pickup "$(d981_snap false "$D981_GREEN" "$D981_HEAD")" "$D981_CI_STALE")"
+t review-981-pickup-grace-expiry-is-said 1 \
+  "$(grep -c "no CI ran for head ${D981_HEAD:0:12} within 60s of its submission; treating it as no CI" "$TMP/review-981-log")"
 
 # shellcheck disable=SC2317  # the stubs are reached only through the library
-d981_drive() ( # snapshot|ERR [my-standing-verdict] — one duty_review tick over PR 9
-  local d981_in="$1" mine="${2:--}"
+d981_drive() ( # snapshot|ERR ci-payload|ERR [my-standing-verdict] — one duty_review tick over PR 9
+  D981_SNAP="$1" D981_CIP="$2"
+  local mine="${3:--}"
   # shellcheck disable=SC2030  # fixture globals are intentionally isolated
   local DUTY_DIR="$D981" WORK_DIR="$D981/work" TREES_DIR="$D981/trees"
   local LOG_DIR="$D981/logs" CONF_DIR="$D981/conf" PROMPTS_DIR="$SHARED/prompts"
   local BIN_DIR="$D981/bin" REPOS_FILE="$D981/repos.txt"
   local ME=fixture-reviewer MARK_REVIEWING='reviewing head'
   local TIMEOUT_REVIEW=30 AUTO_APPROVE_REREQUEST=1 LABEL_ADDRESSING=state:addressing
+  READY_CI_NOW="$D981_SOON"
   rm -rf "$D981"; mkdir -p "$D981/bin" "$D981/work" "$D981/trees"
   printf 'fx/repo\n' >"$REPOS_FILE"
   : >"$D981/calls"
+  # A stale suppression report: a complete sweep clears it, a partial one keeps it.
+  printf 'fx/repo#1 T\n' >"$D981/.suppressed-review"
   # submit-verdict.sh is how an auto-approve lands; this one only records.
   printf '#!/usr/bin/env bash\nprintf "SUBMIT %%s\\n" "$*" >>"%s/calls"\n' "$D981" >"$D981/bin/submit-verdict.sh"
   chmod +x "$D981/bin/submit-verdict.sh"
@@ -266,7 +388,7 @@ d981_drive() ( # snapshot|ERR [my-standing-verdict] — one duty_review tick ove
     fi
     if [ "$1" = api ] && [ "$2" = repos/fx/repo/pulls/9 ]; then printf '%s\n' "$D981_HEAD"; return 0; fi
     if [ "$1" = search ]; then return 0; fi
-    if [ "$1" = api ] && [ "$2" = graphql ]; then
+    if [ "$1" = api ] && [ "$2" = graphql ] && [[ "$*" == *'reviews(author:'* ]]; then
       if [ "$mine" = APPROVED ]; then
         printf '%s %s 2026-12-01T06:10:00Z APPROVED 2026-12-01T06:30:00Z\n' "$D981_HEAD" "$D981_HEAD"
       else
@@ -274,14 +396,9 @@ d981_drive() ( # snapshot|ERR [my-standing-verdict] — one duty_review tick ove
       fi
       return 0
     fi
-    if [ "$1 $2" = "pr view" ]; then
-      [ "$d981_in" != ERR ] || return 1
-      printf '%s\n' "$d981_in"; return 0
-    fi
-    return 3
+    d981_gh "$@"
   }
   ensure_checkout() { mkdir -p "$2/.git"; }
-  _review_check_evidence_list() { :; }
   _review_detached_run_blocks_dispatch() { return 1; }
   review_park_prune_inactive() { :; }
   review_park_inspect() { REVIEW_PARK_STATE=none REVIEW_PARK_RESULTS="" REVIEW_PARK_REASON="" REVIEW_PARK_DIGESTS=""; }
@@ -289,39 +406,49 @@ d981_drive() ( # snapshot|ERR [my-standing-verdict] — one duty_review tick ove
   review_cleanup_mutation_copies() { :; }
   review_reclaim_done_checkouts() { :; }
   _mark_addressing() { :; }
-  run_session() { printf 'SESSION %s %s\n' "$1" "$2" >>"$D981/calls"; RUN_SESSION_RC=0; RUN_SESSION_LOG=""; }
+  run_session() { printf 'SESSION %s %s\n' "$1" "$2" >>"$D981/calls"; printf '%s' "$5" >"$D981/prompt"; RUN_SESSION_RC=0; RUN_SESSION_LOG=""; }
   log() { :; }
   warn() { :; }
   duty_review
 )
-# The reviewer is told the same rule the gate enforces, and to stay silent on
-# a PR that went back to draft or red under it.
-D981_PROMPT="$(PROMPTS_DIR="$SHARED/prompts" render_prompt review.txt ME=r REPO=o/r PRS=9)"
-t review-981-prompt-ready-green-only 1 "$(grep -c 'A review is owed only on a READY PR whose CI at the current head is green (#981)' <<<"$D981_PROMPT")"
-t review-981-prompt-silent-on-draft-or-red 1 "$(grep -c 'review nothing on it: do not announce, do not submit, and do not comment' <<<"$D981_PROMPT")"
-t review-981-prompt-changes-requested-goes-to-draft 1 "$(grep -c 'A changes-requested verdict returns the PR to draft for its author to fix' <<<"$D981_PROMPT")"
-d981_outcome() { # what one tick did (session | approve | held) and whether it ledgered
+d981_outcome() { # what one tick did (session | approve | held), and whether the sweep stayed complete
   local did=held
   if grep -q '^SESSION review fx/repo$' "$D981/calls"; then did=session
   elif grep -q '^SUBMIT ' "$D981/calls"; then did=approve; fi
   printf '%s/%s' "$did" "$([ -s "$D981/.seen-review" ] && echo ledgered || echo owed)"
 }
-d981_drive "$(d981_snap false "$D981_GREEN" "$D981_HEAD")"
+d981_sweep() { [ -e "$D981/.suppressed-review" ] && echo partial || echo complete; }
+d981_drive "$(d981_snap false "$D981_GREEN" "$D981_HEAD")" "$D981_CI_FRESH"
+# The fixture lands no verdict, so #671's bound leaves the green session owed.
 t review-981-green-ready-head-is-reviewed session/owed "$(d981_outcome)"
-d981_drive "$(d981_snap false "$D981_RED" "$D981_HEAD")"
+t review-981-evidence-reuses-the-gate-snapshot 1 "$(grep -c '^pr view 9 ' "$D981/calls")"
+t review-981-evidence-reaches-the-prompt 1 "$(grep -c 'fx/repo#9: checks at ' "$D981/prompt")"
+d981_drive "$(d981_snap false "$D981_RED" "$D981_HEAD")" "$D981_CI_FRESH"
 t review-981-red-head-is-held held/owed "$(d981_outcome)"
-d981_drive "$(d981_snap false "$D981_PEND" "$D981_HEAD")"
+t review-981-held-sweep-is-complete complete "$(d981_sweep)"
+d981_drive "$(d981_snap false "$D981_PEND" "$D981_HEAD")" "$D981_CI_FRESH"
 t review-981-pending-head-is-held held/owed "$(d981_outcome)"
-d981_drive "$(d981_snap true "$D981_GREEN" "$D981_HEAD")"
+d981_drive "$(d981_snap false "[$D981_SKIP_RUN,$D981_GUARD_RUN]" "$D981_HEAD")" "$D981_CI_STALE"
+t review-981-just-readied-head-is-held held/owed "$(d981_outcome)"
+d981_drive "$(d981_snap true "$D981_GREEN" "$D981_HEAD")" "$D981_CI_FRESH"
 t review-981-draft-is-held held/owed "$(d981_outcome)"
-d981_drive ERR
+d981_drive "$(d981_snap false "$D981_GREEN" "$D981_OLD")" "$D981_CI_FRESH"
+t review-981-moved-head-is-held held/owed "$(d981_outcome)"
+d981_drive ERR "$D981_CI_FRESH"
 t review-981-lookup-failure-is-held held/owed "$(d981_outcome)"
+t review-981-lookup-failure-marks-the-sweep-partial partial "$(d981_sweep)"
 # The auto-approve is a review too: a re-request over my standing approval at
-# an unchanged head is answered only once that head is green.
-d981_drive "$(d981_snap false "$D981_PEND" "$D981_HEAD")" APPROVED
-t review-981-no-auto-approve-on-pending held/owed "$(d981_outcome)"
-d981_drive "$(d981_snap false "$D981_GREEN" "$D981_HEAD")" APPROVED
+# an unchanged head is answered only once CI has run and passed there.
+d981_drive "$(d981_snap false "$D981_GREEN" "$D981_HEAD")" "$D981_CI_QUEUED" APPROVED
+t review-981-no-auto-approve-while-ci-runs held/owed "$(d981_outcome)"
+d981_drive "$(d981_snap false "$D981_GREEN" "$D981_HEAD")" "$D981_CI_FRESH" APPROVED
 t review-981-auto-approve-on-green approve/owed "$(d981_outcome)"
+# The reviewer is told the same rule the gate enforces, and to stay silent on
+# a PR that went back to draft or red under it.
+D981_PROMPT="$(PROMPTS_DIR="$SHARED/prompts" render_prompt review.txt ME=r REPO=o/r PRS=9)"
+t review-981-prompt-ready-green-only 1 "$(grep -c 'A review is owed only on a READY PR whose CI has run at the current head and passed (#981)' <<<"$D981_PROMPT")"
+t review-981-prompt-silent-on-draft-or-red 1 "$(grep -c 'review nothing on it: do not announce, do not submit, and do not comment' <<<"$D981_PROMPT")"
+t review-981-prompt-changes-requested-goes-to-draft 1 "$(grep -c 'A changes-requested verdict returns the PR to draft for its author to fix' <<<"$D981_PROMPT")"
 
 # #671: a successful model process is not a durable terminal action. The
 # postcondition is an exact-head opinionated review by this identity or a
@@ -557,6 +684,8 @@ d671_drive() ( # root post-mode ticks [capture] [invalid] [multi] [mutation] [re
   }
   ensure_checkout() { mkdir -p "$2/.git"; }
   _review_check_evidence_list() { :; }
+  # #981's positive signal is pinned in its own block; this repo has no PR CI.
+  ready_ci_signal() { READY_CI_WORD=none; }
   _review_detached_run_blocks_dispatch() { return 1; }
   review_park_prune_inactive() { :; }
   review_park_inspect() {
@@ -1283,6 +1412,8 @@ RW_MUT="$TMP/reclaim-name-mutant.sh"
 # shellcheck disable=SC2016  # deliberate literal mutation expression
 sed 's@if git -C "$candidate" symbolic-ref -q HEAD >/dev/null 2>&1; then@if [[ "${candidate##*/}" != review-* ]]; then@' \
   "$SHARED/lib/duty-review.sh" >"$RW_MUT"
+# The module it sources rides beside it (#981).
+cp "$SHARED/lib/ready-ci.sh" "$TMP/ready-ci.sh"
 mkdir -p "$RW/mut-work" "$RW/mut-trees/repo"
 git -C "$RW/mut-work" init -q
 git -C "$RW/mut-work" config user.email fixture@example.com

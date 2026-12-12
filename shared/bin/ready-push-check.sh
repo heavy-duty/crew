@@ -29,14 +29,23 @@ remote_name="${1:-}"
 remote_url="${2:-}"
 ZERO=0000000000000000000000000000000000000000
 
-# owner_repo URL — `owner/repo` from an https, ssh or scp-style GitHub URL.
+# owner_repo URL — `owner/repo` from a GitHub remote URL: https (with or
+# without credentials), ssh:// (with or without a port) or scp-style
+# git@host:owner/repo.
 owner_repo() {
   local u="${1%/}"
   u="${u%.git}"
-  u="${u#*://}"           # scheme
-  u="${u#*@}"             # credentials or git@
-  u="${u#*[:/]}"          # host, then : or /
-  case "$u" in */*/*|'') return 1 ;; */*) printf '%s\n' "$u" ;; *) return 1 ;; esac
+  case "$u" in
+    *://*)
+      u="${u#*://}"       # scheme
+      u="${u#*@}"         # credentials or user@
+      u="${u#*/}" ;;      # host[:port]/
+    *@*:*|*:*)
+      u="${u#*@}"
+      u="${u#*:}" ;;      # scp-style host:
+    *) return 1 ;;
+  esac
+  case "$u" in */*/*|'') return 1 ;; ?*/?*) printf '%s\n' "$u" ;; *) return 1 ;; esac
 }
 
 say() { printf 'ready-push-check: %s\n' "$*" >&2; }
@@ -45,12 +54,23 @@ repo="${READY_PUSH_REPO:-}"
 if [ -z "$repo" ]; then
   repo="$(owner_repo "$(git remote get-url origin 2>/dev/null)")" || repo=""
 fi
-head_owner="$(owner_repo "$remote_url")" || head_owner=""
-head_owner="${head_owner%%/*}"
-if [ -z "$repo" ] || [ -z "$head_owner" ]; then
+head_repo="$(owner_repo "$remote_url")" || head_repo=""
+if [ -z "$repo" ] || [ -z "$head_repo" ]; then
   say "could not tell which repository or fork this push is for; not checking (fail open)"
   exit 0
 fi
+
+# ready_prs BRANCH — the open, READY pull requests whose head is BRANCH on the
+# pushed-to repository; nonzero when the lookup failed. stdin is git's ref
+# list, so gh is kept off it.
+ready_prs() {
+  gh pr list -R "$repo" --state open --head "$1" \
+      --json number,isDraft,headRepository,headRepositoryOwner </dev/null 2>/dev/null \
+    | jq -r --arg r "$head_repo" '.[]
+        | select(((.headRepositoryOwner.login // "") + "/" + (.headRepository.name // "")
+                  | ascii_downcase) == ($r | ascii_downcase))
+        | select(.isDraft | not) | .number'
+}
 
 refused=0
 while read -r _local_ref local_sha remote_ref _remote_sha; do
@@ -58,13 +78,15 @@ while read -r _local_ref local_sha remote_ref _remote_sha; do
   [ "$local_sha" != "$ZERO" ] || continue          # a branch deletion
   case "$remote_ref" in refs/heads/*) ;; *) continue ;; esac
   branch="${remote_ref#refs/heads/}"
-  if ! ready="$(gh pr list -R "$repo" --state open --head "$branch" \
-      --json number,isDraft,headRepositoryOwner 2>/dev/null \
-      | jq -r --arg o "$head_owner" \
-          '.[] | select((.headRepositoryOwner.login // "" | ascii_downcase) == ($o | ascii_downcase))
-               | select(.isDraft | not) | .number')"; then
-    say "could not look up the pull request for $head_owner:$branch in $repo; not checking (fail open)"
+  if ! ready="$(ready_prs "$branch")"; then
+    say "could not look up the pull request for $head_repo:$branch in $repo; not checking (fail open)"
     continue
+  fi
+  # GitHub's isDraft can lag a `gh pr ready --undo` by a moment: ask once more
+  # before refusing a builder that did exactly the right thing.
+  if [ -n "$ready" ]; then
+    sleep "${READY_PUSH_RECHECK_SECONDS:-3}"
+    ready="$(ready_prs "$branch")" || ready=""
   fi
   for num in $ready; do
     say "REFUSED: $repo#$num is READY for review; a ready PR is never pushed to (#981)."

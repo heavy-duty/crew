@@ -930,6 +930,21 @@ _request_panel() {
   # push landed between them, defer a tick rather than request on a head whose
   # check nobody has seen settle.
   [ "$hc_head" = "$gql_head" ] || { log "$repo#$num: head moved mid-tick — deferring panel request"; return 0; }
+  # THE POSITIVE SIGNAL (#981). The rollup reads green before CI has run on a
+  # just-readied head (the draft run's SKIPPED jobs beside the guards), while
+  # a queued run or a late `needs:` wave has not reported, and reads none on a
+  # housekeeping-only rollup. Request only once CI has run on this head since
+  # it was submitted and finished (ready-ci.jq), or the repository has no PR
+  # CI, or none ran within the grace — which ready_ci_signal logs.
+  if ! declare -F ready_ci_signal >/dev/null; then
+    # shellcheck source=shared/lib/ready-ci.sh
+    source "$BUILDER_LIB_DIR/ready-ci.sh"
+  fi
+  ready_ci_signal "$repo" "$num" "$gql_head"
+  case "$READY_CI_WORD/$check_state" in
+    fresh/green|none/*|expired/*) : ;;
+    *) log "$repo#$num: round answered but CI has not run and passed on ready head ${gql_head:0:12} yet (${READY_CI_WORD}) — holding request (#981)"; return 0 ;;
+  esac
   # The panel for THIS head (#761): risk-sized once per head, and the same
   # subset converged.jq counts against, so the request and the handoff agree.
   _panel_effective "$repo" "$num" "$gql_head" "$panel_json"
