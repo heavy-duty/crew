@@ -28,7 +28,8 @@ THE OPERATIONS (OPS), each with its fields:
     run_list     repo branch workflow status commit limit fields
     run_view     repo run job mode fields         (mode: summary | log | log_failed)
     repo_view    repo fields
-    api_get      path query paginate              (path: repos/<owner>/<name>/…)
+    api_get      path query paginate              (path: repos/<owner>/<name>[/<resource>/…],
+                                                   resource in API_RESOURCES)
     graphql_pr   repo number select               (select: named field groups, GQL_GROUPS)
     user
 
@@ -39,17 +40,23 @@ member's own fork of one. GraphQL is one query shape the engine ships — a
 pull request of the member's repository and a selection of named field
 groups with bounded counts — never a document the box wrote.
 
-WHAT THE ENGINE DOES, on its own small pool (per box: at most MAX_QUEUED
-waiting, MAX_RUNNING at once, RATE_MAX per RATE_WINDOW_S; past either, a
-refusal):
+WHAT THE ENGINE DOES:
 
-  1. Builds the argv (`build`); a field that does not validate is a refusal.
+  0. At the bus's judge (check=, #1016): the switch and the request's form.
+     A bad read is the bus's own rejection reply, before it is stored as
+     accepted or any thread is spent on it.
+  1. On its pool (class Reads; per box at most MAX_QUEUED waiting,
+     MAX_RUNNING running, RATE_MAX per RATE_WINDOW_S — past either, a refusal
+     through the bus's reply, never a thread): builds the argv (`build`) with
+     the member's repositories.
   2. Runs gh on the HOST as the member's OWN gh entry from the host's
      credential pool (#774, `creds=gh:<name>` on its roster line), never the
      App or the host's login, in an empty directory with an empty config
      and a minimal environment, under a deadline and a size cap.
-  3. Writes the answer back through the one door into the box
-     (boxentry.box_exec, as the agent): `crew-gh.sh --deliver <id>`.
+  3. On deliverers of their own (one per box at once, DELIVER_TIMEOUT_S),
+     writes the answer back through the one door into the box
+     (boxentry.box_exec, as the agent, no login shell):
+     `crew-gh.sh --deliver <id>`. A refusal is a bus reply instead.
 
 The bus keeps no payload for this type (bus.register_type payload=False):
 the log records that a member read, not what.
@@ -74,11 +81,17 @@ TYPE = "gh-read"
 ROLES = ("builder", "forensics", "reviewer", "triage", "planner", "sentinel", "mechanic", "maintainer")
 REQUIRED = ("body",)
 RUN_TIMEOUT_S = float(os.environ.get("CREW_GHREAD_TIMEOUT_S", "") or 60)
-DELIVER_TIMEOUT_S = 60
+DELIVER_TIMEOUT_S = 15
 MAX_OUT = 16 * 1024 * 1024
+# gh runs on WORKERS threads, at most MAX_RUNNING per box; answers go into
+# the box on DELIVERERS threads of their own, at most one per box at once, so
+# a box whose door hangs holds one deliverer for DELIVER_TIMEOUT_S and no
+# worker at all. A box with DELIVER_BACKLOG answers waiting is not run for.
 WORKERS = 4
+MAX_RUNNING = 1
+DELIVERERS = 4
+DELIVER_BACKLOG = 2
 MAX_QUEUED = 16
-MAX_RUNNING = 2
 RATE_MAX = int(os.environ.get("CREW_GHREAD_RATE_MAX", "") or 300)
 RATE_WINDOW_S = 300.0
 
@@ -91,6 +104,13 @@ RE_WORKFLOW = re.compile(r"\A[A-Za-z0-9_][A-Za-z0-9._ -]{0,99}\Z")
 RE_SHA = re.compile(r"\A[0-9a-f]{7,40}\Z")
 RE_SEGMENT = re.compile(r"\A[A-Za-z0-9_~-][A-Za-z0-9._~-]{0,199}\Z")  # no leading dot: never . or ..
 RE_QKEY = re.compile(r"\A[a-z][a-z_]{0,39}\Z")
+RE_DIGITS = re.compile(r"\A[0-9]{1,16}\Z")          # ASCII only: str.isdigit takes "²" and "٣"
+# api_get: the resources under repos/<owner>/<name>/ a member may read (the
+# repository itself too). Default deny: keys, hooks, collaborators, secrets,
+# variables, secret scanning and the rest are never read through the host.
+API_RESOURCES = {"pulls", "issues", "commits", "compare", "contents", "branches", "git", "check-runs",
+                 "check-suites", "statuses", "labels", "releases", "forks", "readme"}
+API_ACTIONS = {"runs", "jobs"}
 
 
 class Refused(Exception):
@@ -249,6 +269,8 @@ def gql_select(query):
 
 
 def gql_query(select):
+    if not isinstance(select, list) or not 1 <= len(select) <= 20:
+        raise Refused("graphql selects 1 to 20 groups")
     parts = []
     for s in select:
         if not isinstance(s, dict) or s.get("g") not in GQL_GROUPS:
@@ -280,7 +302,7 @@ def _int(req, key, lo, hi, required=False):
         if required:
             raise Refused("%s is required" % key)
         return None
-    if isinstance(v, str) and v.isdigit():
+    if isinstance(v, str) and RE_DIGITS.match(v):
         v = int(v)
     if not isinstance(v, int) or isinstance(v, bool) or not lo <= v <= hi:
         raise Refused("%s must be a number from %d to %d" % (key, lo, hi))
@@ -334,8 +356,10 @@ def _pr(req):
     if isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 10 ** 9:
         return str(v)
     if isinstance(v, str):
-        if v.isdigit() and 1 <= int(v) <= 10 ** 9:
+        if RE_DIGITS.match(v) and 1 <= int(v) <= 10 ** 9:
             return v
+        if RE_DIGITS.match(v):
+            raise Refused("pr must be a number from 1 to 1000000000 or a branch")
         owner, _, branch = v.rpartition(":")
         if (not owner or RE_LOGIN.match(owner)) and RE_BRANCH.match(branch) and ".." not in branch:
             return v
@@ -344,11 +368,15 @@ def _pr(req):
 
 def _repo(req, repos):
     v = req.get("repo")
+    if v is None and repos is None:
+        return "owner/name"
     if v is None and len(repos) == 1:
         return repos[0]
     if v is None:
         raise Refused("which repository? the member works several; name one with -R")
-    if not isinstance(v, str) or not RE_REPO.match(v) or v.lower() not in {r.lower() for r in repos}:
+    if not isinstance(v, str) or not RE_REPO.match(v):
+        raise Refused("repo must be OWNER/NAME")
+    if repos is not None and v.lower() not in {r.lower() for r in repos}:
         raise Refused("repository %s is not one of this member's" % (v if isinstance(v, str) else "?"))
     return v
 
@@ -362,12 +390,16 @@ def api_path(req, repos, login):
     segs = p.strip("/").split("/")
     if len(segs) < 3 or segs[0] != "repos" or not all(RE_SEGMENT.match(s) for s in segs[1:]):
         raise Refused("path must be repos/<owner>/<name>/… with plain segments")
+    if len(segs) > 3 and segs[3] not in API_RESOURCES and not (
+            segs[3] == "actions" and len(segs) > 4 and segs[4] in API_ACTIONS):
+        raise Refused("%s of a repository is not read through the host" % "/".join(segs[3:5]))
     repo = "%s/%s" % (segs[1], segs[2])
-    mine = {r.lower() for r in repos}
-    if login:
-        mine |= {("%s/%s" % (login, r.split("/", 1)[1])).lower() for r in repos}
-    if repo.lower() not in mine:
-        raise Refused("repository %s is not one of this member's" % repo)
+    if repos is not None:
+        mine = {r.lower() for r in repos}
+        if login:
+            mine |= {("%s/%s" % (login, r.split("/", 1)[1])).lower() for r in repos}
+        if repo.lower() not in mine:
+            raise Refused("repository %s is not one of this member's" % repo)
     q = req.get("query") or {}
     if not isinstance(q, dict) or len(q) > 20:
         raise Refused("query must be at most 20 key/value pairs")
@@ -399,6 +431,8 @@ KEYS = {
 
 def build(req, repos, login=""):
     """gh's argv for one typed request; Refused when any field does not validate.
+    REPOS None checks the form alone (the bus's judge, before any member is
+    known); the answer checks it again with the member's repositories.
     Never a --jq, --template, --input, a field from a file, or a box string
     where gh would read a flag."""
     if not isinstance(req, dict):
@@ -547,7 +581,7 @@ DELIVER_SCRIPT = 'exec "${DUTY_DIR:-$HOME/duty}/bin/crew-gh.sh" --deliver "$0"'
 
 def deliver_command(box, msg_id):
     from floor.boxentry import box_exec
-    return box_exec(box, "bash", "-lc", DELIVER_SCRIPT, msg_id)
+    return box_exec(box, "bash", "--noprofile", "--norc", "-c", DELIVER_SCRIPT, msg_id)
 
 
 def frame(rc, out, err):
@@ -575,25 +609,61 @@ def refusal(reason):
     return 1, b"", ("crew-gh: the host refused this read: %s\n" % reason).encode()
 
 
+def check(msg):
+    """The bus's judge-time check (#1016's check=): the switch, and the
+    request's form — its op, its fields, their values — before the ask is
+    stored as accepted or any thread is spent on it. A refusal here is the
+    bus's own rejection reply, said to the box at once. The member's
+    repositories and credential are checked again when it is answered."""
+    try:
+        if not enabled():
+            return "this fleet does not read through the host (HOST_MIRROR is off)"
+        try:
+            req = json.loads(msg.get("body") or "")
+        except (ValueError, TypeError, RecursionError):
+            return "body must be a JSON object naming an op"
+        build(req, None)
+    except Refused as e:
+        return str(e)
+    return None
+
+
 def answer(box, msg, config_dir=None, roster=None, gh=None):
-    """(rc, stdout, stderr) for one ask: gh's own, or a refusal's."""
+    """("answer", rc, stdout, stderr), gh's own; or ("refuse", why). Never
+    raises: whatever goes wrong is said to the box, which is waiting."""
     try:
         if not enabled(config_dir):
             raise Refused("this fleet does not read through the host (HOST_MIRROR is off)")
         try:
             req = json.loads(msg.get("body") or "")
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             raise Refused("body must be a JSON object naming an op")
         token, login = credential_of(box, config_dir, roster)
         argv = build(req, member_repos(box, config_dir), login)
     except Refused as e:
-        return refusal(e)
-    return (gh or run_gh)(argv, token)
+        return ("refuse", str(e))
+    except Exception as e:                                  # noqa: BLE001
+        return ("refuse", "the host could not read this ask: %s" % type(e).__name__)
+    try:
+        rc, out, err = (gh or run_gh)(argv, token)
+    except Exception as e:                                  # noqa: BLE001
+        return ("answer",) + refusal("gh failed on the host: %s" % type(e).__name__)
+    return ("answer", rc, out, err)
 
 
-def handle(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None):
-    rc, out, err = answer(box, msg, config_dir, roster, gh)
-    return deliver(box, msg_id, rc, out, err, command)
+def reply_refusal(box, msg_id, why, path=None):
+    """A refusal through the bus's own reply path: one row, sent on the box's
+    stream with the next line it reads — no thread, no exec into the box."""
+    bus.reply(box, msg_id + ".reply", bus.reply_body(msg_id, TYPE, "rejected", why), path=path)
+
+
+def handle(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None, refuse=None):
+    """Answer one ask whole, here (the pool splits this into its two halves)."""
+    res = answer(box, msg, config_dir, roster, gh)
+    if res[0] == "refuse":
+        (refuse or reply_refusal)(box, msg_id, res[1])
+        return False
+    return deliver(box, msg_id, res[1], res[2], res[3], command)
 
 
 # --------------------------------------------------------------------------
@@ -601,21 +671,32 @@ def handle(box, msg_id, msg, config_dir=None, roster=None, gh=None, command=None
 # --------------------------------------------------------------------------
 
 class Reads:
-    """WORKERS threads answering asks box by box in turn. Per box: at most
-    MAX_QUEUED waiting and MAX_RUNNING running, and at most RATE_MAX asks a
-    RATE_WINDOW_S; an ask past either is answered with a refusal at once."""
+    """Asks answered box by box in turn, in two halves on threads of their
+    own: WORKERS run gh (at most MAX_RUNNING per box), DELIVERERS write the
+    answers into the boxes (at most one per box at once, DELIVER_TIMEOUT_S
+    each). A box with DELIVER_BACKLOG answers not yet delivered is not run
+    for, so a box whose door hangs holds one deliverer and nothing else.
+    Per box at most MAX_QUEUED waiting and RATE_MAX asks a RATE_WINDOW_S; past
+    either, the ask is refused through the bus's reply, at once, in the
+    caller — never a thread per ask."""
 
-    def __init__(self, run=None, refuse=None, workers=WORKERS, clock=time.time, start=True):
-        self._run = run or (lambda box, mid, msg: handle(box, mid, msg))
-        self._refuse = refuse or (lambda box, mid, why: deliver(box, mid, *refusal(why)))
+    def __init__(self, run=None, deliver_fn=None, refuse=None, workers=WORKERS, deliverers=DELIVERERS,
+                 clock=time.time, start=True):
+        self._run = run or (lambda box, mid, msg: answer(box, msg))
+        self._deliver = deliver_fn or (lambda box, mid, rc, out, err: deliver(box, mid, rc, out, err))
+        self._refuse = refuse or reply_refusal
         self._queues = collections.OrderedDict()
+        self._answers = collections.OrderedDict()
         self._running = collections.Counter()
+        self._delivering = collections.Counter()
         self._seen = collections.defaultdict(collections.deque)
         self._cv = threading.Condition()
         self._clock = clock
         if start:
             for i in range(workers):
-                threading.Thread(target=self._worker, daemon=True, name="ghread-%d" % i).start()
+                threading.Thread(target=self._worker, daemon=True, name="ghread-run-%d" % i).start()
+            for i in range(deliverers):
+                threading.Thread(target=self._deliverer, daemon=True, name="ghread-deliver-%d" % i).start()
 
     def submit(self, box, msg_id, msg):
         """True when queued; False when refused (and the refusal is sent)."""
@@ -633,10 +714,10 @@ class Reads:
             else:
                 seen.append(now)
                 self._queues.setdefault(box, collections.deque()).append((msg_id, msg))
-                self._cv.notify()
+                self._cv.notify_all()
         if why is None:
             return True
-        threading.Thread(target=self._refuse_safely, args=(box, msg_id, why), daemon=True).start()
+        self._refuse_safely(box, msg_id, why)
         return False
 
     def _refuse_safely(self, box, msg_id, why):
@@ -645,11 +726,14 @@ class Reads:
         except Exception as e:                              # noqa: BLE001
             bus._log("%s: gh-read %s refusal failed: %s" % (box, msg_id, e))
 
+    def _backlog(self, box):
+        return len(self._answers.get(box, ())) + self._delivering[box]
+
     def take(self):
-        """The next (box, id, msg) in turn, or None; the caller holds _cv."""
+        """The next (box, id, msg) to run, in turn, or None; the caller holds _cv."""
         for box in list(self._queues):
             q = self._queues[box]
-            if q and self._running[box] < MAX_RUNNING:
+            if q and self._running[box] < MAX_RUNNING and self._backlog(box) < DELIVER_BACKLOG:
                 mid, msg = q.popleft()
                 if not q:
                     del self._queues[box]
@@ -659,9 +743,36 @@ class Reads:
                 return box, mid, msg
         return None
 
-    def done(self, box):
+    def take_answer(self):
+        """The next (box, id, answer) to deliver, one per box, in turn; the caller holds _cv."""
+        for box in list(self._answers):
+            q = self._answers[box]
+            if q and not self._delivering[box]:
+                mid, ans = q.popleft()
+                if not q:
+                    del self._answers[box]
+                else:
+                    self._answers.move_to_end(box)
+                self._delivering[box] += 1
+                return box, mid, ans
+        return None
+
+    def done(self, box, mid=None, result=None):
+        """A run finished: its answer queued for delivery, or its refusal sent."""
+        refuse = None
         with self._cv:
             self._running[box] -= 1
+            if result is not None and result[0] == "answer":
+                self._answers.setdefault(box, collections.deque()).append((mid, result[1:]))
+            elif result is not None:
+                refuse = result[1]
+            self._cv.notify_all()
+        if refuse is not None:
+            self._refuse_safely(box, mid, refuse)
+
+    def delivered(self, box):
+        with self._cv:
+            self._delivering[box] -= 1
             self._cv.notify_all()
 
     def _worker(self):
@@ -672,12 +783,28 @@ class Reads:
                     self._cv.wait()
                     job = self.take()
             box, mid, msg = job
+            result = None
             try:
-                self._run(box, mid, msg)
+                result = self._run(box, mid, msg)
             except Exception as e:                          # noqa: BLE001
-                bus._log("%s: gh-read %s failed: %s: %s" % (box, mid, type(e).__name__, e))
+                result = ("refuse", "the host could not answer: %s" % type(e).__name__)
             finally:
-                self.done(box)
+                self.done(box, mid, result)
+
+    def _deliverer(self):
+        while True:
+            with self._cv:
+                job = self.take_answer()
+                while job is None:
+                    self._cv.wait()
+                    job = self.take_answer()
+            box, mid, (rc, out, err) = job
+            try:
+                self._deliver(box, mid, rc, out, err)
+            except Exception as e:                          # noqa: BLE001
+                bus._log("%s: gh-read %s delivery failed: %s: %s" % (box, mid, type(e).__name__, e))
+            finally:
+                self.delivered(box)
 
 
 _reads = None
@@ -685,8 +812,9 @@ _reads_lock = threading.Lock()
 
 
 def register():
-    # No payload kept: the event log says a member read, not what (#1024).
-    bus.register_type(TYPE, ROLES, REQUIRED, payload=False)
+    # Judged by check() before it is stored as accepted; no payload kept: the
+    # event log says a member read, not what (#1024).
+    bus.register_type(TYPE, ROLES, REQUIRED, check=check, payload=False)
 
 
 def on_message(box, mtype, msg, msg_id=None, reads=None):

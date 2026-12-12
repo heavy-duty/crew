@@ -790,8 +790,8 @@ def serve(bind, port, user, password, interval):
             fleet.on_box_up.append(bus.Bus(on_accept=[maintain.asks().from_message,
                                                       rerun.on_message,
                                                       merge.on_message,
-                                                      ask.on_message,
-                                                      ghread.on_message]).start().poke)
+                                                      ghread.on_message,
+                                                      ask.on_message]).start().poke)
             # Asks accepted before a restart and not yet answered; and
             # bus asks (#1016) stored but never admitted (no `open` reply).
             try:

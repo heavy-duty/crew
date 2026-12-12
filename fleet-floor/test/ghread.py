@@ -122,7 +122,9 @@ try:
     t("registry-builder-may-send", True, "builder" in spec["roles"])
     t("registry-forensics-may-send", True, "forensics" in spec["roles"])
     t("registry-body-required", ("body",), spec["required"])
-    body = json.dumps(["pr", "view", "1"])
+    t("registry-checked-at-judge", ghread.check, spec["check"])
+    t("registry-no-payload", False, spec["payload"])
+    body = json.dumps({"op": "pr_view", "repo": "acme/app", "pr": 1})
     t("bus-accepts-from-builder", "accepted",
       bus.judge(json.dumps({"type": "gh-read", "body": body}).encode(), ["builder"])[1])
     t("bus-refuses-from-service-stream", "rejected",
@@ -226,6 +228,32 @@ try:
     t("finding4-api-other-fork", True, is_refused(b_, {"op": "api_get", "path": "repos/someone/app"}))
     t("finding4-pr-url", True, is_refused(b_, {"op": "pr_view", "pr": "https://github.com/other/x/pull/1"}))
     t("finding4-gql-select-other", True, is_refused(b_, dict(own, select=[{"g": "orgs", "n": 1}])))
+    # Round 2, finding 5: only the repository resources a member reads.
+    for path in ("repos/acme/app", "repos/acme/app/pulls/3/reviews", "repos/acme/app/issues/3/timeline",
+                 "repos/acme/app/commits/abc/check-runs", "repos/acme/app/compare/a...b", "repos/acme/app/contents/x/y",
+                 "repos/acme/app/branches", "repos/acme/app/git/matching-refs/heads/b", "repos/acme/app/check-suites/1",
+                 "repos/acme/app/statuses/abc", "repos/acme/app/actions/runs/9/logs", "repos/acme/app/actions/jobs/9/logs",
+                 "repos/acme/app/labels", "repos/acme/app/releases", "repos/acme/app/forks"):
+        t("r2-finding5-api-allows-" + path.split("/", 3)[-1][:30], "accepted", refused(b_, {"op": "api_get", "path": path}))
+    for path in ("repos/acme/app/actions/variables", "repos/acme/app/actions/secrets", "repos/acme/app/secret-scanning/alerts",
+                 "repos/acme/app/keys", "repos/acme/app/hooks", "repos/acme/app/collaborators", "repos/acme/app/actions",
+                 "repos/acme/app/actions/artifacts", "repos/acme/app/invitations", "repos/acme/app/environments"):
+        t("r2-finding5-api-refuses-" + path.split("/", 3)[-1][:30], True, is_refused(b_, {"op": "api_get", "path": path}))
+    # Round 2, finding 6: ASCII digits only.
+    for v in ("\u00b2", "\u0663", "\uff13", "1\u0663"):
+        t("r2-finding6-unicode-digit-number-%r" % v, True, is_refused(b_, {"op": "issue_view", "number": v}))
+        t("r2-finding6-unicode-digit-pr-%r" % v, True, is_refused(b_, {"op": "pr_view", "pr": v}))
+    t("r2-finding6-ascii-number", "accepted", refused(b_, {"op": "issue_view", "number": "42"}))
+    t("r2-finding6-number-too-long", True, is_refused(b_, {"op": "run_view", "run": "1" * 20}))
+    # Round 2, finding 9: a selection is 1 to 20 groups, given either way.
+    one = {"g": "headRefOid", "n": 0}
+    t("r2-finding9-select-empty", True, is_refused(b_, dict(own, select=[])))
+    t("r2-finding9-select-21", True, is_refused(b_, dict(own, select=[one] * 21)))
+    t("r2-finding9-select-20", "accepted", refused(b_, dict(own, select=[one] * 20)))
+    t("r2-finding9-select-not-list", True, is_refused(b_, dict(own, select={"g": "id"})))
+    t("r2-finding9-query-21-groups", True, is_refused(ghread.gql_select, gq % " ".join(["headRefOid"] * 21)))
+    t("r2-finding9-query-20-groups", 20, len(ghread.gql_select(gq % " ".join(["headRefOid"] * 20))))
+
     # The engine's shipped queries all fit the shape (duty-builder.sh, as run).
     import re as _re
     src = open(os.path.join(ROOT, "shared", "lib", "duty-builder.sh")).read()
@@ -288,16 +316,31 @@ try:
     t("gh-status-carried", b"4\n", landed("m2")[2])
     os.unlink(os.path.join(TMP, "gh.rc"))
 
+    # Refusals go through the bus's reply (one row), never an exec into the box.
+    said = {}
+    rec = lambda box, mid, why: said.__setitem__(mid, why)  # noqa: E731
     n_before = sum(1 for _ in open(GHLOG))
-    ghread.handle("b1", "m3", {"body": json.dumps({"op": "pr_merge", "pr": 1})}, command=door)
-    out, err, rc = landed("m3")
-    t("refusal-delivered", (b"", b"1\n"), (out, rc))
-    t("refusal-says-why", True, b"the host refused this read" in err and b"not a read this host answers" in err)
+    ghread.handle("b1", "m3", {"body": json.dumps({"op": "pr_merge", "pr": 1})}, command=door, refuse=rec)
+    t("refusal-not-delivered-by-exec", None, landed("m3"))
+    t("refusal-says-why", True, "not a read this host answers" in said.get("m3", ""))
     t("refusal-never-runs-gh", n_before, sum(1 for _ in open(GHLOG)))
-    ghread.handle("b2", "m4", {"body": json.dumps({"op": "issue_view", "number": 3})}, command=door)
-    t("no-credential-delivered-as-refusal", True, b"crew creds assign b2" in landed("m4")[1])
-    ghread.handle("b1", "m5", {"body": "not json"}, command=door)
-    t("bad-body-refused", b"1\n", landed("m5")[2])
+    ghread.handle("b2", "m4", {"body": json.dumps({"op": "issue_view", "number": 3})}, command=door, refuse=rec)
+    t("no-credential-refused-by-name", True, "crew creds assign b2" in said.get("m4", ""))
+    ghread.handle("b1", "m5", {"body": "not json"}, command=door, refuse=rec)
+    t("bad-body-refused", True, "JSON object" in said.get("m5", ""))
+    # Whatever else goes wrong is said too: the shim never waits out its 120 s.
+    def boom(*a):
+        raise KeyError("x")
+    ghread.handle("b1", "m5b", {"body": json.dumps({"op": "user"})}, command=door, refuse=rec, roster=boom)
+    t("finding6-unexpected-error-refused", True, "could not read this ask: " in said.get("m5b", ""))
+    ghread.handle("b1", "m5c", {"body": json.dumps({"op": "user"})}, command=door, refuse=rec, gh=boom)
+    t("finding6-gh-error-answered", True, b"gh failed on the host" in (landed("m5c") or (b"", b""))[1])
+    # The reply path itself: a row the bus sends on the box's stream.
+    rstore = os.path.join(TMP, "replies.sqlite")
+    ghread.reply_refusal("b1", "m5d", "a reason", path=rstore)
+    owed = dict(bus.owed_replies("b1", path=rstore))
+    t("refusal-is-a-bus-reply", ("rejected", "a reason", "gh-read"),
+      tuple(json.loads(owed.get("m5d.reply", "{}")).get(k) for k in ("outcome", "reason", "type")))
 
     open(os.path.join(TMP, "gh.big"), "w").write("64")
     old_max = ghread.MAX_OUT
@@ -314,8 +357,9 @@ try:
     with open(os.path.join(CONF, "fleet.conf"), "w") as f:
         f.write("HOST_MIRROR=0\n")
     n_before = sum(1 for _ in open(GHLOG))
-    ghread.handle("b1", "m7", {"body": json.dumps({"op": "issue_view", "number": 3})}, command=door)
-    t("switch-off-refused", True, b"HOST_MIRROR is off" in landed("m7")[1])
+    ghread.handle("b1", "m7", {"body": json.dumps({"op": "issue_view", "number": 3})}, command=door, refuse=rec)
+    t("switch-off-refused", True, "HOST_MIRROR is off" in said.get("m7", ""))
+    t("switch-off-check-refuses", True, "HOST_MIRROR is off" in (ghread.check({"body": json.dumps({"op": "user"})}) or ""))
     t("switch-off-never-runs-gh", n_before, sum(1 for _ in open(GHLOG)))
     with open(os.path.join(CONF, "fleet.conf"), "w") as f:
         f.write("HOST_MIRROR=1\n")
@@ -326,24 +370,52 @@ try:
       (subprocess.run(door("b1", "m8"), input=b"CREW-GH 1 0 10 0\nabc", stdout=subprocess.DEVNULL,
                       stderr=subprocess.DEVNULL).returncode, landed("m8")))
 
-    # --- the pool: no one box takes it (finding 5) ------------------------------
+    from floor import boxentry as _be
+    _orig_exec = _be.box_exec
+    _be.box_exec = lambda box, *a: list(a)
+    try:
+        t("r2-finding2-door-no-login-shell", ["bash", "--noprofile", "--norc", "-c", ghread.DELIVER_SCRIPT, "m"],
+          ghread.deliver_command("b1", "m"))
+    finally:
+        _be.box_exec = _orig_exec
+    # --- the bus's judge: the form is checked before anything is spent ---------
+    ghread.register()
+    judge = lambda body: bus.judge(json.dumps({"type": "gh-read", "body": body}).encode(), ["builder"])  # noqa: E731
+    t("judge-accepts-a-read", "accepted", judge(json.dumps({"op": "pr_view", "repo": "acme/app", "pr": 3}))[1])
+    t("judge-refuses-unknown-op", ("rejected", True),
+      (judge(json.dumps({"op": "pr_merge"}))[1], "not a read" in judge(json.dumps({"op": "pr_merge"}))[2]))
+    t("judge-refuses-bad-field", "rejected", judge(json.dumps({"op": "pr_view", "pr": "-Fx"}))[1])
+    t("judge-refuses-not-json", "rejected", judge("nope")[1])
+    t("judge-refuses-other-resource", "rejected", judge(json.dumps({"op": "api_get", "path": "repos/acme/app/keys"}))[1])
+
+    # --- the pool: no one box takes it ------------------------------------------
+    import threading as _th
     ran, refusals, now = [], [], [1000.0]
-    pool = ghread.Reads(run=lambda box, mid, m: ran.append((box, mid)),
-                        refuse=lambda box, mid, why: refusals.append((box, mid, why)),
+    ok = lambda box, mid, m: (ran.append((box, mid)), ("answer", 0, b"", b""))[1]  # noqa: E731
+    pool = ghread.Reads(run=ok, refuse=lambda box, mid, why: refusals.append((box, mid, why)),
                         clock=lambda: now[0], start=False)
     for i in range(ghread.MAX_QUEUED):
         pool.submit("b1", "q%d" % i, msg)
     t("pool-queue-cap-accepts", True, pool.submit("b2", "other", msg))
     t("finding5-queue-cap-refuses", False, pool.submit("b1", "over", msg))
-    _time.sleep(0.2)
-    t("finding5-queue-cap-refusal-sent", True, any(r[1] == "over" and "waiting" in r[2] for r in refusals))
+    t("finding5-queue-cap-refusal-sent-at-once", True, any(r[1] == "over" and "waiting" in r[2] for r in refusals))
     with pool._cv:
-        order = [pool.take()[0] for _ in range(3)]
-    t("pool-takes-boxes-in-turn", ["b1", "b2", "b1"], order)
+        order = [pool.take()[0], pool.take()[0]]
+        t("pool-running-cap", None, pool.take())
+    t("pool-takes-boxes-in-turn", ["b1", "b2"], order)
+    t("pool-workers-over-twice-running", True, ghread.WORKERS > 2 * ghread.MAX_RUNNING or ghread.MAX_RUNNING == 1)
+    pool.done("b1", "q0", ("answer", 0, b"", b""))
+    pool.done("b2", "other", ("refuse", "no"))
+    t("pool-run-refusal-replied", True, ("b2", "other", "no") in refusals)
     with pool._cv:
-        t("pool-running-cap", None if ghread.MAX_RUNNING == 2 else "x", pool.take())
-    pool.done("b1")
-    rate = ghread.Reads(run=lambda *a: None, refuse=lambda box, mid, why: refusals.append((box, mid, why)),
+        job = pool.take()
+    pool.done(job[0], job[1], ("answer", 0, b"", b""))
+    with pool._cv:
+        t("pool-backlog-holds-box", None, pool.take())
+        a1 = pool.take_answer()
+        t("pool-one-delivery-per-box", None, pool.take_answer())
+    pool.delivered(a1[0])
+    rate = ghread.Reads(run=ok, refuse=lambda box, mid, why: refusals.append((box, mid, why)),
                         clock=lambda: now[0], start=False)
     for i in range(ghread.RATE_MAX):
         rate.submit("b3", "r%d" % i, msg)
@@ -353,7 +425,63 @@ try:
     t("finding5-rate-refuses", False, rate.submit("b3", "r-over", msg))
     now[0] += ghread.RATE_WINDOW_S + 1
     t("finding5-rate-window-passes", True, rate.submit("b3", "r-later", msg))
-    live = ghread.Reads(run=lambda box, mid, m: ran.append((box, mid)), refuse=lambda *a: None, workers=1)
+
+    # Round 2, finding 2: 3000 asks from one box cost no thread each.
+    before = _th.active_count()
+    flood_refused = []
+    flood = ghread.Reads(run=lambda *a: (_time.sleep(0.5), ("answer", 0, b"", b""))[1],
+                         deliver_fn=lambda *a: None, refuse=lambda box, mid, why: flood_refused.append(mid))
+    peak = 0
+    for i in range(3000):
+        flood.submit("h", "f%d" % i, msg)
+        peak = max(peak, _th.active_count())
+    t("r2-finding2-threads-bounded", True, peak - before <= ghread.WORKERS + ghread.DELIVERERS)
+    t("r2-finding2-flood-refused", True, len(flood_refused) >= 3000 - ghread.MAX_QUEUED - 1)
+
+    # Round 2, finding 3: two boxes whose doors hang do not hold a third back
+    # past one gh run.
+    RUN_S, HANG_S = 0.3, 3.0
+    got = {}
+    def slow_run(box, mid, m):
+        _time.sleep(RUN_S)
+        return ("answer", 0, b"", b"")
+    def door_of(box, mid, rc, out, err):
+        if box.startswith("hostile"):
+            _time.sleep(HANG_S)
+        got.setdefault(mid, _time.time())
+    fair = ghread.Reads(run=slow_run, deliver_fn=door_of, refuse=lambda *a: None)
+    for i in range(10):
+        fair.submit("hostile1", "x1-%d" % i, msg)
+        fair.submit("hostile2", "x2-%d" % i, msg)
+    _time.sleep(RUN_S * 2 + 0.2)          # both hostile doors are hanging by now
+    t0 = _time.time()
+    fair.submit("good", "g1", msg)
+    for _ in range(100):
+        if "g1" in got:
+            break
+        _time.sleep(0.05)
+    t("r3-finding3-third-box-not-starved", True, "g1" in got and got["g1"] - t0 < RUN_S + 1.0)
+
+    # ... nor two whose gh reads are slow.
+    started = {}
+    def slow_hostile(box, mid, m):
+        started.setdefault(mid, _time.time())
+        _time.sleep(HANG_S if box.startswith("hostile") else RUN_S)
+        return ("answer", 0, b"", b"")
+    fair2 = ghread.Reads(run=slow_hostile, deliver_fn=lambda *a: None, refuse=lambda *a: None)
+    for i in range(10):
+        fair2.submit("hostile1", "y1-%d" % i, msg)
+        fair2.submit("hostile2", "y2-%d" % i, msg)
+    _time.sleep(0.2)
+    t0 = _time.time()
+    fair2.submit("good", "g2", msg)
+    for _ in range(100):
+        if "g2" in started:
+            break
+        _time.sleep(0.05)
+    t("r3-finding3-slow-gh-not-starving", True, "g2" in started and started["g2"] - t0 < 0.5)
+
+    live = ghread.Reads(run=ok, deliver_fn=lambda *a: None, refuse=lambda *a: None, workers=1, deliverers=1)
     live.submit("b1", "live1", msg)
     for _ in range(50):
         if ("b1", "live1") in ran:
