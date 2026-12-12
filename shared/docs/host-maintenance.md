@@ -462,11 +462,16 @@ chains to the repository's own (its `core.hooksPath`, husky's say, or
   annotated tag's whole object down a chain of tags. A Git LFS pointer is
   blocked: git-lfs uploads its content outside the gate.
 - **Content decides, not names.** A token in content refuses the push as a
-  secret. A secret-shaped path (`.npmrc`, `*credentials*`, `*.key`,
-  `.env.test`) whose content holds no token passes, except the names that
-  are a secret by convention (`.env`, `.env.local`, `.env.production`,
-  `id_rsa`, `id_ed25519`, `*.p12`, `*.pfx`, `credentials.json`): those are
-  `PUSH BLOCKED`, asking the session to confirm the file holds none. In a
+  secret. A secret-shaped path (`.npmrc`, `*credentials*.sh`, a `*.pem`
+  certificate) whose content holds no token passes, except the names that
+  are a secret by convention, whose secret often has no token shape (a
+  database password, a DER key): every `.env*` but `.env.example`,
+  `.env.sample` and `.env.template`; `.netrc`, `.pgpass`, `.pypirc`,
+  `.git-credentials`, `credentials.json`, `.kube/config`; `id_rsa`,
+  `id_dsa`, `id_ecdsa`, `id_ed25519`, `*.key`, `*.p8`, `*.ppk`, `*.p12`,
+  `*.pfx`, `*.jks`, `*.keystore`, `*.kdbx`. Those are `PUSH BLOCKED`, asking
+  the session to confirm the file holds none. Names are read as git stores
+  them, never as it quotes them, and binary content byte for byte. In a
   ref or file name the `sk-` shape needs a real key's length and mix, so
   `fix/sk-learn-compatibility-pin` passes; a refused ref name is fixed by
   pushing under another name.
@@ -476,7 +481,9 @@ chains to the repository's own (its `core.hooksPath`, husky's say, or
   `url.<base>.insteadOf` could still redirect), fetched fresh before every
   push into the gate's cache (`refs/crew-push-gate/cache/`, `--prune`, kept
   so the next push fetches only what is new; never published: a push of it,
-  `--mirror` included, is blocked). Everything reachable from them is
+  as source or target, `--mirror` included, is blocked). A fetch gets five
+  minutes; outside a terminal it runs in a process group of its own, so a
+  timeout kills its remote helper too. Everything reachable from them is
   subtracted, so upstream history is never read as the builder's. Local
   `refs/remotes/*` are never trusted. When that cannot be established (a
   fetch fails, or the commits to read reach a shallow clone's boundary) the

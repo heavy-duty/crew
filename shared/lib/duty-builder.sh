@@ -1264,13 +1264,20 @@ _wt_line_secret() {
 }
 
 # _wt_scan_tagged FILE — FILE holds `TAG<tab>LINE` lines; prints each TAG
-# with a line that holds a real token, once.
+# with a line that holds a real token, once. The lines are read byte for byte
+# (LC_ALL=C, in the loop's own subshell): under a UTF-8 locale bash's `read`
+# drops a line that ends in an incomplete multibyte sequence, which is about
+# every other line of a binary file (#1006 r3). A last line with no newline
+# is read too.
 _wt_scan_tagged() {
   local f line
   { LC_ALL=C grep -aE -- "	.*($WT_TOKEN_RE)" "$1"; LC_ALL=C grep -aiE -- "	.*($WT_TOKEN_RE_I)" "$1"; } 2>/dev/null \
-    | sort -u | while IFS=$'\t' read -r f line; do
-        _wt_line_secret "$line" && printf '%s\n' "$f"
-      done | sort -u
+    | LC_ALL=C sort -u | {
+        LC_ALL=C
+        while IFS=$'\t' read -r f line || [ -n "$f$line" ]; do
+          _wt_line_secret "$line" && printf '%s\n' "$f"
+        done
+      } | LC_ALL=C sort -u
 }
 
 # _wt_secret_hits PATH SPEC… — what a push from PATH would publish, read for
@@ -1359,11 +1366,13 @@ _wt_secret_hits() {
 #
 # CONTENT DECIDES, NOT NAMES (#1006 r2). A token in content is a secret. A
 # secret-SHAPED PATH alone is not: `.npmrc`, `scripts/credentials-check.sh`
-# and key fixtures are everyday files in a repository. Its content is read
-# like any other; holding no token it passes, except the few names that are
-# nothing but a secret by convention (.env, .env.local, .env.production,
-# id_rsa, id_ed25519, *.p12, *.pfx, credentials.json), which are BLOCKED —
-# asked about, not taken for a secret. A ref or file name is weighed by
+# and PEM certificates are everyday files in a repository. Its content is
+# read like any other; holding no token it passes, except the names that are
+# nothing but a secret by convention (_wt_high_risk_name: every .env* but a
+# template, .netrc, .pgpass, a private key or a keystore, …), which are
+# BLOCKED — asked about, not taken for a secret: their secret often has no
+# token shape (a database password, a DER key). Names are read as git
+# stores them (-z), never as it quotes them for a terminal. A ref or file name is weighed by
 # _wt_name_secret: the `sk-` shape there needs a real key's length and mix,
 # so `fix/sk-learn-compatibility-pin` is a branch, not a key.
 #
@@ -1409,16 +1418,43 @@ _wt_name_secret() {
   return 1
 }
 
-# _wt_high_risk_name PATH — 0 for the names that are a secret by convention.
+# _wt_high_risk_name PATH — 0 for the names that are a secret by convention:
+# every .env* but a template (as _wt_secret_path exempts them), the files
+# tools keep a password in, and private keys and keystores (#1006 r3).
 _wt_high_risk_name() {
-  local b="${1##*/}"; b="${b,,}"
-  case "$b" in .env|.env.local|.env.production|id_rsa|id_ed25519|*.p12|*.pfx|credentials.json) return 0 ;; esac
+  local p="${1,,}" b
+  b="${p##*/}"
+  case "/$p" in */.kube/config) return 0 ;; esac
+  case "$b" in
+    .env.example|.env.sample|.env.template) return 1 ;;
+    .env*|.netrc|.pgpass|.pypirc|.git-credentials|credentials.json) return 0 ;;
+    id_rsa|id_dsa|id_ecdsa|id_ed25519|*.key|*.p8|*.ppk|*.p12|*.pfx|*.jks|*.keystore|*.kdbx) return 0 ;;
+  esac
   return 1
 }
 
-# _wt_gate_fetch PATH URL NS — mirror URL's branches and tags into NS.
+# _wt_shown_path PATH — PATH on one line: a newline or tab in a name is
+# written as \n or \t, so a hit stays one line.
+_wt_shown_path() { local p="${1//$'\n'/\\n}"; printf '%s' "${p//$'\t'/\\t}"; }
+
+# _wt_gate_fetch PATH URL NS — mirror URL's branches and tags into NS, in at
+# most WT_GATE_FETCH_TIMEOUT seconds (300).
+#
+# A timeout must take the fetch's whole process group with it: git hands the
+# transfer to a helper (git-remote-https, ssh), and with `timeout
+# --foreground` only git itself is signalled — the helper lives on, holding
+# the connection (#1006 r3). Without --foreground, timeout puts the fetch in
+# a process group of its own and signals the group. The trade-off: a group of
+# its own is not the terminal's, so a person's Ctrl-C at a terminal reaches
+# git and the hook, not the fetch, which then runs out its time. So the group
+# is used whenever stderr is not a terminal — a session, the engine — and
+# --foreground only for a person at one, who can Ctrl-C. --kill-after: a
+# helper that ignores TERM is killed.
 _wt_gate_fetch() {
-  GIT_TERMINAL_PROMPT=0 timeout --foreground 300 git -C "$1" -c gc.auto=0 -c maintenance.auto=false \
+  local secs="${WT_GATE_FETCH_TIMEOUT:-300}" fg=()
+  [[ "$secs" =~ ^[1-9][0-9]{0,4}$ ]] || secs=300
+  [ ! -t 2 ] || fg=(--foreground)
+  GIT_TERMINAL_PROMPT=0 timeout ${fg[@]+"${fg[@]}"} --kill-after=10 "$secs" git -C "$1" -c gc.auto=0 -c maintenance.auto=false \
     fetch -q --prune --no-tags --no-write-fetch-head --no-recurse-submodules \
     "$2" "+refs/heads/*:$3/heads/*" "+refs/tags/*:$3/tags/*" </dev/null >/dev/null 2>&1
 }
@@ -1466,25 +1502,29 @@ _wt_push_gate_hits() {
   fi
   if [ -z "$hits" ]; then
     raw="$(_wt_secret_hits "$path" "revs:$revs")"
-    # A secret-shaped path is weighed by its content (read just above): a
-    # token in it is already a hit; clean, only a high-risk name is asked about.
+    # A secret-shaped path is weighed by its content (read just above), not
+    # by its name: _wt_secret_hits' own path lines are dropped.
     while IFS= read -r f; do
       case "$f" in
-        "") ;;
-        "secret-shaped path: "*)
-          p="${f#secret-shaped path: }"
-          grep -qxF -- "token-shaped content in: $p" <<<"$raw" && continue
-          _wt_high_risk_name "$p" && hits="${hits:+$hits$'\n'}blocked: a file that is a secret by its name, with no token in it: $p" ;;
+        ""|"secret-shaped path: "*) ;;
         *) hits="${hits:+$hits$'\n'}$f" ;;
       esac
     done <<<"$raw"
+    # Every name the pushed commits add, as git stores it (-z: no quoting):
+    # one that is a secret by convention, with no token found in it, is
+    # asked about.
+    while IFS= read -r -d '' p; do
+      if [ -z "$p" ] || ! _wt_high_risk_name "$p"; then continue; fi
+      grep -qxF -- "token-shaped content in: $p" <<<"$raw" && continue
+      hits="${hits:+$hits$'\n'}blocked: a file that is a secret by its name, with no token in it: $(_wt_shown_path "$p")"
+    done < <("${g[@]}" log --stdin --no-renames --diff-merges=first-parent --diff-filter=A --format= --name-only -z <"$revs" 2>/dev/null)
     # The names a push publishes: its refs, every name a commit touches.
     for f in "${refnames[@]}"; do
       ! _wt_name_secret "$f" || { hits="${hits:+$hits$'\n'}token-shaped ref name"; break; }
     done
-    while IFS= read -r f; do
+    while IFS= read -r -d '' f; do
       [ -n "$f" ] && _wt_name_secret "$f" && { hits="${hits:+$hits$'\n'}token-shaped file name"; break; }
-    done < <("${g[@]}" log --stdin --no-renames --format= --name-only <"$revs" 2>/dev/null | sort -u)
+    done < <("${g[@]}" log --stdin --no-renames --format= --name-only -z <"$revs" 2>/dev/null)
     # Who made every commit.
     "${g[@]}" log --stdin --format='author or committer %h%x09%an <%ae> %cn <%ce>' <"$revs" 2>/dev/null >"$tagged"
     # Every annotated tag's whole object, down the chain.

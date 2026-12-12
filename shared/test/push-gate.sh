@@ -134,7 +134,9 @@ git -C "$DUTY_DIR/work/r" update-ref refs/crew-push-gate/99-1/t/heads/x HEAD
 git -C "$DUTY_DIR/work/r" update-ref refs/crew-push-gate/cache/up/heads/main HEAD
 bash "$PG_GATE" --install "$PG_HOOKS" >/dev/null
 t install-sweeps-stale-gate-refs "refs/crew-push-gate/cache/up/heads/main" "$(git -C "$DUTY_DIR/work/r" for-each-ref --format='%(refname)' refs/crew-push-gate/)"
-t fetch-dies-with-its-hook 1 "$(grep -c 'timeout --foreground 300 git' "$SHARED/lib/duty-builder.sh")"
+# A person at a terminal keeps Ctrl-C on the fetch (--foreground); anything
+# else gets a group of its own, killed whole on timeout (tested below).
+t fetch-foreground-only-at-a-terminal 1 "$(grep -c '\[ ! -t 2 \] || fg=(--foreground)' "$SHARED/lib/duty-builder.sh")"
 t release-names-the-push-gate 1 "$(grep -c 'refused by its lane (budget, breaker or push gate)' "$SHARED/lib/duty-release.sh")"
 # The duty tick verifies too, and says so.
 chmod u+w "$PG_HOOKS"; rm -f "$PG_HOOKS/commit-msg"; chmod 0555 "$PG_HOOKS"
@@ -209,11 +211,15 @@ pg_push "$R" --mirror "$TMP/mirror.git"
 t mirror-blocked 1 "$PG_RC"
 t mirror-says-its-own-refs 1 "$(grep -c 'push BLOCKED by check_own_refs — this push would publish the push gate' <<<"$PG_ERR")"
 t mirror-nothing-pushed 0 "$(git -C "$TMP/mirror.git" for-each-ref | wc -l)"
+# ... nor by name as the SOURCE of a push (#1006 r3).
+pg_cref="$(git -C "$R" for-each-ref --count=1 --format='%(refname)' refs/crew-push-gate/cache/)"
+pg_push "$R" fork "$pg_cref:refs/heads/leak"
+t own-ref-as-source-blocked 1 "$(grep -c 'push BLOCKED by check_own_refs' <<<"$PG_ERR")"
+t own-ref-as-source-not-pushed no "$(pg_has "$R.git" leak)"
 # Paths and names that only look like secrets: content decides.
 pg_commit "$R" .npmrc 'engine-strict=true'
 mkdir -p "$R/scripts"; pg_commit "$R" scripts/credentials-check.sh 'echo checking' 'add check'
-mkdir -p "$R/fixtures"; pg_commit "$R" fixtures/test.key 'not a key at all' 'add fixture'
-pg_commit "$R" .env.test 'A=1' 'test env'
+mkdir -p "$R/fixtures"; pg_commit "$R" fixtures/cert.pem 'a certificate, no key' 'add fixture'
 pg_push "$R" fork HEAD:refs/heads/fix/sk-learn-compatibility-pin
 t secret-shaped-paths-with-clean-content-go 0 "$PG_RC"
 t sk-like-branch-name-goes yes "$(pg_has "$R.git" fix/sk-learn-compatibility-pin)"
@@ -375,6 +381,78 @@ git -C "$R" checkout -qb build/5-example
 pg_commit "$R" .env.example A=
 pg_push "$R" fork build/5-example
 t env-example-goes 0 "$PG_RC"
+
+# --- every name that is a secret by convention is asked about (#1006 r3) --------
+# Each with content no token shape matches: a database password, a DER key.
+R="$(pg_repo highrisk)"
+for pg_n in .env.staging .env.test .envrc .netrc .pgpass .pypirc .git-credentials credentials.json \
+  id_dsa id_ecdsa store.jks app.keystore vault.kdbx .kube/config server.key AuthKey.p8 putty.ppk cert.p12; do
+  git -C "$R" checkout -q -B hr main
+  mkdir -p "$R/$(dirname "$pg_n")"
+  pg_commit "$R" "$pg_n" 'machine db.internal login app password hunter2' "add $pg_n"
+  pg_push "$R" fork hr
+  t "high-risk-blocked:$pg_n" "1 no" "$(grep -c "push BLOCKED by check_secrets — blocked: a file that is a secret by its name, with no token in it: ${pg_n//./\\.}\$" <<<"$PG_ERR") $(pg_has "$R.git" hr)"
+done
+for pg_n in .env.sample .env.template; do
+  git -C "$R" checkout -q -B ok-$pg_n main
+  pg_commit "$R" "$pg_n" 'A=' "add $pg_n"
+  pg_push "$R" fork "ok-$pg_n"
+  t "high-risk-template-goes:$pg_n" 0 "$PG_RC"
+done
+# A name git would quote for a terminal is read as stored: `"`, a newline.
+git -C "$R" checkout -q -B quoted main
+mkdir -p "$R/q\"d"; pg_commit "$R" "q\"d/.env" 'A=1' 'quoted dir'
+pg_push "$R" fork quoted
+t high-risk-quoted-dir-blocked 1 "$(grep -c 'blocked: .*: q"d/\.env$' <<<"$PG_ERR")"
+git -C "$R" checkout -q -B newline main
+pg_commit "$R" $'nl\nserver.key' 'k' 'newline name'
+pg_push "$R" fork newline
+t high-risk-newline-name-blocked 1 "$(grep -c 'blocked: .*: nl\\nserver\.key$' <<<"$PG_ERR")"
+t high-risk-newline-name-not-pushed no "$(pg_has "$R.git" newline)"
+# The record names a harmless ref as itself: the gate's own name rule.
+git -C "$R" checkout -q -B fix/sk-learn-compatibility-pin main
+pg_commit "$R" .env.staging 'A=1'
+pg_push "$R" fork fix/sk-learn-compatibility-pin
+t sk-like-ref-shown-in-the-record 1 "$(grep -c 'PUSH BLOCKED check=check_secrets .*refs=refs/heads/fix/sk-learn-compatibility-pin: blocked' "$DUTY_DIR/duty.log")"
+
+# --- a token in a binary is read under a UTF-8 locale (#1006 r3) ------------------
+# Random bytes around the token: bash's `read` under UTF-8 used to drop a
+# line ending in an incomplete multibyte sequence, about every other one.
+pg_miss=0
+for pg_i in $(seq 1 20); do
+  { printf 'bin%d\t' "$pg_i"; head -c 300 /dev/urandom | tr -d '\n\t\0'; printf ' %s ' "$PG_TOKEN"
+    head -c 300 /dev/urandom | tr -d '\n\t\0'; printf '\n'; } >"$TMP/tagged-bin"
+  [ "$(unset LC_ALL; export LANG=C.UTF-8; _wt_scan_tagged "$TMP/tagged-bin")" = "bin$pg_i" ] || pg_miss=$((pg_miss + 1))
+done
+t binary-token-utf8-no-misses 0 "$pg_miss"
+printf 'last\tk=%s' "$PG_TOKEN" >"$TMP/tagged-last"
+t scan-reads-a-last-line-without-newline last "$(_wt_scan_tagged "$TMP/tagged-last")"
+R="$(pg_repo binary)"
+git -C "$R" checkout -qb build/6-bin
+{ head -c 2000 /dev/urandom; printf '\n%s' "$PG_TOKEN"; head -c 2000 /dev/urandom; } >"$R/blob.bin"
+git -C "$R" add blob.bin; git -C "$R" commit -qm blob
+PG_RC=0
+PG_ERR="$(cd "$R" && unset LC_ALL && LANG=C.UTF-8 env "${PG_ENV[@]}" git push fork build/6-bin 2>&1 >/dev/null)" || PG_RC=$?
+t binary-token-push-refused 1 "$(grep -c 'push REFUSED by check_secrets — token-shaped content in: blob.bin' <<<"$PG_ERR")"
+
+# --- a fetch that times out takes its remote helper with it (#1006 r3) -------------
+mkdir -p "$TMP/bin"
+cat >"$TMP/bin/git-remote-hang" <<'HANG'
+#!/bin/sh
+sleep 1000 &
+echo $! >"$PG_HANG_PID"
+wait
+HANG
+chmod +x "$TMP/bin/git-remote-hang"
+export PG_HANG_PID="$TMP/hang.pid"
+pg_t0="$(date +%s)"
+PATH="$TMP/bin:$PATH" WT_GATE_FETCH_TIMEOUT=2 _wt_gate_fetch "$R" "hang::x" refs/crew-push-gate/cache/hang 2>/dev/null; rc=$?
+t fetch-timeout-fails "yes" "$([ "$rc" -ne 0 ] && echo yes || echo no)"
+t fetch-timeout-in-time yes "$([ $(($(date +%s) - pg_t0)) -lt 30 ] && echo yes || echo no)"
+pg_hp="$(cat "$PG_HANG_PID" 2>/dev/null)"
+t fetch-timeout-helper-read yes "$([ -n "$pg_hp" ] && echo yes || echo no)"
+t fetch-timeout-kills-the-helpers-group no "$([ -n "$pg_hp" ] && kill -0 "$pg_hp" 2>/dev/null && echo yes || echo no)"
+[ -z "$pg_hp" ] || kill "$pg_hp" 2>/dev/null
 
 # --- one bad ref refuses the whole push ------------------------------------------
 R="$(pg_repo multi)"

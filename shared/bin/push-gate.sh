@@ -162,6 +162,9 @@ chain() {
 [ "$HOOK" = pre-push ] || { chain "$@"; exit $?; }
 
 # --- pre-push ------------------------------------------------------------------
+# Bytes, not characters: names and contents are read as git stores them, and
+# a UTF-8 locale would make bash's `read` drop binary lines (#1006 r3).
+export LC_ALL=C
 REMOTE="${1:-}" URL="${2:-${1:-}}"
 LIB="$(dirname "$(dirname "$SELF")")/lib"
 DUTY_DIR="${DUTY_DIR:-$HOME/duty}"
@@ -176,12 +179,14 @@ source "$LIB/duty-builder.sh" >/dev/null 2>&1 || true
 
 # shown TEXT — a URL without a credential written into it.
 shown() { sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@#\1#' <<<"$1"; }
-# shown_refs — the refs pushed, for the record; a token-shaped one redacted.
+# shown_refs — the refs pushed, for the record; a token-shaped one redacted,
+# by the rule the gate weighs a ref name with (_wt_name_secret), so a
+# `fix/sk-learn-…` branch is shown as itself.
 shown_refs() {
   local r out=""
   while read -r _ _ r _; do
     [ -n "$r" ] || continue
-    if ! declare -F _wt_line_secret >/dev/null || _wt_line_secret "$r"; then r="(redacted)"; fi
+    if ! declare -F _wt_name_secret >/dev/null || _wt_name_secret "$r"; then r="(redacted)"; fi
     out="${out:+$out,}$r"
   done <"$IN"
   printf '%s\n' "${out:-?}"
@@ -218,11 +223,13 @@ stop() {
 # new check is a function here and one more name in the list.
 
 # check_own_refs — the gate's own namespace (refs/crew-push-gate/, its cache
-# of what remotes hold) is never published, by `--mirror` or by name.
+# of what remotes hold) is never published, by `--mirror` or by name: neither
+# as the remote ref nor as the source (`git push fork
+# refs/crew-push-gate/cache/up/heads/main:refs/heads/x`).
 check_own_refs() {
-  local r
-  while read -r _ _ r _; do
-    case "$r" in refs/crew-push-gate/*)
+  local l r
+  while read -r l _ r _; do
+    case "$l $r" in refs/crew-push-gate/*|*" refs/crew-push-gate/"*)
       echo "this push would publish the push gate's own refs (refs/crew-push-gate/)"
       echo "Push branches and tags by name, never --mirror."
       return 1 ;;
