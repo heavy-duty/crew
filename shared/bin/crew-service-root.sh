@@ -4,7 +4,8 @@
 # into that folder. Nothing else.
 #
 #   crew-service-root.sh provision <role> <fleet>
-#   crew-service-root.sh stage <role> <fleet> <agent|credential|diagnoses.json>   (the file on stdin)
+#   crew-service-root.sh stage <role> <fleet> <agent|credential|diagnoses.json|findings.json>   (the file on stdin;
+#                                                 the input only the role's own: services.sh service_input)
 #
 # The host runs it directly, from a clean environment, through the box's root
 # door — never through a shell, never with the host's environment:
@@ -25,7 +26,7 @@ PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 022
 
 die() { echo "crew-service-root: $1" >&2; exit "${2:-1}"; }
-usage() { die "usage: crew-service-root.sh provision <role> <fleet> | stage <role> <fleet> <agent|credential|diagnoses.json>" 2; }
+usage() { die "usage: crew-service-root.sh provision <role> <fleet> | stage <role> <fleet> <agent|credential|diagnoses.json|findings.json>" 2; }
 
 [ "$(id -u)" -eq 0 ] || die "runs as root only (the host's root door into the box)"
 SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"

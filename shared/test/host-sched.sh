@@ -782,6 +782,15 @@ unset HS_REMEDY_ROWS HS_REMEDY_ACTION HS_REMEDY_AUTHOR
   t sentinel-duty-prompt-never-acts 1 "$(grep -c 'You never act.' "$DUTY_DIR/prompt.sentinel")"
   : >"$DUTY_DIR/sessions"; duty_sentinel >/dev/null
   t sentinel-duty-a-diagnosed-finding-buys-nothing "" "$(cat "$DUTY_DIR/sessions")"
+  # The sentinel as a service (#994): the switch staged into the box's conf
+  # stands its duty down — no session, said — and only while it is set.
+  rm -f "$DUTY_DIR/.seen-sentinel"; : >"$DUTY_DIR/sessions"
+  OUTD="$(SENTINEL_SERVICE_BOX=crew-host duty_sentinel)"
+  t sentinel-duty-stands-down-while-the-service-answers "" "$(cat "$DUTY_DIR/sessions")"
+  t sentinel-duty-says-it-stands-down 1 "$(grep -c '^LOG sentinel: the sentinel runs as a service in crew-host — this box stands down (no session)$' <<<"$OUTD")"
+  duty_sentinel >/dev/null
+  t sentinel-duty-diagnoses-again-once-it-is-unset "SESSION sentinel o/mech" "$(cat "$DUTY_DIR/sessions")"
+  : >"$DUTY_DIR/sessions"
   duty_mechanic >/dev/null
   t mechanic-duty-one-session "SESSION mechanic o/mech" "$(cat "$DUTY_DIR/sessions")"
   t mechanic-duty-is-given-the-diagnosis 1 "$(grep -c 'The login is limited until 13:00. needs-action: hold the build lane.' "$DUTY_DIR/prompt.mechanic")"

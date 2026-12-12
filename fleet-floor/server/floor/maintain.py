@@ -1440,7 +1440,7 @@ def fleet_repos():
 
 
 # Bus types whose own hook services them: never also a pass for their item.
-OWN_SERVICE = ("rerun", "merge-approved", "remedy")
+OWN_SERVICE = ("rerun", "merge-approved", "remedy", "diagnosis")
 
 
 class Asks:

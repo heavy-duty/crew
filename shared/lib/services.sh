@@ -21,7 +21,8 @@
 # THE FOLDER, root's with the role's group (0750), so the role can read in it
 # but never create, rename or replace an entry, and root never writes through
 # a path the role could have redirected:
-#   agent, credential, diagnoses.json
+#   agent, credential, and the role's input (service_input: the
+#   mechanic's diagnoses.json, the sentinel's findings.json)
 #               root's, 0640: what the engine staged — the agent profile, the
 #               agent's own login, the role's input
 #   outbox/     root's, 0750; its tmp/ new/ cur/ are the role's — the bus
@@ -37,11 +38,20 @@
 CREW_SERVICES_DIR="${CREW_SERVICES_DIR:-/var/lib/crew-services}"
 # The roles that run as services, and the server each is given (D1). A role
 # not listed here has no MCP server yet and cannot be woken as a service.
-SERVICE_ROLES="mechanic"
+SERVICE_ROLES="mechanic sentinel"
 
 service_server() { # ROLE — the MCP server's name and script, or refused
   case "$1" in
     mechanic) printf '%s\n' "crew-mechanic crew-mcp-mechanic.py" ;;
+    sentinel) printf '%s\n' "crew-sentinel crew-mcp-sentinel.py" ;;
+    *) return 1 ;;
+  esac
+}
+
+service_input() { # ROLE — the one file the engine stages as the role's input
+  case "$1" in
+    mechanic) printf '%s\n' diagnoses.json ;;
+    sentinel) printf '%s\n' findings.json ;;
     *) return 1 ;;
   esac
 }
@@ -145,7 +155,8 @@ service_stage_file() {
   local user dir tmp
   user="$(service_user "$1" "$2")" || return 2
   dir="$(service_dir "$1" "$2")" || return 2
-  case "$3" in agent|credential|diagnoses.json) ;; *) echo "services: '$3' is not a file the engine stages" >&2; return 2 ;; esac
+  # Only the role's own input: the mechanic's folder never takes findings.json.
+  case "$3" in agent|credential|"$(service_input "$1")") ;; *) echo "services: '$3' is not a file the engine stages for the $1" >&2; return 2 ;; esac
   service_plain_dir "$dir" || return 1
   if [ ! -d "$dir" ] || [ ! -O "$dir" ]; then echo "services: $dir is not this user's (service_provision first)" >&2; return 1; fi
   tmp="$(mktemp "$dir/.stage.XXXXXX")" || return 1

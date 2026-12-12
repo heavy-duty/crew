@@ -3,6 +3,8 @@
 #
 #   crew-service-wake.sh <role> <fleet> [--timeout S] [--model M] [--autonomy propose|ring1]
 #
+# (--autonomy is the mechanic's alone: the sentinel never acts.)
+#
 # Run AS THE ROLE'S OWN USER (shared/lib/services.sh: crew-svc-<role>-<fleet>),
 # e.g. by root in the box: env -i runuser -u crew-svc-mechanic-host -- crew-service-wake.sh mechanic host
 #
@@ -100,7 +102,8 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --timeout) [[ "${2:-}" =~ ^[1-9][0-9]{0,4}$ ]] || usage; TIMEOUT="$2"; shift 2 ;;
     --model) [[ "${2:-}" =~ ^[A-Za-z0-9._:-]{1,64}$ ]] || usage; MODEL="$2"; shift 2 ;;
-    --autonomy) case "${2:-}" in propose|ring1) AUTONOMY="$2" ;; *) usage ;; esac; shift 2 ;;
+    --autonomy) [ "$ROLE" = mechanic ] || usage
+                case "${2:-}" in propose|ring1) AUTONOMY="$2" ;; *) usage ;; esac; shift 2 ;;
     *) usage ;;
   esac
 done
@@ -176,6 +179,25 @@ case "$ROLE" in
     PROMPT="${PROMPT//"{{AUTONOMY_RULES}}"/"$RULES"}"
     PROMPT="${PROMPT//"{{DIAGNOSES}}"/"$BLOCK"}"
     ;;
+  sentinel)
+    STAGED="$DIR/findings.json"
+    jq -e '(.home | type == "string") and (.findings | type == "array" and length > 0)
+           and all(.findings[]; (.id | type == "string") and (.id | test("^[a-z][a-z-]{0,31}:[A-Za-z0-9][A-Za-z0-9._@/+:-]{0,159}$")))' \
+      "$STAGED" >/dev/null 2>&1 || die "$STAGED holds no finding; nothing to wake for"
+    # An empty list is a host with no project fleet: no target can be named.
+    jq -e '.boxes | type == "array" and all(.[]; type == "string" and test("^[a-z0-9][a-z0-9-]{0,62}$"))' \
+      "$STAGED" >/dev/null 2>&1 || die "$STAGED holds no valid list of boxes; no target could be checked"
+    jq -e '.wake | type == "string" and test("^[0-9]{8}T[0-9]{6}Z-[0-9]{1,12}$")' \
+      "$STAGED" >/dev/null 2>&1 || die "$STAGED names no wake; no diagnosis could be checked against it"
+    HOME_REPO="$(jq -r .home "$STAGED")"
+    ITEMS="$(jq -r '.findings[] | "- \(.id): \(.what // "" | gsub("[\n\r]"; " "))"' "$STAGED")"
+    EVIDENCE="$(jq '.findings' "$STAGED")"
+    PROMPT="$(cat "$SHARED/prompts/sentinel-service.txt")"
+    PROMPT="${PROMPT//"{{HOME}}"/"$HOME_REPO"}"
+    PROMPT="${PROMPT//"{{ITEMS}}"/"$ITEMS"}"
+    PROMPT="${PROMPT//"{{EVIDENCE}}"/"$EVIDENCE"}"
+    ;;
+  *) die "$ROLE has no staged input the wake knows" 2 ;;
 esac
 umask 077
 RUN="$DIR/run"

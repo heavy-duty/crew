@@ -34,6 +34,11 @@ if out="$(python3 "$ROOT/fleet-floor/test/remedy.py" 2>&1)"; then r=ok; else r=F
 t remedy-suite ok "$r"
 t remedy-suite-ran-its-assertions 1 "$(grep -c '^remedy: passed [1-9][0-9]*, failed 0$' <<<"$out")"
 
+# --- the bus type diagnosis: the sentinel as a service (floor/diagnosis.py) -------
+if out="$(python3 "$ROOT/fleet-floor/test/diagnosis.py" 2>&1)"; then r=ok; else r=FAILED; printf '%s\n' "$out" | grep -v '^ok ' ; fi
+t diagnosis-suite ok "$r"
+t diagnosis-suite-ran-its-assertions 1 "$(grep -c '^diagnosis: passed [1-9][0-9]*, failed 0$' <<<"$out")"
+
 # --- the bus type merge-approved (fleet-floor/server/floor/merge.py) ---------------
 if out="$(python3 "$ROOT/fleet-floor/test/merge.py" 2>&1)"; then r=ok; else r=FAILED; printf '%s\n' "$out" | grep -v '^ok ' ; fi
 t merge-suite ok "$r"

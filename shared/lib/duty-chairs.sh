@@ -17,6 +17,12 @@
 
 duty_sentinel() {
   local home dir ev="$DUTY_DIR/sentinel-evidence.json" ledger="$DUTY_DIR/.seen-sentinel" items fresh prompt items_block
+  # The sentinel as a service (#994): while the host's switch names a service
+  # box (staged into this box's conf/fleet.conf), the service diagnoses and
+  # this box stands down — one sentinel, not two.
+  if [ -n "${SENTINEL_SERVICE_BOX:-}" ]; then
+    log "sentinel: the sentinel runs as a service in $SENTINEL_SERVICE_BOX — this box stands down (no session)"; return 0
+  fi
   home="$(read_repo_list "$REPOS_FILE" | head -1)"
   [ -n "$home" ] || { warn "sentinel: no repository staged — its home goes first in repos.txt"; return 0; }
   [ -s "$ev" ] || { log "sentinel: no findings staged — nothing to diagnose"; return 0; }

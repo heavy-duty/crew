@@ -621,12 +621,15 @@ mkdir -p "$SD/outbox/tmp" "$SD/outbox/new" "$SD/outbox/cur" "$SD/run"
 chmod 0700 "$SD/outbox/tmp" "$SD/outbox/new" "$SD/outbox/cur" "$SD/run"
 chmod 0550 "$SD/outbox" "$SD"
 SKEY="hostbox/crew-svc-mechanic-host"
+# The mechanic chair fleet's switch: a stream's role is the one this floor
+# switched on for that box (services.roles_for, #994).
+SCONF="$TMP/svc-conf"; mkdir -p "$SCONF"; printf 'MECHANIC_SERVICE_BOX=hostbox\n' >"$SCONF/fleet.conf"
 cat >"$TMP/svc-harness.py" <<'PY'
 import os, sys, time
 from floor import bus, services, remedy
-secs = float(sys.argv[1]); keys = sys.argv[2].split(","); watch = sys.argv[3]; sd = sys.argv[4]
+secs = float(sys.argv[1]); keys = sys.argv[2].split(","); watch = sys.argv[3]; sd = sys.argv[4]; conf = sys.argv[5]
 remedy.register()
-b = bus.Bus(members=lambda: keys, roles_for=services.roles_for, via="service",
+b = bus.Bus(members=lambda: keys, roles_for=lambda key: services.roles_for(key, conf), via="service",
             command=lambda key: ["python3", "-I", watch, "--dir", sd, "--owner-uid", str(os.getuid())]).start()
 until = os.environ.get("BUS_UNTIL", "")
 deadline = time.time() + secs
@@ -638,7 +641,7 @@ while time.time() < deadline:
 b.stop()
 PY
 svc_bus() { # UNTIL-PATH KEY — the service collector until PATH exists (or 20 s)
-  BUS_UNTIL="$1" python3 "$TMP/svc-harness.py" 20 "$2" "$SWATCH" "$SD" >/dev/null
+  BUS_UNTIL="$1" python3 "$TMP/svc-harness.py" 20 "$2" "$SWATCH" "$SD" "$SCONF" >/dev/null
 }
 svc_msg() { # ID JSON — a message as the MCP server writes it (tmp, then new)
   printf '%s\n' "$2" >"$SD/outbox/tmp/$1"; mv "$SD/outbox/tmp/$1" "$SD/outbox/new/$1"

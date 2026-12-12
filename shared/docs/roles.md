@@ -81,6 +81,9 @@ one when it clears, never per tick.
   **`needs-action`** with the remedy it recommends, or `needs-human`.
 - **Never:** acts, or has access to an action.
 - **Wakes on:** `finding#<kind>:<subject>`, new or changed.
+- **As a service** (#994): its own MCP server (one tool, `diagnose`), no
+  shell, its own unix user; the engine opens or updates each diagnosis as
+  its App — [role-services.md](role-services.md).
 
 ### Mechanic (#942)
 

@@ -43,8 +43,8 @@ shared/lib/duty-hygiene.sh	hygiene,triage
 shared/lib/duty-reaper.sh	reaper
 shared/lib/duty-release.sh	release,builder
 shared/lib/duty-planner.sh	host-sched
-shared/lib/duty-chairs.sh	host-sched
-shared/lib/services.sh	services,mechanic-service
+shared/lib/duty-chairs.sh	host-sched,sentinel-service
+shared/lib/services.sh	services,mechanic-service,sentinel-service
 shared/lib/jq/*	builder,review,triage,builder-flow
 shared/lib/box-entry.sh	box-entry,cli-lifecycle,cli-reset,cli-store,cli-fleets,common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,install-lifecycle,install-drill,drill,drill-teardown,floor-no-browser
 shared/lib/box-mint.sh	cli-lifecycle,cli-reset,common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,box-entry,services
@@ -56,11 +56,12 @@ shared/prompts/planner.txt	host-sched
 shared/prompts/sentinel.txt	host-sched
 shared/prompts/mechanic.txt	host-sched
 shared/prompts/mechanic-service.txt	services,builder,mechanic-service
+shared/prompts/sentinel-service.txt	sentinel-service,mechanic-service
 shared/prompts/plan.txt	host-sched
 shared/prompts/fragment-escalate.txt	triage,host-sched
 shared/prompts/*	builder,review,triage,hygiene,release
 shared/conf/fleet.defaults.conf	conf,model-prices,common/conf,boot-gate,vitals,credentials,host-tick,cli-fleets,reaper,review
-shared/conf/agents/*	conf,model-prices,common/conf,boot-gate,vitals,credentials,services,mechanic-service
+shared/conf/agents/*	conf,model-prices,common/conf,boot-gate,vitals,credentials,services,mechanic-service,sentinel-service
 shared/conf/*	conf,model-prices,common/conf,boot-gate,vitals,credentials
 shared/host-crontab.example	cli-lifecycle,cli-reset,host-tick
 shared/docs/*	none
@@ -72,8 +73,10 @@ shared/lib/host/service.sh	service,cli-backup,cli-lifecycle,common,rehearsal-leg
 shared/lib/host/pause.sh	host-tick,cli-lifecycle,cli-reset,floor-no-browser
 shared/lib/host/engine.sh	engine,host-tick,cli-lifecycle,service
 shared/lib/host/maintain.sh	maintain,host-tick,cli-lifecycle,service
-shared/lib/host/sched.sh	host-sched,host-tick,cli-fleets,cli-disk,mechanic-service
+shared/lib/host/sched.sh	host-sched,host-tick,cli-fleets,cli-disk,mechanic-service,sentinel-service
 shared/lib/host/mechsvc.sh	mechanic-service,host-sched,host-tick,cli-host
+shared/lib/host/rolesvc.sh	mechanic-service,sentinel-service,host-sched,host-tick,cli-host
+shared/lib/host/sentsvc.sh	sentinel-service,mechanic-service,host-tick,cli-host
 shared/lib/host/policy.sh	host-sched,host-tick,cli-fleets,cli-disk
 shared/lib/host/backup.sh	cli-backup,cli-host,service
 shared/lib/host/wake.sh	host-tick,host-sched,cli-lifecycle
@@ -83,7 +86,7 @@ shared/lib/host/sleep-preserve.sh	cli-disk
 shared/lib/host/pool-holders.sh	cli-disk
 shared/lib/host/*	host-tick,cli-lifecycle
 fleet-floor/server/probe.sh	floor-no-browser,cli-store,host-tick,release,cli-disk
-cli/crew	mechanic-service,cli-lifecycle,cli-reset,cli-store,cli-fleets,cli-world,host-sched,box-entry,service,host-tick,common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,floor-no-browser,pool,cli-backup,cli-disk,maintain
+cli/crew	mechanic-service,sentinel-service,cli-lifecycle,cli-reset,cli-store,cli-fleets,cli-world,host-sched,box-entry,service,host-tick,common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,floor-no-browser,pool,cli-backup,cli-disk,maintain
 drill/*	drill,install-drill,drill-teardown,box-entry,drill-provision,drill-creds,rehearsal-legs,rehearsal-notify,drill-install,host-engine
 install.sh	install-lifecycle,artifact,install-drill,service,install-manifest
 shared/install.sh	install-lifecycle,artifact,install-drill,boot-gate,host-engine,install-manifest,drill-install,bus
@@ -106,6 +109,8 @@ fleet-floor/test/merge.py	maintain
 fleet-floor/server/floor/remedy.py	maintain,floor-no-browser,box-entry,cli-host
 fleet-floor/server/floor/services.py	maintain,bus,floor-no-browser,box-entry,cli-host
 fleet-floor/test/remedy.py	maintain
+fleet-floor/server/floor/diagnosis.py	maintain,floor-no-browser
+fleet-floor/test/diagnosis.py	maintain
 shared/bin/crew-service-outbox-watch.py	bus
 fleet-floor/server/floor/releaseguard.py	maintain,floor-no-browser
 fleet-floor/test/releaseguard.py	maintain

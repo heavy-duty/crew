@@ -94,8 +94,15 @@ def mechanic_items(issues, home):
     return out
 
 
-def service_gave_up(mdir):
-    """The mechanic service's give-up (#994), as a Needs you item, or None."""
+# A host chair run as a service (#994): what its give-up says it no longer
+# answers, and the Needs you ref Dismiss retries it by. The mechanic's ref
+# stays "service-gave-up", as it was.
+SERVICE_ROLES = {"mechanic": ("diagnoses", "service-gave-up"),
+                 "sentinel": ("findings", "sentinel-service-gave-up")}
+
+
+def service_gave_up(mdir, role="mechanic"):
+    """A role service's give-up (#994), as a Needs you item, or None."""
     try:
         with open(os.path.join(mdir, "service", "gave-up"), encoding="utf-8") as f:
             words = f.read().split()
@@ -103,22 +110,24 @@ def service_gave_up(mdir):
         return None
     n = words[0] if words and words[0].isdigit() else "?"
     at = words[1] if len(words) > 1 else ""
-    return {"source": "mechanic", "kind": "service", "ref": "service-gave-up", "repo": "",
-            "title": "the mechanic service gave up after %s failed wakes in a row — no mechanic answers diagnoses; "
-                     "Dismiss tries again (crew mechanic service retry; its output: service/last-wake.log)" % n,
+    what, ref = SERVICE_ROLES[role]
+    return {"source": role, "kind": "service", "ref": ref, "repo": "",
+            "title": "the %s service gave up after %s failed wakes in a row — no %s answers %s; "
+                     "Dismiss tries again (crew %s service retry; its output: service/last-wake.log)"
+                     % (role, n, role, what, role),
             "url": "", "at": at, "actions": ["dismiss"]}
 
 
-def retry_service(actor):
-    """Dismissing the give-up: `crew mechanic service retry`, the next tick wakes it."""
+def retry_service(actor, role="mechanic"):
+    """Dismissing the give-up: `crew <role> service retry`, the next tick wakes it."""
     try:
-        p = subprocess.run(["bash", CLI, "mechanic", "service", "retry"], stdin=subprocess.DEVNULL,
+        p = subprocess.run(["bash", CLI, role, "service", "retry"], stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, start_new_session=True)
     except (OSError, subprocess.TimeoutExpired) as e:
-        return 500, {"ok": False, "error": "crew mechanic service retry: %s" % e}
+        return 500, {"ok": False, "error": "crew %s service retry: %s" % (role, e)}
     out = p.stdout.decode("utf-8", "replace").strip()
     if p.returncode != 0:
-        return 500, {"ok": False, "error": out or "crew mechanic service retry failed"}
+        return 500, {"ok": False, "error": out or "crew %s service retry failed" % role}
     return 200, {"ok": True, "message": out, "by": actor}
 
 
@@ -142,8 +151,8 @@ def snapshot():
         except engine.EngineError as e:
             errors.append("mechanic: %s" % e)
     for fid, d in list_fleets():
-        if fid == "mechanic":
-            g = service_gave_up(d)
+        if fid in SERVICE_ROLES:
+            g = service_gave_up(d, fid)
             if g:
                 items.append(g)
     state = _state_dir()
@@ -175,8 +184,9 @@ def approve(source, ref, actor):
 
 
 def dismiss(ref, actor):
-    if ref == "service-gave-up":
-        return retry_service(actor)
+    for role, (_what, gref) in SERVICE_ROLES.items():
+        if ref == gref:
+            return retry_service(actor, role)
     state = _state_dir()
     if not state:
         return 500, {"ok": False, "error": "the host's state directory is unreadable"}
