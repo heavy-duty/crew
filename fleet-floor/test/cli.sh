@@ -1801,11 +1801,17 @@ rm -f "$CL_TMP/crew-state/cli-hired.repos"
 # An EMPTY state file is the box with no registry: stub-box `cat`s that file
 # and succeeds, so box_registry comes back empty, which is the branch under
 # test. install.sh is about to seed the fleet's FLEET_REPO, which IS
-# production, so #51's refusal stands; Scope is gone, so a leftover per-member
-# selection (repos.d) narrows nothing and the line names the fleet's repository.
+# production, so #51's refusal stands, and the line names the fleet's repository.
+# A leftover per-member selection (repos.d) is no scope any more: it is a
+# definition not yet migrated, and hire refuses it until it is put aside
+# (#1028 review M1).
 : >"$CL_TMP/crew-state/cli-hired.repos"
 mkdir -p "$CL_CONFIG/repos.d"
 printf 'drill-host/elsewhere\n' >"$CL_CONFIG/repos.d/cli-hired.txt"
+crew_off hire cli-hired --role builder --agent claude
+t "crew hire: a leftover per-member selection refuses the hire until migrated" "1 1" \
+  "$CL_RC $(grep -c "hire refuses: $CL_CONFIG still holds per-member scope (repos.d), which is no longer read" "$CL_TMP/crew-out")"
+rm -rf "$CL_CONFIG/repos.d"
 crew_off hire cli-hired --role builder --agent claude
 if [ "$CL_RC" -ne 0 ] && grep -q 'PRODUCTION registry' "$CL_TMP/crew-out"; then
   ok "crew hire: a box with no registry yet gets the fleet repo, and production is refused"
@@ -1819,8 +1825,7 @@ case "$CL_SEEDLINE" in
   *'heavy-duty/crew'*)      CL_R1=fleet ;;
   *)                        CL_R1="SILENT: $CL_SEEDLINE" ;;
 esac
-t "crew hire: ...and names the fleet repo it will be seeded with, a leftover selection ignored" fleet "$CL_R1"
-rm -rf "$CL_CONFIG/repos.d"
+t "crew hire: ...and names the fleet repo it will be seeded with" fleet "$CL_R1"
 # A fleet naming no repository seeds an empty registry, says so, and hires.
 cl_repo ""
 crew_off hire cli-hired --role builder --agent claude

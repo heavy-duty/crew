@@ -366,7 +366,7 @@ mechsvc_pass() {
   box="$(mechsvc_box "$mdir")"
   [ -n "$box" ] || return 0
   home="$(fleet_repo_of "$mdir")"
-  [ -n "$home" ] || { echo "  mechanic service: no home repository (the mechanic fleet's FLEET_REPO) — not woken"; return 0; }
+  [ -n "$home" ] || { echo "  mechanic service: $(fleet_repo_missing "$mdir") — not woken"; return 0; }
   sd="$(mechsvc_state_dir "$mdir")" || { echo "  mechanic service: cannot write $mdir/service — not woken"; return 0; }
   local km
   km="$(mechsvc_killmode_why)"

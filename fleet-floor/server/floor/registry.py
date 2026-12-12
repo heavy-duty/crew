@@ -477,7 +477,7 @@ def _one_repository(kind, clean):
     the same refusal `crew init --fleet <id> --repo` gives a second --repo."""
     if kind != "work":
         return ""
-    if len(clean) == 1 and not fleetrepo.RE_REPO.match(clean[0]):
+    if len(clean) == 1 and not fleetrepo.valid(clean[0]):
         return "%r is not one owner/name repository FLEET_REPO can name" % clean[0]
     if len(clean) <= 1:
         return ""
@@ -489,11 +489,13 @@ def _one_repository(kind, clean):
 
 def _write_work(clean):
     """Set FLEET_REPO in fleet.conf to the one entry (or empty), as a line
-    edit under the panel's fleet.conf lock. Returns (added, removed)."""
+    edit under the fleet's .config.lock — the flock the CLI's writers take —
+    and the panel's in-process lock. Returns (added, removed); raises
+    fleetrepo.Busy when another writer holds the fleet's lock."""
     from floor import panel
     before = fleet_entries("work")
-    with panel._LOCK:
-        panel._rewrite(_paths("work"), {WORK_KEY: clean[0] if clean else ""})
+    with fleetrepo.config_lock(CONFIG_DIR), panel._LOCK:
+        fleetrepo.write_locked(CONFIG_DIR, clean[0] if clean else "")
     return ([e for e in clean if e not in before],
             [e for e in before if e not in clean])
 
@@ -514,6 +516,13 @@ def set_fleet(kind, entries, actor=""):
     """
     path = _paths(kind)
     with _LOCKS[kind]:
+        # A definition still carrying pre-#1014 state (repos.txt, per-member
+        # scope) is migrated first, by the CLI that puts it aside: a write
+        # here would leave the two disagreeing (#1028 review M2).
+        if kind == "work":
+            legacy = fleetrepo.unmigrated(CONFIG_DIR)
+            if legacy:
+                return None, "this fleet is not migrated yet — %s" % legacy
         source, own = _fleet_source(kind)
         clean, err = validate(entries, probe=set(fleet_entries(kind)))
         if err:
@@ -531,6 +540,8 @@ def set_fleet(kind, entries, actor=""):
                 added, removed = _rewrite(path, clean, base=None if own else source)
         except OSError as e:
             return None, _rewrite_refusal(path, e)
+        except (fleetrepo.Busy, fleetrepo.Managed) as e:
+            return None, str(e)
         recorded, jerr = _journal(actor, "set-fleet:%s" % kind, path, None,
                                   clean, added, removed)
         return {"kind": kind, "scope": "fleet", "path": path, "entries": clean,

@@ -1705,7 +1705,7 @@ printf 'FLEET_BENCH=""\nFLEET_REPO="o/b"  # the one\n' >"$W794/conf/fleet.conf"
 printf 'o/a\no/b\no/c\n' >"$W794/conf/repos.txt"
 printf 'alpha claude builder\nbeta claude reviewer  creds=gh:x\ngamma claude triage\n' >"$W794/conf/fleet.roster"
 printf 'o/a\n' >"$W794/conf/repos.d/alpha.txt"
-W794_FNS="$(for f in registry_entries fleet_repo_raw fleet_repo_in fleet_repo work_seed_write registry_seed read_roster roster_names fleet_carried_seed; do
+W794_FNS="$(for f in registry_entries fleet_repo_valid fleet_repo_value fleet_repo_raw fleet_repo_in fleet_repo work_seed_write registry_seed read_roster roster_names fleet_carried_seed; do
   awk -v f="$f" '$0 ~ "^"f"\\(\\) \\{" {p=1} p {print} p && /^}/ {exit}' "$CLI"
 done)"
 W794_RE="$(sed -n "s/^FLEET_REPO_RE='\(.*\)'$/\1/p" "$CLI")"

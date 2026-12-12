@@ -71,7 +71,7 @@ shared/lib/host/pool.sh	pool,cli-reset,cli-lifecycle,host-tick,mechanic-service
 shared/lib/host/service.sh	service,cli-backup,cli-lifecycle,common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest
 shared/lib/host/pause.sh	host-tick,cli-lifecycle,cli-reset,floor-no-browser
 shared/lib/host/engine.sh	engine,host-tick,cli-lifecycle,service
-shared/lib/host/maintain.sh	maintain,host-tick,cli-lifecycle,service
+shared/lib/host/maintain.sh	maintain,host-tick,cli-lifecycle,service,cli-fleets
 shared/lib/host/sched.sh	host-sched,host-tick,cli-fleets,cli-disk,mechanic-service
 shared/lib/host/mechsvc.sh	mechanic-service,host-sched,host-tick,cli-host
 shared/lib/host/policy.sh	host-sched,host-tick,cli-fleets,cli-disk
@@ -113,6 +113,6 @@ fleet-floor/test/enginedown.py	maintain
 fleet-floor/server/floor/fleet.py	floor-no-browser,bus
 fleet-floor/test/stub-box	floor-no-browser,cli-world
 fleet-floor/server/floor/queue.py	floor-no-browser,cli-world,maintain
-fleet-floor/server/floor/fleetrepo.py	floor-no-browser,cli-world,maintain,engine
+fleet-floor/server/floor/fleetrepo.py	floor-no-browser,cli-world,maintain,engine,cli-fleets
 fleet-floor/*	floor-no-browser
 examples/*	conf,cli-lifecycle,cli-reset,cli-host,cli-fleets

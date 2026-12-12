@@ -404,6 +404,14 @@ capture tick
 t wrongkind-not-woken 1 "$(grep -c "^  mechanic service: agent:apikey is a 'api-key' login; the service runs on its agent's 'oauth-token' (claude setup-token) — not woken$" <<<"$OUT")"
 bash "$CLI" --fleet mechanic creds unassign mech-1 agent:apikey >/dev/null 2>&1
 bash "$CLI" --fleet mechanic creds assign mech-1 agent:mechlogin >/dev/null 2>&1
+# A mechanic fleet not migrated (#1014): said as such, not "no home" (#1028
+# review M4); migrated again, its home is back.
+sed -i 's|^FLEET_REPO=o/mech$|FLEET_REPO=|' "$FLEETS/mechanic/fleet.conf"; printf 'o/mech\n' >"$FLEETS/mechanic/repos.txt"
+reset
+capture tick
+t unmigrated-not-woken 1 "$(grep -cxF '  mechanic service: fleet not migrated (repos.txt) — crew --fleet mechanic fleet migrate-repo — not woken' <<<"$OUT")"
+bash "$CLI" --fleet mechanic fleet migrate-repo >/dev/null 2>&1
+t unmigrated-migrated-again o/mech "$(registry_home)"
 
 # The service's box down: started first, like any member.
 echo stopped >"$STATE/crew-host.state"

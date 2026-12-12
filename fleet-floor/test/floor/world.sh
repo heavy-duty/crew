@@ -396,7 +396,7 @@ t "rooms: a lot that overlaps is refused before anything is made" "400 no" \
 WD_R="$(wdapi POST /api/world/rooms '{"repo":"heavy-duty/gamma","at":{"x":-26,"z":-60}}')"
 t "rooms: a fleet for one repository, founded" 200 "$(tail -1 <<<"$WD_R")"
 t "rooms: its id is the repository's name" gamma "$(sed '$d' <<<"$WD_R" | jqf "d['id']")"
-t "rooms: its FLEET_REPO names that repository alone" 'FLEET_REPO="heavy-duty/gamma"' "$(grep '^FLEET_REPO=' "$WD_IDX/gamma/fleet.conf")"
+t "rooms: its FLEET_REPO names that repository alone" 'FLEET_REPO=heavy-duty/gamma' "$(grep '^FLEET_REPO=' "$WD_IDX/gamma/fleet.conf")"
 t "rooms: its building is placed, under construction" "0.0" "$(wdbody GET /api/world | jqf "[str(b.get('build')) for b in d['world']['buildings'] if b.get('fleet')=='gamma'][0]")"
 t "one repository: a second is refused on a project fleet" 1 \
   "$(wdbody POST /f/gamma/api/command '{"action":"registry-set","kind":"work","entries":["heavy-duty/gamma","heavy-duty/delta"]}' | jqf "d['error']" | grep -c 'one fleet, one repository (#1014)')"

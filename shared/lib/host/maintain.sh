@@ -66,6 +66,12 @@ fleet_walk_registries() {
     [ -n "$id" ] || continue
     ! grep -qE '^[[:space:]]*HOST_SCHEDULE=["'"'"']?off' "$dir/fleet.conf" 2>/dev/null || continue
     echo "@fleet $id"
+    # A fleet whose repository is not settled (#1014) is skipped and SAID —
+    # on stderr, beside the run's own lines — never dropped in silence.
+    if [ -n "$(fleet_repo_problem "$dir" "$dir/fleet.conf")" ] || [ -z "$(fleet_repo_of "$dir")" ]; then
+      echo "maintain: fleet $id skipped — $(fleet_repo_missing "$dir")" >&2
+      continue
+    fi
     fleet_repo_of "$dir"
   done < <(fleet_dirs)
 }

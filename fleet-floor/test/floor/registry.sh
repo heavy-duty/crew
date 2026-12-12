@@ -89,6 +89,24 @@ case "$(body GET /api/registries | jqf "d['fleet']['work']['problem']")" in
   *) r1=SILENT ;;
 esac
 t "registry: ...and the snapshot says it must be split, naming them" said "$r1"
+# The floor does not write over a definition the CLI has not migrated: the
+# write would leave FLEET_REPO and repos.txt disagreeing (#1028 review M2).
+FF_REG_LEG="$(reg '{"action":"registry-set","kind":"work","entries":["heavy-duty/crew"]}')"
+t "registry: a legacy fleet's repository is not written from the floor" "False True" \
+  "$(printf '%s' "$FF_REG_LEG" | jqf "'%s %s' % (d['ok'], d['refused'])")"
+case "$(printf '%s' "$FF_REG_LEG" | jqf "d['error']")" in
+  "this fleet is not migrated yet — "*"works 2 repositories (heavy-duty/crew heavy-duty/box) in repos.txt"*) r1=said ;;
+  *) r1=SILENT ;;
+esac
+t "registry: ...saying it is not migrated, and why" said "$r1"
+t "registry: ...and nothing lands" 0 "$(grep -c '^[[:space:]]*FLEET_REPO=' "$FF_REG_CONF")"
+printf 'FLEET_REPO=heavy-duty/crew\n' >>"$FF_REG_CONF"
+case "$(reg '{"action":"registry-set","kind":"work","entries":["heavy-duty/ceremony"]}' | jqf "d['error']")" in
+  *"works heavy-duty/crew (FLEET_REPO), but its repos.txt still names heavy-duty/crew heavy-duty/box"*"migrate-repo --keep heavy-duty/crew") r1=said ;;
+  *) r1=SILENT ;;
+esac
+t "registry: a FLEET_REPO beside a repos.txt naming others is refused too, naming both" said "$r1"
+sed -i '/^[[:space:]]*FLEET_REPO=/d' "$FF_REG_CONF"
 rm -f "$FF_REG_DIR/repos.txt"
 printf '# the one\nFLEET_REPO="heavy-duty/crew"  # the one\n' >>"$FF_REG_CONF"
 
@@ -97,7 +115,7 @@ FF_REG_OUT="$(reg '{"action":"registry-set","kind":"work","entries":["heavy-duty
 t "registry: the fleet's repository is editable from the floor" True \
   "$(printf '%s' "$FF_REG_OUT" | jqf "d['ok']")"
 t "registry: ...and served at once" "heavy-duty/ceremony" "$(regf work)"
-t "registry: ...as one FLEET_REPO line in place of the old" 'FLEET_REPO="heavy-duty/ceremony"' "$(repo_lines)"
+t "registry: ...as one FLEET_REPO line in place of the old" 'FLEET_REPO=heavy-duty/ceremony' "$(repo_lines)"
 t "registry: ...reporting what moved" "heavy-duty/ceremony heavy-duty/crew" \
   "$(printf '%s' "$FF_REG_OUT" | jqf "' '.join(d['registry']['added']+d['registry']['removed'])")"
 t "registry: ...keeping the operator's other lines" "1 1" \
@@ -116,7 +134,7 @@ t "registry: ...and nothing lands" "heavy-duty/ceremony" "$(regf work)"
 # Clearing it is a write too: the fleet then works nothing.
 t "registry: the repository can be cleared" True \
   "$(reg '{"action":"registry-set","kind":"work","entries":[]}' | jqf "d['ok']")"
-t "registry: ...leaving FLEET_REPO empty" 'FLEET_REPO=""' "$(repo_lines)"
+t "registry: ...leaving FLEET_REPO empty" 'FLEET_REPO=' "$(repo_lines)"
 reg '{"action":"registry-set","kind":"work","entries":["heavy-duty/crew"]}' >/dev/null
 # Scope's routes are gone: a member has no registry of its own to set.
 for FF_REG_ACT in registry-override registry-inherit; do
@@ -193,6 +211,78 @@ print("|".join(str(x) for x in [
 ' 2>&1 | tail -1)"
 t "registry: a write the filesystem refuses is a refusal, not a dropped request" \
   "400|True|True|True|0" "$FF_REG_ESCR"
+
+# --- the floor's halves, unit by unit (#1028 review) ---------------------------
+# _one_repository: none or one valid repository for the work registry; the
+# notify list is not bounded.
+t "registry: _one_repository's verdicts" "ok|ok|invalid|invalid|two|ok" "$(PYTHONPATH="$FLOOR/server" CREW_CONFIG_DIR="$FF_REG_ESC" python3 -c '
+import floor.registry as r
+def v(kind, e):
+    m = r._one_repository(kind, e)
+    if not m: return "ok"
+    if "is not one owner/name repository" in m: return "invalid"
+    if "one fleet, one repository (#1014): a fleet works one, not 2 (a/b, c/d)" in m: return "two"
+    return "OTHER:" + m
+print("|".join([v("work", []), v("work", ["o/r"]), v("work", ["o/.."]), v("work", ["o/."]),
+                v("work", ["a/b", "c/d"]), v("notify", ["a/b", "c/d"])]))
+')"
+# fleetrepo.problem, every branch, against the CLI's own sentences; and a
+# fleet.conf that is not UTF-8 is read, not a crash.
+FF_REG_PB="$TMP/reg-problem"; mkdir -p "$FF_REG_PB"
+ff_reg_problem() { PYTHONPATH="$FLOOR/server" python3 -c 'import sys; from floor import fleetrepo as F; print(F.problem(sys.argv[1]))' "$FF_REG_PB"; }
+printf 'FLEET_REPO="o/r x"\n' >"$FF_REG_PB/fleet.conf"
+t "registry: problem — an invalid FLEET_REPO" "FLEET_REPO=o/r x in $FF_REG_PB/fleet.conf is not one owner/name repository — one fleet, one repository (#1014)" "$(ff_reg_problem)"
+printf 'FLEET_REPO=o/r\xff\n' >"$FF_REG_PB/fleet.conf"
+t "registry: problem — bytes that are not UTF-8 are invalid, not a crash" 1 "$(ff_reg_problem 2>&1 | grep -c 'is not one owner/name repository')"
+printf 'FLEET_REPO=o/r\n' >"$FF_REG_PB/fleet.conf"; printf 'o/x # one\no/y\n' >"$FF_REG_PB/repos.txt"
+t "registry: problem — a repos.txt disagreeing with FLEET_REPO" "$FF_REG_PB works o/r (FLEET_REPO), but its repos.txt still names o/x o/y — one fleet, one repository (#1014): it does not run until they agree. Put repos.txt aside with: crew fleet migrate-repo --keep o/r" "$(ff_reg_problem)"
+printf 'o/r  # the same\n' >"$FF_REG_PB/repos.txt"
+t "registry: problem — one that agrees is none" "" "$(ff_reg_problem)"
+: >"$FF_REG_PB/fleet.conf"
+t "registry: problem — one legacy entry" "$FF_REG_PB still names its repository in repos.txt, which is no longer read: one fleet, one repository, named by FLEET_REPO in fleet.conf (#1014) — move it there with: crew fleet migrate-repo" "$(ff_reg_problem)"
+printf 'o/a\no/b  # two\no/a\n' >"$FF_REG_PB/repos.txt"
+t "registry: problem — several legacy entries" "$FF_REG_PB works 2 repositories (o/a o/b) in repos.txt — one fleet, one repository (#1014): it does not run until it is split. Keep one with: crew fleet migrate-repo --keep <owner/name>; and make a fleet for each of the others: crew init --fleet <id> --repo <owner/name>" "$(ff_reg_problem)"
+rm -f "$FF_REG_PB/repos.txt"; mkdir "$FF_REG_PB/notify-repos.d"
+t "registry: problem — per-member scope left behind" "$FF_REG_PB still holds per-member scope (notify-repos.d), which is no longer read: every member works the fleet's one repository (#1014) — put it aside with: crew fleet migrate-repo" "$(ff_reg_problem)"
+# ...and the CLI says each of them word for word.
+FF_REG_CLIP="$(bash -c '
+  for fn in fleet_repo_valid fleet_repo_value fleet_repo_raw fleet_legacy_entries fleet_flag fleet_repo_problem registry_scope_leftovers; do
+    eval "$(sed -n "/^$fn() {/,/^}/p" "$1")"
+  done
+  eval "$(grep "^FLEET_REPO_RE=" "$1")"
+  fleet_dirs() { :; }
+  fleet_repo_problem "$2" "$2/fleet.conf"' _ "$FLOOR/../cli/crew" "$FF_REG_PB")"
+t "registry: problem — the CLI's sentence is the floor's" "$(ff_reg_problem)" "$FF_REG_CLIP"
+rm -rf "$FF_REG_PB"
+# The floor's write: every FLEET_REPO line, an export one too, becomes one;
+# and it waits for the fleet's .config.lock, the CLI's, refusing when held.
+printf '# keep me\nexport FLEET_REPO=o/old\nFLEET_BENCH=x\nFLEET_REPO=o/older\n' >"$FF_REG_ESC/fleet.conf"
+PYTHONPATH="$FLOOR/server" CREW_CONFIG_DIR="$FF_REG_ESC" python3 -c 'import floor.registry as r; r._write_work(["o/new"])'
+t "registry: the floor's write replaces every FLEET_REPO line, an export one too" \
+  "# keep me|FLEET_REPO=o/new|FLEET_BENCH=x" "$(paste -sd'|' "$FF_REG_ESC/fleet.conf")"
+FF_REG_MARK='# --- managed by crew config (do not edit below) ---'
+printf '# mine\n%s\nFLEET_HUMAN=m\n' "$FF_REG_MARK" >"$FF_REG_ESC/fleet.conf"
+PYTHONPATH="$FLOOR/server" CREW_CONFIG_DIR="$FF_REG_ESC" python3 -c 'import floor.registry as r; r._write_work(["o/new"])'
+t "registry: the floor's write goes above crew config's managed block" \
+  "# mine|# the fleet's one repository (#1014).|FLEET_REPO=o/new|$FF_REG_MARK|FLEET_HUMAN=m" "$(paste -sd'|' "$FF_REG_ESC/fleet.conf")"
+printf '# mine\n%s\nFLEET_REPO=o/managed\n' "$FF_REG_MARK" >"$FF_REG_ESC/fleet.conf"
+t "registry: ...and refuses a FLEET_REPO inside it, writing nothing" "Managed|# mine|$FF_REG_MARK|FLEET_REPO=o/managed" \
+  "$(PYTHONPATH="$FLOOR/server" CREW_CONFIG_DIR="$FF_REG_ESC" python3 -c '
+import floor.fleetrepo as F, floor.registry as r
+try:
+    r._write_work(["o/new"]); print("WROTE")
+except F.Managed:
+    print("Managed")
+')|$(paste -sd'|' "$FF_REG_ESC/fleet.conf")"
+printf 'FLEET_REPO=o/new\n' >"$FF_REG_ESC/fleet.conf"
+t "registry: ...under the fleet's lock, refusing while another writer holds it" "Busy|FLEET_REPO=o/new" \
+  "$(flock "$FF_REG_ESC/.config.lock" env PYTHONPATH="$FLOOR/server" CREW_CONFIG_DIR="$FF_REG_ESC" CREW_CONFIG_LOCK_WAIT_S=0 python3 -c '
+import floor.fleetrepo as F, floor.registry as r
+try:
+    r._write_work(["o/other"]); print("WROTE")
+except F.Busy:
+    print("Busy")
+')|$(grep '^FLEET_REPO=' "$FF_REG_ESC/fleet.conf")"
 
 # THE ONE WINDOW THE PRECONDITION CANNOT CLOSE — the append failing AFTER the
 # registry has been replaced — has a defined outcome rather than a silence, and
@@ -351,7 +441,7 @@ reg '{"action":"registry-set","kind":"work","entries":["heavy-duty/crew"]}' >/de
 # functions are EXTRACTED rather than the file sourced (cli/crew ends in a
 # dispatch), on the `/^name() {/,/^}/` range.
 FF_REG_ROOT="$(cd "$FLOOR/.." && pwd)"
-FF_REG_FNS="config_file registry_entries fleet_repo_raw fleet_repo_in fleet_repo work_seed_write registry_seed registry_seed_discard"
+FF_REG_FNS="config_file registry_entries fleet_repo_valid fleet_repo_value fleet_repo_raw fleet_repo_in fleet_repo work_seed_write registry_seed registry_seed_discard"
 ff_reg_staged() { # KIND — the staged file's entries, the temp one discarded
   CONFIG_DIR="$FF_REG_DIR" CREW_ROOT="$FF_REG_ROOT" FF_REG_CLI="$FF_REG_ROOT/cli/crew" FF_REG_FNS="$FF_REG_FNS" \
   bash -c '

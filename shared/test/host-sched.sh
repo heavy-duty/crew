@@ -554,6 +554,15 @@ bash "$CLI" policy set MECHANIC_AUTONOMY=ring1 >/dev/null; : >"$STATE/calls"
 capture tick
 t remedy-ring1-runs-without-approval 1 "$(calls 'hold b-build')"
 bash "$CLI" policy set MECHANIC_AUTONOMY=propose >/dev/null
+# A mechanic fleet not migrated (#1014) runs no remedy, and says why rather
+# than nothing (#1028 review M4).
+sed -i 's|^FLEET_REPO=o/mech$|FLEET_REPO=|' "$FLEETS/mechanic/fleet.conf"; printf 'o/mech\n' >"$FLEETS/mechanic/repos.txt"
+: >"$STATE/calls"
+capture tick
+t remedy-unmigrated-mechanic-is-said 1 "$(grep -cxF '  remedies: not run — the mechanic'"'"'s fleet not migrated (repos.txt) — crew --fleet mechanic fleet migrate-repo' <<<"$OUT")"
+t remedy-unmigrated-mechanic-runs-nothing 0 "$(calls 'hold b-build')"
+bash "$CLI" --fleet mechanic fleet migrate-repo >/dev/null 2>&1
+t remedy-migrated-mechanic-has-its-home-again o/mech "$(sed -n 's/^FLEET_REPO=//p' "$FLEETS/mechanic/fleet.conf" | tail -1)"
 # Only the mechanic's own login (or the engine's App) names the action, read
 # from every page: a stranger's later line is not the action.
 export HS_REMEDY_ROWS="9 needs-action,remedied,approved" HS_REMEDY_ACTION="crew-action: restage b-build"

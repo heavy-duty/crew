@@ -31,9 +31,10 @@
 # overlap: the engine keys claims, "my PRs" and the panel on the login, and
 # GitHub refuses an author's own review, so two members answering as one login
 # on one repository read each other's work as their own and cannot review
-# each other. A member's repositories are its per-box selection
-# (repos.d/<box>.txt) where it has one, the fleet's repos.txt where it does
-# not — the same layering the floor's registry editor writes.
+# each other. A member's repository is its fleet's one, FLEET_REPO in the
+# fleet's fleet.conf (#1014): every member of a fleet works the same one, so
+# two members of one fleet never share a gh entry, and members of two fleets
+# may only when the fleets work different repositories.
 #
 # TELEGRAM (#788). A `tg:<name>` entry is a bot token: the operator channel a
 # box notifies through (shared/bin/notify.sh reads ~/.tg_bot_token and

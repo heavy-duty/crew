@@ -719,7 +719,13 @@ remedy_pass() { # DRY
   local mdir home auto rows n labels line act box lane when epoch dir out rc authors also newest aline bline newest_at approved_at
   mdir="$(fleets_dir)/mechanic"
   home="$(fleet_repo_of "$mdir")"
-  [ -n "$home" ] || return 0
+  if [ -n "$home" ] && [ -n "$(fleet_repo_problem "$mdir" "$mdir/fleet.conf")" ]; then home=""; fi
+  if [ -z "$home" ]; then
+    # No mechanic fleet is nothing to say; one not migrated is (#1014).
+    [ ! -f "$mdir/fleet.conf" ] || [ -z "$(fleet_repo_raw "$mdir/fleet.conf")$(fleet_legacy_entries "$mdir/repos.txt")" ] ||
+      echo "  remedies: not run — the mechanic's $(fleet_repo_missing "$mdir")"
+    return 0
+  fi
   auto="$(policy_value MECHANIC_AUTONOMY)"
   engine_prime "$home" >/dev/null 2>&1 || true
   authors="$(remedy_authors "$mdir")"

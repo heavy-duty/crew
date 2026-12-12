@@ -122,8 +122,21 @@ one.
 does not run (`up`, `hire`, `tick` and the other verbs that start work refuse,
 naming it) until `crew fleet migrate-repo` moves it: one entry moves as it is;
 several are refused, naming them, until `--keep <owner/name>` picks the one the
-fleet keeps and the others are made fleets of their own. The old files are
-kept beside the definition with a `.pre-1014` suffix.
+fleet keeps and the others are made fleets of their own. A `FLEET_REPO` already
+set wins: a `repos.txt` beside it that names anything else is refused the same
+way until `--keep` names `FLEET_REPO`. A member with a scope of its own
+(`repos.d/<box>.txt`, `notify-repos.d/<box>.txt`) would be widened to the
+fleet's, so it is named and refused unless `--accept-widen`. Everything is
+checked before anything is written. The old files are kept beside the
+definition with a `.pre-1014` suffix.
+
+Until then the host keeps the fleet under control rather than leaving it
+working unsupervised: its tick is refused, but each running member is stopped
+gracefully (its crontab commented at once, so it claims nothing new; stopped
+once its run ends), and one alert is sent through the sentinel's channel.
+The host's own hands — the disk guard's sleep, the memory eviction and the
+mechanic's hold — still work. The migration puts the members the host stopped
+back on duty; a member the operator stopped stays stopped.
 
 The floor sets `FLEET_REPO` too, validating before it writes and recording
 every write in `.registry-journal.log`. Nothing caches it: a hand edit is

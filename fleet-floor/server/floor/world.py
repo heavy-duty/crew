@@ -66,7 +66,6 @@ PALETTE = ["#ff2457", "#00a8c6", "#ffc400", "#e0349b", "#2f6bff", "#ff7a00", "#a
 PALETTE_SPARE = "#5fd6ff"
 CHAIR_COLOR = {"planner": "#ffb050", "sentinel": "#ff3030", "mechanic": "#3cff64"}
 RESERVED_IDS = ("planner", "sentinel", "mechanic", "default")
-RE_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$")
 RE_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
 RE_ENTRIES = re.compile(r"^(gh|agent|tg):[A-Za-z0-9][A-Za-z0-9._-]{0,63}(,(gh|agent|tg):[A-Za-z0-9][A-Za-z0-9._-]{0,63})*$")
 RE_TS = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\s+(.*)$")
@@ -778,7 +777,7 @@ def _build_state(fresh):
             # until it is split.
             repo_error = ("needs one repository (it names %d): split it — crew fleet migrate-repo"
                           % len(legacy))
-        elif legacy:
+        elif legacy or fleetrepo.unmigrated(d, flag=""):
             repo_error = "needs migrating: crew fleet migrate-repo"
         elif not f["chair"] and not repos:
             repo_error = "needs one repository"
@@ -1351,7 +1350,7 @@ def rooms_create(body, actor):
     if not isinstance(body, dict):
         return 400, {"ok": False, "error": "the body is an object"}
     repo = str(body.get("repo", "") or "").strip()
-    if not RE_REPO.match(repo):
+    if not fleetrepo.valid(repo):
         return 400, {"ok": False, "error": "repo is owner/name, not %r" % repo}
     fid = str(body.get("id", "") or "") or _id_from_repo(repo)
     if not valid_id(fid) or fid in RESERVED_IDS:
