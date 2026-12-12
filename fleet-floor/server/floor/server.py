@@ -186,6 +186,29 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(status, result)
         return True
 
+    def config_route(self, method):
+        """The fleet's settings (#1015): GET reads them, POST sets or unsets
+        the console-writable ones through the CLI — this fleet's, so a
+        `/f/<id>/api/config` is answered by that fleet's own process, whose
+        claims (#766) it takes. JSON and `X-Crew-Floor: 1` only on a write."""
+        if urlparse(self.path).path != "/api/config":
+            return False
+        from floor import config as fleet_config
+        if method == "GET":
+            snap = fleet_config.snapshot(self.home_fid)
+            self.send_json(500 if "error" in snap else 200, snap)
+            return True
+        why = world.csrf_refusal(self)
+        if why:
+            self.send_json(403, {"ok": False, "error": why})
+            return True
+        body = self.read_json_body()
+        if body is None:
+            return True
+        status, result = fleet_config.change(self.home_fid, body, self.actor())
+        self.send_json(status, result)
+        return True
+
     def engine_route(self, method):
         path = urlparse(self.path).path
         if path == "/api/engine" and method == "GET":
@@ -453,6 +476,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.empty:
             return self.empty_route(path)
 
+        if self.config_route("GET"):
+            return
+
         if path in ("/", "/index.html"):
             try:
                 with open(INDEX, "rb") as f:
@@ -609,6 +635,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.empty:
             return self.no_fleet()
+        if self.config_route("POST"):
+            return
         path = urlparse(self.path).path
         if path != "/api/command":
             return self.send_bytes(404, "text/plain; charset=utf-8", b"not found\n")

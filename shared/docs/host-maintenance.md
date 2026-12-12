@@ -889,6 +889,35 @@ The host pass prints `host: memory X of Y awake …` and one line per decision;
 `$HOST_STATE_DIR/sched/last.json` keeps the last one, which `crew policy
 --json` and the floor's Host tab (THE QUEUE) read.
 
+## A fleet's settings — `crew config` (#1015)
+
+The host's policy is `host.conf`; a fleet's own settings are its `fleet.conf`
+over the shipped `shared/conf/fleet.defaults.conf`, which is never edited.
+`crew config get <fleet> [KEY] [--json]` shows each setting's effective value
+and where it comes from: `default` (shipped, or the host's
+`DEEP_SLEEP_AFTER` for a member's sleep) or `set here`. `crew config set
+<fleet> KEY=VALUE… [--dry-run]` writes overrides into the fleet's own
+`fleet.conf`; `crew config unset <fleet> KEY…` drops them, back to the default.
+Every pair is checked against the schema (type, range) before any is written;
+a dry run prints the before and after values and writes nothing. The write is
+a rename from beside the file, under the fleet's `.config.lock`, and each
+change is a line in its `.config-journal.log` (who, the key, before and after).
+A member reads the change at its next wake; the host tick at its next pass.
+The floor's `/api/config` runs the same command for its fleet.
+
+| Group | Keys |
+| --- | --- |
+| the human and the alert channel | `FLEET_HUMAN`, `FLEET_FLOOR_ALERT_CHANNEL` |
+| running and sleep | `FLEET_MAX_RUNNING`, `IDLE_TICKS_BEFORE_STOP`, `TICK_BLIND_TICKS` |
+| budgets and limits | `BUDGET_WINDOW`, `SESSION_BUDGET_ALERT_PCT`, `BUDGET_SESSIONS_ATTENTION`, `BUDGET_MINUTES_ATTENTION`, `OPERATING_LIMIT_WARN_PCT`, `SESSION_MEM_MAX_PCT` (and `_TRIAGE`, `_BUILDER`, `_REVIEWER`), `VITALS_DISK_LOW_PCT`, `VITALS_MEMORY_LOW_PCT` |
+| deep sleep per member | `sleep.<member>`: `7d`, `36h`, `0` or `never`, on its roster line's `sleep=` token |
+
+Everything else — labels, marks, timeouts, doctrine, releases, housekeeping —
+is file-only: `get` shows it, `set` refuses it and names the file to edit.
+Values are held to one alphabet (letters, digits, space and `._/:@%+=,-`) on
+top of their type, and strings are written single-quoted, so nothing written
+here can carry shell into a file the box sources.
+
 ## The planner (#938)
 
 One member per host above the fleets: `crew planner init [--repo owner/repo]

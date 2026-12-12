@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""A fleet's settings from the console (#1015), offline: the floor's
+/api/config over the real CLI (cli/crew config), against fixture fleets.
+
+Covered: GET reads every writable key with its value and source, the members'
+deep sleep and the file-only keys; POST set and unset land in the fleet's own
+fleet.conf (and a member's sleep on its roster line) and answer the before
+and after values; a dry run writes nothing and claims nothing; a write holds
+the fleet's claim (#766) — the fleet slot, or the member's for its sleep — and
+is refused 409 while another action holds it, then releases it; the body's
+shapes and the CLI's refusals are 400; a write without the floor's JSON and
+header is 403; the front forwards those headers to a fleet's child; a fleet
+in the host's index is reached by its id.
+"""
+
+import base64
+import hashlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+TMP = tempfile.mkdtemp(prefix="crew-config-")
+HOME = os.path.join(TMP, "config")
+FLEETS = os.path.join(TMP, "data", "fleets")
+os.environ["CREW_HOST_STATE_DIR"] = os.path.join(TMP, "state")
+os.environ["CREW_DATA_DIR"] = os.path.join(TMP, "data")
+os.environ["CREW_CONFIG_DIR"] = HOME
+os.environ["CREW_FLEETS_DIR"] = FLEETS
+os.environ["CREW_ETC_DIR"] = os.path.join(TMP, "etc")
+os.environ["XDG_CONFIG_HOME"] = os.path.join(TMP, "xdg")
+os.environ.pop("CREW_FLEET", None)
+for d in (HOME, os.path.join(FLEETS, "lf")):
+    os.makedirs(d)
+    with open(os.path.join(d, "fleet.roster"), "w") as f:
+        f.write("# members\nalpha claude builder\nbeta  claude reviewer  sleep=never\n")
+    with open(os.path.join(d, "fleet.conf"), "w") as f:
+        f.write("# the operator's\nFLEET_HUMAN=\"danmt\"\n")
+    open(os.path.join(d, "repos.txt"), "w").close()
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "server"))
+from floor import config as fleet_config  # noqa: E402  (env and sys.path first)
+from floor import front  # noqa: E402
+from floor.inflight import INFLIGHT  # noqa: E402
+
+failures = []
+passed = 0
+
+
+def t(name, want, got):
+    global passed
+    if want == got:
+        passed += 1
+        print("ok   config: " + name)
+    else:
+        failures.append(name)
+        print("FAIL config: %s  — expected [%r] got [%r]" % (name, want, got))
+
+
+def digest(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def key(snap, k):
+    return next((r for r in snap.get("keys", []) if r["key"] == k), None)
+
+
+CONF = os.path.join(HOME, "fleet.conf")
+ROSTER = os.path.join(HOME, "fleet.roster")
+try:
+    # --- the module, for the fixture fleet outside the index ("default") ------
+    snap = fleet_config.snapshot("default")
+    t("get-reads-the-fleet", CONF, snap.get("file"))
+    t("get-a-key-set-here", ("danmt", "fleet"), ((key(snap, "FLEET_HUMAN") or {}).get("value"), (key(snap, "FLEET_HUMAN") or {}).get("source")))
+    t("get-a-default", ("2", "default"), ((key(snap, "FLEET_MAX_RUNNING") or {}).get("value"), (key(snap, "FLEET_MAX_RUNNING") or {}).get("source")))
+    t("get-a-members-sleep", ("never", "fleet"), ((key(snap, "sleep.beta") or {}).get("value"), (key(snap, "sleep.beta") or {}).get("source")))
+    t("get-file-only-keys-are-listed-apart", (True, None),
+      (any(r["key"] == "LABEL_READY" for r in snap.get("file_only", [])), key(snap, "LABEL_READY")))
+
+    before = digest(CONF)
+    st, body = fleet_config.change("default", {"set": {"FLEET_MAX_RUNNING": 4}, "dry_run": True}, "op")
+    t("dry-run-is-200", (200, True), (st, body.get("dry_run")))
+    t("dry-run-says-before-and-after", [("FLEET_MAX_RUNNING", "2", "default", "4", "fleet")],
+      [(c["key"], c["before"], c["before_source"], c["after"], c["after_source"]) for c in body.get("changes", [])])
+    t("dry-run-writes-nothing", before, digest(CONF))
+
+    # A dry run claims nothing: it answers while start-all holds the fleet.
+    INFLIGHT.claim_fleet("start-all", "other")
+    st, body = fleet_config.change("default", {"set": {"FLEET_MAX_RUNNING": "4"}, "dry_run": True}, "op")
+    t("dry-run-takes-no-claim", 200, st)
+    st, body = fleet_config.change("default", {"set": {"FLEET_MAX_RUNNING": "4"}}, "op")
+    t("a-held-fleet-is-409", (409, True), (st, body.get("busy")))
+    t("a-held-fleet-names-the-holder", True, "start-all" in body.get("error", ""))
+    t("a-409-writes-nothing", before, digest(CONF))
+    INFLIGHT.release_fleet()
+
+    st, body = fleet_config.change("default", {"set": {"FLEET_MAX_RUNNING": "4", "BUDGET_WINDOW": 7200}}, "op")
+    t("set-is-200", (200, True, False), (st, body.get("ok"), body.get("dry_run")))
+    with open(CONF) as f:
+        text = f.read()
+    t("set-lands-in-fleet-conf", (True, True), ("\nFLEET_MAX_RUNNING=4\n" in text, "\nBUDGET_WINDOW=7200\n" in text))
+    t("set-keeps-the-operators-lines", True, text.startswith("# the operator's\nFLEET_HUMAN=\"danmt\"\n"))
+    t("set-answers-the-fresh-config", ("4", "fleet"),
+      ((key(body["config"], "FLEET_MAX_RUNNING") or {}).get("value"), (key(body["config"], "FLEET_MAX_RUNNING") or {}).get("source")))
+    t("set-releases-the-fleet-claim", None, INFLIGHT.snapshot()["fleet"])
+    journal = open(os.path.join(HOME, ".config-journal.log")).read()
+    t("set-is-journalled-with-the-actor", True,
+      "config set actor=op fleet=default FLEET_MAX_RUNNING before=2(default) after=4(fleet)" in journal)
+
+    # A member's sleep holds that member, not the fleet.
+    INFLIGHT.claim_box("alpha", "restart", "other")
+    st, body = fleet_config.change("default", {"set": {"sleep.alpha": "36h"}}, "op")
+    t("a-held-member-is-409", (409, "alpha"), (st, body.get("error", "").split(" ", 1)[0]))
+    INFLIGHT.claim_fleet("start-all", "other")
+    INFLIGHT.release_box("alpha")
+    st, body = fleet_config.change("default", {"set": {"sleep.alpha": "36h"}}, "op")
+    t("a-sleep-write-does-not-need-the-fleet-slot", 200, st)
+    INFLIGHT.release_fleet()
+    t("a-sleep-write-lands-on-the-roster-line", True, "alpha claude builder  sleep=36h\n" in open(ROSTER).read())
+    t("a-sleep-write-releases-the-member", {}, INFLIGHT.snapshot()["boxes"])
+
+    st, body = fleet_config.change("default", {"unset": ["FLEET_MAX_RUNNING", "sleep.beta"]}, "op")
+    t("unset-is-200", 200, st)
+    t("unset-says-the-default-it-returns-to", [("FLEET_MAX_RUNNING", "2", "default"), ("sleep.beta", "7d", "default")],
+      [(c["key"], c["after"], c["after_source"]) for c in body.get("changes", [])])
+    t("unset-drops-the-line", False, "FLEET_MAX_RUNNING=" in open(CONF).read())
+    t("unset-drops-the-token", True, "beta claude reviewer\n" in open(ROSTER).read())
+
+    # The body's shapes, then the CLI's refusals: 400, nothing written.
+    before, rbefore = digest(CONF), digest(ROSTER)
+    for name, b in (("both-set-and-unset", {"set": {"FLEET_MAX_RUNNING": "3"}, "unset": ["BUDGET_WINDOW"]}),
+                    ("neither", {}),
+                    ("set-not-an-object", {"set": ["FLEET_MAX_RUNNING=3"]}),
+                    ("a-lower-case-key", {"set": {"fleet_max_running": "3"}}),
+                    ("a-key-with-a-dash", {"set": {"-FLEET": "3"}}),
+                    ("a-bool-value", {"set": {"FLEET_MAX_RUNNING": True}}),
+                    ("a-newline-value", {"set": {"FLEET_HUMAN": "danmt\nFLEET_MAX_RUNNING=9"}}),
+                    ("a-file-only-key", {"set": {"LABEL_READY": "go"}}),
+                    ("an-unknown-key", {"set": {"NOPE": "1"}}),
+                    ("out-of-range", {"set": {"FLEET_MAX_RUNNING": "0"}}),
+                    ("command-substitution", {"set": {"FLEET_FLOOR_ALERT_CHANNEL": "ntfy $(touch %s/PWN)" % TMP}}),
+                    ("a-backtick", {"set": {"FLEET_HUMAN": "`touch %s/PWN`" % TMP}}),
+                    ("a-quote", {"set": {"FLEET_FLOOR_ALERT_CHANNEL": "x'; touch %s/PWN; '" % TMP}}),
+                    ("not-a-member", {"set": {"sleep.gamma": "7d"}}),
+                    ("a-bad-sleep", {"set": {"sleep.alpha": "7 d"}})):
+        st, body = fleet_config.change("default", b, "op")
+        t("refused-400[%s]" % name, (400, False), (st, body.get("ok")))
+    t("refusals-write-nothing", (before, rbefore), (digest(CONF), digest(ROSTER)))
+    t("refusals-run-nothing", False, os.path.exists(os.path.join(TMP, "PWN")))
+    st, body = fleet_config.change("default", {"set": {"LABEL_READY": "go"}}, "op")
+    t("a-file-only-refusal-says-so", True, "file-only" in body.get("error", ""))
+
+    # --- a fleet in the host's index, by its id ----------------------------------
+    st, body = fleet_config.change("lf", {"set": {"TICK_BLIND_TICKS": "5"}}, "op")
+    t("an-indexed-fleet-by-id", 200, st)
+    t("an-indexed-fleet-writes-its-own-file", (True, False),
+      ("TICK_BLIND_TICKS=5" in open(os.path.join(FLEETS, "lf", "fleet.conf")).read(), "TICK_BLIND_TICKS" in open(CONF).read()))
+    t("an-unknown-fleet-is-refused", 500, fleet_config.change("nope", {"set": {"TICK_BLIND_TICKS": "5"}}, "op")[0])
+
+    # --- the route ---------------------------------------------------------------
+    from floor import server as floor_server  # noqa: E402
+    H = floor_server.Handler
+    H.auth_token = base64.b64encode(b"operator:pw").decode()
+    H.auth_user = "operator"
+    H.home_fid = "default"
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = "http://127.0.0.1:%d" % srv.server_address[1]
+
+    def call(method, path, body=None, headers=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(base + path, data=data, method=method)
+        req.add_header("Authorization", "Basic " + H.auth_token)
+        for k, v in (headers or {}).items():
+            req.add_header(k, v)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return r.status, json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode() or "{}")
+
+    FLOOR = {"Content-Type": "application/json", "X-Crew-Floor": "1"}
+    st, body = call("GET", "/api/config")
+    t("route-get", (200, CONF), (st, body.get("file")))
+    st, body = call("POST", "/api/config", {"set": {"IDLE_TICKS_BEFORE_STOP": "6"}}, {"Content-Type": "application/json"})
+    t("route-post-without-the-header-is-403", 403, st)
+    st, body = call("POST", "/api/config", {"set": {"IDLE_TICKS_BEFORE_STOP": "6"}}, dict(FLOOR, **{"Sec-Fetch-Site": "cross-site"}))
+    t("route-post-cross-site-is-403", 403, st)
+    t("route-403-writes-nothing", False, "IDLE_TICKS_BEFORE_STOP" in open(CONF).read())
+    st, body = call("POST", "/api/config", {"set": {"IDLE_TICKS_BEFORE_STOP": "6"}}, FLOOR)
+    t("route-post", (200, "6"), (st, (key(body.get("config", {}), "IDLE_TICKS_BEFORE_STOP") or {}).get("value")))
+    t("route-post-journals-the-login", True,
+      "actor=operator fleet=default IDLE_TICKS_BEFORE_STOP" in open(os.path.join(HOME, ".config-journal.log")).read())
+    st, body = call("POST", "/api/config", {"set": {"IDLE_TICKS_BEFORE_STOP": "abc"}}, FLOOR)
+    t("route-post-a-bad-value-is-400", (400, False), (st, body.get("ok")))
+    srv.shutdown()
+
+    # --- the front forwards the guard's headers to a fleet's child --------------
+    seen = {}
+
+    class Child(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            seen.update({h: self.headers.get(h) for h in ("Content-Type", "X-Crew-Floor", "Sec-Fetch-Site")})
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    kid_srv = ThreadingHTTPServer(("127.0.0.1", 0), Child)
+    threading.Thread(target=kid_srv.serve_forever, daemon=True).start()
+
+    class Out:
+        def __init__(self):
+            self.status, self.wfile = None, self
+
+        def write(self, b):
+            pass
+
+        def send_response(self, s):
+            self.status = s
+
+        def send_header(self, *a):
+            pass
+
+        def end_headers(self):
+            pass
+
+        def actor(self):
+            return "operator"
+
+    h = Out()
+    h.headers = {"Content-Type": "application/json", "X-Crew-Floor": "1", "Sec-Fetch-Site": "same-origin"}
+    front.proxy(h, {"port": kid_srv.server_address[1], "auth": "x"}, "POST", "/api/config", b"{}")
+    t("front-forwards-the-guard-headers", {"Content-Type": "application/json", "X-Crew-Floor": "1", "Sec-Fetch-Site": "same-origin"}, seen)
+    kid_srv.shutdown()
+finally:
+    shutil.rmtree(TMP, ignore_errors=True)
+
+print("config: passed %d, failed %d" % (passed, len(failures)))
+sys.exit(1 if failures else 0)

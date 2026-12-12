@@ -183,9 +183,12 @@ def proxy(handler, kid, method, path, body):
     conn = http.client.HTTPConnection("127.0.0.1", kid["port"], timeout=PROXY_TIMEOUT_S)
     headers = {"Authorization": "Basic " + kid["auth"],
                "X-Crew-Floor-Actor": handler.actor() or ""}
-    ctype = handler.headers.get("Content-Type")
-    if ctype:
-        headers["Content-Type"] = ctype
+    # The CSRF guard's inputs (world.csrf_refusal) travel with the body, so a
+    # fleet's child can hold its mutating routes to it (#1015).
+    for h in ("Content-Type", "X-Crew-Floor", "Sec-Fetch-Site"):
+        v = handler.headers.get(h)
+        if v:
+            headers[h] = v
     if body is not None:
         headers["Content-Length"] = str(len(body))
     try:

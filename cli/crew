@@ -96,6 +96,9 @@ source "$CREW_ROOT/shared/lib/host/backup.sh"
 source "$CREW_ROOT/shared/lib/host/disk.sh"
 # shellcheck source=shared/lib/host/sleep.sh
 source "$CREW_ROOT/shared/lib/host/sleep.sh"
+# A fleet's settings from the console (#1015): crew config.
+# shellcheck source=shared/lib/host/fleetconf.sh
+source "$CREW_ROOT/shared/lib/host/fleetconf.sh"
 ROLES_DIR="$CREW_ROOT/shared/conf/roles"
 AGENTS_DIR="$CREW_ROOT/shared/conf/agents"
 
@@ -762,6 +765,7 @@ CMDS=(
   "sentinel^[--json] | init [--repo <owner/repo>] [--agent <a>] [--name <n>] [--size s|m|l|xl]^The sentinel: its instruments' open findings, or make the chair that diagnoses them; it never acts^cmd_sentinel"
   "mechanic^[init [--repo <owner/repo>] [--agent <a>] [--name <n>] [--size s|m|l|xl] [--service [--box <b>]] | service [off|retry] | retire]^The mechanic: make the chair that turns a diagnosis into one named remedy, run by the host once approved; or run it as a service in a host box (#994)^cmd_mechanic"
   "policy^[--json] | set <KEY=VALUE>...^The host's policy: the memory budget and reserve, CPU ratio, shares per fleet, the planner's autonomy^cmd_policy"
+  "config^get <fleet> [<KEY>] [--json] | set <fleet> <KEY=VALUE>... [--dry-run] [--json] | unset <fleet> <KEY>... [--dry-run] [--json]^A fleet's settings: each key's effective value and whether it is the default or set here; set or unset the console-writable ones in its fleet.conf, sleep.<member> on its roster line^cmd_config"
   "pressure^[--json] [--hours <n>]^How much the host's limits slow the work: waits by cause, time to wake, memory against the budget, each login's headroom^cmd_pressure"
   "flow^[--json] [--refresh]^Work through the fleets' repositories in 7 days: merged PRs, lead time from ready, review rounds, CI wait, cost per merged PR^cmd_flow"
   "down^[--force]^Drain and stop every roster box; --force skips the drain^cmd_down"
@@ -4296,6 +4300,47 @@ cmd_policy() {
         *) die "policy: could not write $(policy_file)" ;;
       esac ;;
     *) usage_error "unknown argument '$1' (usage: $(synopsis_of policy))" ;;
+  esac
+}
+
+# crew config — a fleet's settings (#1015): read every key with where its
+# value comes from, or write the console-writable ones as overrides in the
+# fleet's own fleet.conf (sleep.<member> on its roster line). The floor's
+# /api/config runs exactly this. The fleet is named on the line, so a host of
+# several fleets never guesses.
+cmd_config() {
+  local sub="${1:-}" fleet dir json=0 dry=0 key="" arg
+  local -a rest=()
+  [ -n "$sub" ] || usage_error "usage: $(synopsis_of config)"
+  shift
+  fleet="${1:-}"
+  case "$fleet" in ''|-*) usage_error "crew config $sub needs a fleet (usage: $(synopsis_of config))" ;; esac
+  shift
+  for arg in "$@"; do
+    case "$arg" in
+      --json) json=1 ;;
+      --dry-run) [ "$sub" != get ] || usage_error "config get takes no --dry-run"; dry=1 ;;
+      --*) usage_error "unknown argument '$arg' (usage: $(synopsis_of config))" ;;
+      *) rest+=("$arg") ;;
+    esac
+  done
+  dir="$(fleetconf_dir_of "$fleet")" ||
+    die "config: no fleet '$fleet' on this host ($(fleets_dir); 'default' is the one fleet a run is pointed at outside it)"
+  [ -f "$dir/fleet.conf" ] || die "config: fleet $fleet has no fleet.conf in $dir"
+  command -v jq >/dev/null 2>&1 || die "jq is required for 'crew config'"
+  case "$sub" in
+    get)
+      [ "${#rest[@]}" -le 1 ] || usage_error "config get names at most one key (usage: $(synopsis_of config))"
+      key="${rest[0]:-}"
+      if ! fleetconf_show "$fleet" "$dir" "$key" "$json"; then
+        echo "crew: config: no key '$key' in fleet $fleet (writable: $(fleetconf_keys | paste -sd' ' -) and ${FLEETCONF_SLEEP_PREFIX}<member>)" >&2
+        exit 2
+      fi ;;
+    set|unset)
+      local rc=0
+      fleetconf_change "$fleet" "$dir" "$sub" "$dry" "$json" ${rest[@]+"${rest[@]}"} || rc=$?
+      case "$rc" in 0) ;; 2) exit 2 ;; *) exit 1 ;; esac ;;
+    *) usage_error "unknown argument '$sub' (usage: $(synopsis_of config))" ;;
   esac
 }
 
@@ -8947,7 +8992,7 @@ fi
 # and the rest read nothing fleet-wide.
 if [ -n "$FLEET_AUTO_MANY" ]; then
   case "$cmd" in
-    floor|operator|policy|pressure|flow|planner|sentinel|mechanic|help|profiles|versions|use|uninstall|init|service|box|fleet|queue|backup|maintain) : ;;
+    floor|operator|policy|config|pressure|flow|planner|sentinel|mechanic|help|profiles|versions|use|uninstall|init|service|box|fleet|queue|backup|maintain) : ;;
     *) usage_error "$FLEET_AUTO_MANY fleets on this host ($(fleet_dirs | cut -f1 | paste -sd' ' -)): name one with --fleet <id>" ;;
   esac
 fi
