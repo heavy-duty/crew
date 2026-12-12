@@ -105,6 +105,7 @@ fleet-floor/server/floor/front.py	cli-config,floor-no-browser
 fleet-floor/server/floor/alerts.py	cli-config,floor-no-browser
 fleet-floor/server/floor/conflock.py	cli-config,floor-no-browser
 fleet-floor/server/floor/actions.py	cli-config,floor-no-browser
+fleet-floor/server/floor/policy.py	cli-config,floor-no-browser
 fleet-floor/server/floor/panel.py	cli-config,floor-no-browser
 fleet-floor/server/floor/roster.py	cli-config,floor-no-browser
 fleet-floor/server/floor/world.py	cli-config,floor-no-browser,cli-world

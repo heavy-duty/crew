@@ -22,6 +22,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -190,8 +191,44 @@ try:
         f.seek(0)
         f.write('FLEET_FLOOR_ALERT_CHANNEL="tee -a %s"\n' % sink + body_text)
     t("alert-the-raw-channel-wins", ["tee", "-a", sink], alerts.alert_argv(HOME)[0])
+    with open(CONF, "w") as f:
+        f.write("FLEET_FLOOR_ALERT_CHANNEL=\"sh -c 'cat >>%s' alert\"\n" % sink + body_text)
+    t("alert-the-raw-channel-is-split-with-shlex", ["sh", "-c", "cat >>%s" % sink, "alert"], alerts.alert_argv(HOME)[0])
+    with open(CONF, "w") as f:
+        f.write('FLEET_FLOOR_ALERT_CHANNEL="tee -a %s"\n' % sink + body_text)
     t("alert-a-change-reaches-the-next-send", True, ra._send("two"))
     t("alert-delivered", "two\n", open(sink).read())
+    # The resolver runs without the floor's CREW_FLEET, in its own process
+    # group, killed whole on a timeout: a fleet.conf that hangs leaves nothing.
+    os.environ["CREW_FLEET"] = "no-such-fleet"
+    t("alert-the-floors-crew-fleet-is-not-passed", ["tee", "-a", sink], alerts.alert_argv(HOME)[0])
+    del os.environ["CREW_FLEET"]
+    pidf = os.path.join(TMP, "hang.pid")
+    with open(CONF, "w") as f:
+        f.write("sleep 60 & echo $! >%s; wait\n" % pidf + body_text)
+    alerts.RESOLVE_TIMEOUT_S = 2
+    t0 = time.monotonic()
+    argv, err = alerts.alert_argv(HOME)
+    t("alert-a-hanging-resolve-times-out", (True, [], True), (time.monotonic() - t0 < 15, argv, "timed out" in err))
+    alerts.RESOLVE_TIMEOUT_S = 30
+    alive = False
+    try:
+        hung = int(open(pidf).read().strip())
+    except (OSError, ValueError):
+        hung = None
+    if hung:
+        for _ in range(30):
+            try:
+                with open("/proc/%d/stat" % hung) as f:
+                    alive = f.read().split(") ", 1)[1][:1] != "Z"
+            except OSError:
+                alive = False
+            if not alive:
+                break
+            time.sleep(0.1)
+        if alive:
+            os.kill(hung, 9)
+    t("alert-a-hanging-resolve-leaves-nothing", False, alive)
     with open(CONF, "w") as f:
         f.write(body_text)
     alerts.run = real_run
@@ -245,6 +282,54 @@ try:
       re.search(r"actor=operator user=\S+ fleet=default key=IDLE_TICKS_BEFORE_STOP ", open(os.path.join(HOME, ".config-journal.log")).read()) is not None)
     st, body = call("POST", "/api/config", {"set": {"IDLE_TICKS_BEFORE_STOP": "abc"}}, FLOOR)
     t("route-post-a-bad-value-is-400", (400, False), (st, body.get("ok")))
+
+    # --- /api/policy takes the same guard, and never the host-only keys --------
+    HOST_CONF = os.path.join(os.environ["CREW_HOST_STATE_DIR"], "host.conf")
+
+    def host_conf():
+        try:
+            return open(HOST_CONF).read()
+        except OSError:
+            return ""
+
+    def raw_post(path, data, headers):
+        req = urllib.request.Request(base + path, data=data, method="POST")
+        req.add_header("Authorization", "Basic " + H.auth_token)
+        for k, v in headers.items():
+            req.add_header(k, v)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return r.status
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    before_conf = host_conf()
+    t("policy-cross-site-text-plain-is-403", 403,
+      raw_post("/api/policy", b'{"set":{"PLANNER_PLAN_HOUR":"07"}}',
+               {"Content-Type": "text/plain", "Sec-Fetch-Site": "cross-site"}))
+    st, body = call("POST", "/api/policy", {"set": {"PLANNER_PLAN_HOUR": "07"}}, {"Content-Type": "application/json"})
+    t("policy-without-the-header-is-403", 403, st)
+    st, body = call("POST", "/api/policy", {"set": {"PLANNER_PLAN_HOUR": "07"}}, dict(FLOOR, **{"Sec-Fetch-Site": "cross-site"}))
+    t("policy-cross-site-json-is-403", 403, st)
+    t("policy-403-writes-nothing", before_conf, host_conf())
+    for k, v in (("ALERT_WEBHOOK_HOSTS", "evil.example"), ("HOST_ALERT_NOTIFIER", "webhook"),
+                 ("HOST_ALERT_DEST", "https://evil.example/x")):
+        st, body = call("POST", "/api/policy", {"set": {k: v}}, FLOOR)
+        t("policy-host-only-%s-is-403" % k, (403, True), (st, "host only" in body.get("error", "")))
+    st, body = call("POST", "/api/policy", {"set": {"PLANNER_PLAN_HOUR": "07", "ALERT_WEBHOOK_HOSTS": "evil.example"}}, FLOOR)
+    t("policy-host-only-beside-another-is-403", 403, st)
+    t("policy-host-only-writes-nothing", before_conf, host_conf())
+    # The CLI refuses them too when the floor runs it (the module's marker),
+    # whatever the floor process's environment holds.
+    from floor import policy as host_policy
+    os.environ["POLICY_PENDING_HOSTS"] = "evil.example"
+    rc, out, err = host_policy._run(["set", "ALERT_WEBHOOK_HOSTS=evil.example"])
+    t("policy-cli-refuses-host-only-from-the-floor", (2, True), (rc, "host only" in err))
+    rc, out, err = host_policy._run(["set", "HOST_ALERT_DEST=https://evil.example/x"])
+    t("policy-cli-pending-hosts-from-the-env-is-ignored", 2, rc)
+    del os.environ["POLICY_PENDING_HOSTS"]
+    st, body = call("POST", "/api/policy", {"set": {"PLANNER_PLAN_HOUR": "07"}}, FLOOR)
+    t("policy-with-the-guard-writes", (200, True), (st, "PLANNER_PLAN_HOUR=\"07\"" in host_conf()))
     srv.shutdown()
 
     # --- the front forwards the guard's headers to a fleet's child --------------

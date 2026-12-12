@@ -4333,10 +4333,14 @@ cmd_config() {
     get)
       [ "${#rest[@]}" -le 1 ] || usage_error "config get names at most one key (usage: $(synopsis_of config))"
       key="${rest[0]:-}"
-      if ! fleetconf_show "$fleet" "$dir" "$key" "$json"; then
-        echo "crew: config: no key '$key' in fleet $fleet (writable: $(fleetconf_keys | paste -sd' ' -) and ${FLEETCONF_SLEEP_PREFIX}<member>)" >&2
-        exit 2
-      fi ;;
+      local grc=0
+      fleetconf_show "$fleet" "$dir" "$key" "$json" || grc=$?
+      case "$grc" in
+        0) ;;
+        3) die "config: could not read every setting of $dir/fleet.conf — nothing listed" ;;
+        *) echo "crew: config: no key '$key' in fleet $fleet (writable: $(fleetconf_keys | paste -sd' ' -) and ${FLEETCONF_SLEEP_PREFIX}<member>)" >&2
+           exit 2 ;;
+      esac ;;
     set|unset)
       local rc=0
       fleetconf_change "$fleet" "$dir" "$sub" "$dry" "$json" ${rest[@]+"${rest[@]}"} || rc=$?

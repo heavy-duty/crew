@@ -13,10 +13,12 @@ import os
 import shlex
 import subprocess
 
+from floor import ping
 from floor.ping import log, run
 
 
 ALERT_TIMEOUT_S = 15
+RESOLVE_TIMEOUT_S = 30
 
 
 NOTIFY_SH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
@@ -37,23 +39,30 @@ def alert_argv(config_dir):
     else the host's own HOST_ALERT_*; else nothing. A refusal is logged."""
     env = dict(os.environ)
     env["CREW_CONFIG_DIR"] = config_dir
-    env.pop("CREW_ACTOR", None)
-    try:
-        proc = subprocess.run(["bash", CLI, "config", "alert", "default", "--json"],
-                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, check=False, timeout=30, env=env,
-                              close_fds=True, start_new_session=True)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return [], "cannot read the alert of %s: %s" % (config_dir, exc)
-    if proc.returncode != 0:
-        detail = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+    # This fleet's directory names the fleet: never one the floor's own
+    # environment names (front.py and jobs.py drop it the same way).
+    for k in ("CREW_ACTOR", "CREW_FLEET"):
+        env.pop(k, None)
+    # Its own process group, killed whole on a timeout (ping.run).
+    rc, out, err = ping.run(["bash", CLI, "config", "alert", "default", "--json"], RESOLVE_TIMEOUT_S, env=env)
+    if rc != 0:
+        detail = err.strip().splitlines()
         return [], "cannot read the alert of %s%s" % (config_dir, ": %s" % detail[-1] if detail else "")
     try:
-        got = json.loads(proc.stdout.decode("utf-8", "replace"))
+        got = json.loads(out)
     except ValueError:
         return [], "crew config alert did not answer JSON"
+    note = got.get("note", "") or ""
+    channel = got.get("channel")
+    if isinstance(channel, str) and channel.strip():
+        # The raw FLEET_FLOOR_ALERT_CHANNEL, split here as it always was on
+        # the floor: with shlex, so a quoted argument stays one word.
+        try:
+            return shlex.split(channel), note
+        except ValueError as exc:
+            return [], "invalid alert channel: %s" % exc
     argv = [a for a in got.get("argv", []) if isinstance(a, str)]
-    return argv, got.get("note", "") or ""
+    return argv, note
 
 
 def _duration(seconds):

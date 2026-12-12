@@ -140,7 +140,7 @@ fleetconf_dest_ok() {
       [ -n "$d" ] || return 0
       alert_dest_valid ntfy "$d" && return 0
       fleetconf_dest_ok webhook "$d" >/dev/null && return 0
-      echo "FLEET_ALERT_DEST must be empty, an ntfy topic, or an https URL on a host in host.conf ALERT_WEBHOOK_HOSTS, even with no notifier"; return 1 ;;
+      echo "FLEET_ALERT_DEST must be empty, an ntfy topic, or an https URL on a host in host.conf ALERT_WEBHOOK_HOSTS, even with no notifier — to turn the alert off, unset FLEET_ALERT_NOTIFIER FLEET_ALERT_DEST together"; return 1 ;;
     ntfy) alert_dest_valid ntfy "$d" || { echo "FLEET_ALERT_DEST must be an ntfy topic (letters, digits, _ and -, not starting with -, at most 64) for the ntfy notifier"; return 1; } ;;
     webhook)
       alert_dest_valid webhook "$d" || { echo "FLEET_ALERT_DEST must be an https URL for the webhook notifier"; return 1; }
@@ -196,7 +196,7 @@ fleetconf_redact() {
     *_ALERT_DEST:?*) printf '%s***\n' "${2:0:3}"; return ;;
   esac
   case "$2" in
-    *://*) printf '%s\n' "$2" | sed -E 's#([A-Za-z][A-Za-z0-9+.-]*://)([^/@[:space:]]*@)?([^/?#[:space:]]+)[^[:space:]]*#\1\3/…#g' ;;
+    *://*) alert_redact_urls "$2" ;;
     *) printf '%s\n' "$2" ;;
   esac
 }
@@ -368,20 +368,34 @@ fleetconf_actor() { # who, for every journal: the floor's login when the floor a
 # NUL-separated, seven fields a record. An operator's own keys (assigned in
 # fleet.conf, unknown to crew) are group `custom`, their values withheld.
 fleetconf_rows() {
-  local conf="$1" roster="$2" k i box tok dflt src op blk n d why
-  local -a keys vals defs fo fovals
+  local conf="$1" roster="$2" k i box tok dflt src op blk n d why nk
+  local -a keys vals defs fo every
   op="$(mktemp)"; blk="$(mktemp)"
   fleetconf_split "$conf" "$op" "$blk"
   fleetconf_block_read "$blk" >/dev/null || { FC_BLOCK=(); FC_BLOCK_ORDER=(); }
   mapfile -t keys < <(fleetconf_keys)
-  mapfile -d '' -t defs < <(FC_FILES="$FLEETCONF_DEFAULTS" fleetconf_sourced "${keys[@]}")
-  mapfile -d '' -t vals < <(FC_FILES="$FLEETCONF_DEFAULTS:$conf" fleetconf_sourced "${keys[@]}")
+  # The file-only keys: every key the defaults or this fleet.conf assign that
+  # the schema does not name — shown, never written here.
+  mapfile -t fo < <(sed -nE 's/^[[:space:]]*((export|readonly)[[:space:]]+)?([A-Z][A-Z0-9_]*)=.*/\3/p' \
+                      "$FLEETCONF_DEFAULTS" "$op" 2>/dev/null | awk '!seen[$0]++' \
+                    | while IFS= read -r k; do fleetconf_known "$k" || printf '%s\n' "$k"; done)
+  every=("${keys[@]}" ${fo[@]+"${fo[@]}"}); nk="${#keys[@]}"
+  # Every key in one clean shell, and every value must come back: a file
+  # that exits, or redefines what the reader runs, is said and listed not
+  # at all (never as a page of empty values).
+  mapfile -d '' -t defs < <(FC_FILES="$FLEETCONF_DEFAULTS" fleetconf_sourced "${every[@]}")
+  mapfile -d '' -t vals < <(FC_FILES="$FLEETCONF_DEFAULTS:$conf" fleetconf_sourced "${every[@]}")
+  if [ "${#vals[@]}" -ne "${#every[@]}" ] || [ "${#defs[@]}" -ne "${#every[@]}" ]; then
+    rm -f "$op" "$blk"
+    echo "crew: config: $conf read back ${#vals[@]} of ${#every[@]} settings — does it exit, or redefine a shell builtin? Fix it by hand" >&2
+    return 1
+  fi
   n=""; d=""
-  for i in "${!keys[@]}"; do
+  for ((i = 0; i < nk; i++)); do
     [ "${keys[$i]}" != FLEET_ALERT_NOTIFIER ] || n="${vals[$i]}"
     [ "${keys[$i]}" != FLEET_ALERT_DEST ] || d="${vals[$i]}"
   done
-  for i in "${!keys[@]}"; do
+  for ((i = 0; i < nk; i++)); do
     k="${keys[$i]}"
     if [ -n "${FC_BLOCK[$k]+x}" ]; then src=console
     elif fleetconf_assigns "$op" "$k"; then src=fleet
@@ -399,19 +413,11 @@ fleetconf_rows() {
       "$([ -n "$tok" ] && echo fleet || echo default)" "$dflt" \
       "$(fleetconf_sleep_valid "${tok:-$dflt}" && echo 1 || echo 0)" 1
   done < <(fleetconf_members "$roster")
-  # The file-only keys: every key the defaults or this fleet.conf assign that
-  # the schema does not name — shown, never written here.
-  mapfile -t fo < <(sed -nE 's/^[[:space:]]*((export|readonly)[[:space:]]+)?([A-Z][A-Z0-9_]*)=.*/\3/p' \
-                      "$FLEETCONF_DEFAULTS" "$op" 2>/dev/null | awk '!seen[$0]++' \
-                    | while IFS= read -r k; do fleetconf_known "$k" || printf '%s\n' "$k"; done)
   rm -f "$op" "$blk"
-  [ "${#fo[@]}" -gt 0 ] || return 0
-  mapfile -d '' -t defs < <(FC_FILES="$FLEETCONF_DEFAULTS" fleetconf_sourced "${fo[@]}")
-  mapfile -d '' -t fovals < <(FC_FILES="$FLEETCONF_DEFAULTS:$conf" fleetconf_sourced "${fo[@]}")
-  for i in "${!fo[@]}"; do
-    k="${fo[$i]}"
+  for ((i = nk; i < ${#every[@]}; i++)); do
+    k="${every[$i]}"
     if fleetconf_file_only "$k"; then
-      printf '%s\0%s\0%s\0%s\0%s\0%s\0%s\0' "$k" file-only "$(fleetconf_redact "$k" "${fovals[$i]}")" \
+      printf '%s\0%s\0%s\0%s\0%s\0%s\0%s\0' "$k" file-only "$(fleetconf_redact "$k" "${vals[$i]}")" \
         "$(grep -Eq "^[[:space:]]*((export|readonly)[[:space:]]+)?$k=" "$conf" && echo fleet || echo default)" \
         "$(fleetconf_redact "$k" "${defs[$i]}")" 1 0
     else
@@ -436,6 +442,8 @@ fleetconf_show() {
   local fleet="$1" dir="$2" want="$3" json="$4" k v s ok w g i found=0
   local -a f
   mapfile -d '' -t f < <(fleetconf_rows "$dir/fleet.conf" "$(fleetconf_roster "$dir")")
+  # A listing cut short is an error, never a page of empty values (rc 3).
+  fleetconf_rows_ok f "$(fleetconf_roster "$dir")" || return 3
   if [ "$json" -eq 1 ]; then
     local -a shown=()
     for ((i = 0; i < ${#f[@]}; i += 7)); do
@@ -732,22 +740,29 @@ fleetconf_alert_argv() {
 
 # fleetconf_alert FLEET DIR [--json] — where FLEET's alerts go now: its own,
 # else the host's (the sentinel's and the floor's one rule). --json carries
-# the command itself, for the floor; the text shows it redacted.
+# the command itself, for the floor, and `channel`, the raw
+# FLEET_FLOOR_ALERT_CHANNEL string when that is what is used, which the floor
+# splits with shlex as it always has (a quoted argument stays one word); the
+# text shows it redacted.
 fleetconf_alert() {
-  local fleet="$1" dir="$2" json="${3:-0}" from=fleet note
-  local -a acmd=()
+  local fleet="$1" dir="$2" json="${3:-0}" from=fleet note ch=""
+  local -a acmd=() raw=()
   note="$( { fleetconf_alert_argv "$dir" >/dev/null; } 2>&1 || true)"
   mapfile -d '' -t acmd < <(fleetconf_alert_argv "$dir" 2>/dev/null)
   if [ "${#acmd[@]}" -eq 0 ]; then
     from=host
     mapfile -d '' -t acmd < <(fleetconf_alert_argv "" 2>/dev/null)
     [ "${#acmd[@]}" -gt 0 ] || from=none
+  else
+    mapfile -d '' -t raw < <(FC_FILES="$dir/fleet.conf" fleetconf_sourced FLEET_FLOOR_ALERT_CHANNEL)
+    ch="${raw[0]:-}"
   fi
   if [ "$json" -eq 1 ]; then
     # The argv through stdin, NUL-split: a word like `-a` is never jq's option.
     { [ "${#acmd[@]}" -eq 0 ] || printf '%s\0' "${acmd[@]}"; } |
-      jq -Rs --arg fleet "$fleet" --arg from "$from" --arg note "$note" \
-        '{fleet: $fleet, from: $from, note: $note, argv: (split("\u0000") | .[:-1])}' 
+      jq -Rs --arg fleet "$fleet" --arg from "$from" --arg note "$note" --arg ch "$ch" \
+        '{fleet: $fleet, from: $from, note: $note, argv: (split("\u0000") | .[:-1]),
+          channel: (if $ch == "" then null else $ch end)}' 
     return 0
   fi
   [ -z "$note" ] || echo "$note"

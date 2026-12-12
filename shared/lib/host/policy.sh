@@ -62,6 +62,12 @@
 #                                     a host taken off the list gets nothing);
 #                                     shown and logged redacted
 
+# The keys the floor may not set (#1015): the alert allow-list and the host's
+# own alert destination are the host admin's, on the host — `crew policy set`
+# refuses them when the floor runs it (CREW_POLICY_ORIGIN=floor).
+POLICY_HOST_ONLY="ALERT_WEBHOOK_HOSTS HOST_ALERT_NOTIFIER HOST_ALERT_DEST"
+# Only policy_set names the host list it is writing; never the environment.
+unset POLICY_PENDING_HOSTS
 POLICY_KEYS="HOST_MEMORY_RESERVE HOST_MEMORY_RESERVE_PCT HOST_CPU_RATIO_PCT HOST_DISK_RESERVE HOST_MAX_RUNNING HOST_SHARES HOST_AGING_TICKS HOST_MIN_STAY_TICKS HOST_LIMITED_RETRY_S PLANNER_AUTONOMY PLANNER_PLAN_HOUR TRUSTED_MINTERS MECHANIC_AUTONOMY FLEET_DAILY_TOKENS DISK_WARN_PCT DISK_CRITICAL_PCT DISK_TRIM_HOURS DEEP_SLEEP_AFTER DEEP_SLEEP_WARN_AFTER DEEP_SLEEP_PER_PASS DEEP_SLEEP_WAKES_PER_PASS DEEP_SLEEP_RETRY_AFTER ALERT_WEBHOOK_HOSTS HOST_ALERT_NOTIFIER HOST_ALERT_DEST"
 
 policy_file() {
@@ -147,13 +153,13 @@ policy_webhook_listed() {
 
 # policy_redact KEY VALUE — VALUE as it may be shown or logged: the host's
 # alert destination is a secret (an ntfy topic is read by whoever knows it, a
-# webhook's path is its token), so a topic shows its first three characters
-# and a URL its scheme and host.
+# webhook's path is its token), so a topic shows its first three characters;
+# every URL, in any key, its scheme and host alone (alert_redact_urls, the
+# one crew config uses: no user, port, path, query or fragment).
 policy_redact() {
   case "$1:$2" in
     HOST_ALERT_DEST:) printf '\n' ;;
-    HOST_ALERT_DEST:https://*) printf 'https://%s/…\n' "$(alert_dest_host "$2")" ;;
-    HOST_ALERT_DEST:*://*) printf '%s…\n' "${2%%://*}://" ;;
+    *://*) alert_redact_urls "$2" ;;
     HOST_ALERT_DEST:*) printf '%s***\n' "${2:0:3}" ;;
     *) printf '%s\n' "$2" ;;
   esac
@@ -211,6 +217,9 @@ policy_set() {
     case "$pair" in *=*) ;; *) echo "policy: '$pair' is not KEY=VALUE" >&2; return 2 ;; esac
     k="${pair%%=*}"; v="${pair#*=}"
     policy_known "$k" || { echo "policy: unknown key '$k' (known: $POLICY_KEYS)" >&2; return 2; }
+    if [ "${CREW_POLICY_ORIGIN:-}" = floor ] && [[ " $POLICY_HOST_ONLY " == *" $k "* ]]; then
+      echo "policy: $k is set on the host only (crew policy set $k=… there), never from the floor" >&2; return 2
+    fi
     policy_valid "$k" "$v" || { echo "policy: '$(policy_redact "$k" "$v")' is not a value $k takes ($(policy_hint "$k"))" >&2; return 2; }
   done
   f="$(policy_file)"

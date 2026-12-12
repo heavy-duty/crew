@@ -18,10 +18,16 @@ from floor.roster import CONFIG_DIR, CREW_ROOT
 CLI = os.environ.get("CREW_FLOOR_CREW_CLI") or os.path.join(CREW_ROOT, "cli", "crew")
 TIMEOUT_S = 60
 KEY_RE = re.compile(r"^[A-Z][A-Z_]{2,40}$")
+# The alert allow-list and the host's own alert destination are the host
+# admin's (#1015): set on the host with `crew policy set`, never from here.
+# The CLI refuses them too when the floor runs it (CREW_POLICY_ORIGIN).
+HOST_ONLY = frozenset(("ALERT_WEBHOOK_HOSTS", "HOST_ALERT_NOTIFIER", "HOST_ALERT_DEST"))
 
 
 def _env(actor=None):
     env = dict(os.environ)
+    env.pop("POLICY_PENDING_HOSTS", None)
+    env["CREW_POLICY_ORIGIN"] = "floor"
     if CONFIG_DIR:
         env["CREW_CONFIG_DIR"] = CONFIG_DIR
     if actor:
@@ -63,6 +69,9 @@ def set_values(values, actor):
     for k, v in values.items():
         if not isinstance(k, str) or not KEY_RE.match(k):
             return 400, {"ok": False, "error": "not a policy key: %r" % (k,)}
+        if k in HOST_ONLY:
+            return 403, {"ok": False, "error": "%s is set on the host only (crew policy set %s=…), "
+                                               "never from the floor" % (k, k)}
         v = "" if v is None else str(v)
         if "\n" in v or len(v) > 400:
             return 400, {"ok": False, "error": "%s: not a value" % k}

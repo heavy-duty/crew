@@ -31,6 +31,13 @@ alert_dest_valid() {
   esac
 }
 
+# alert_redact_urls TEXT — TEXT with every URL cut to its scheme and host:
+# its user, port, path, query and fragment (where a token lives) dropped.
+# The one redaction crew config and crew policy show and log.
+alert_redact_urls() {
+  printf '%s\n' "$1" | LC_ALL=C sed -E 's#([A-Za-z][A-Za-z0-9+.-]*://)([^/?#@[:space:]]*@)?([^/?#:@[:space:]]+)[^[:space:]]*#\1\3/…#g'
+}
+
 # alert_dest_host URL — the host part of a webhook URL.
 alert_dest_host() { local h="${1#https://}"; h="${h%%/*}"; printf '%s\n' "${h%%:*}"; }
 

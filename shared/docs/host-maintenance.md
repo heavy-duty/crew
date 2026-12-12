@@ -859,8 +859,8 @@ command.
 | `DISK_WARN_PCT` | `75` | the storage pool's warn mark: the disk guard prunes snapshots (#993) |
 | `DISK_CRITICAL_PCT` | `90` | its critical mark: nothing admitted, no snapshot cut, the operator told (#993) |
 | `DISK_TRIM_HOURS` | `24` | running guests are trimmed this often; `0` is off (#993) |
-| `ALERT_WEBHOOK_HOSTS` | none | the hosts a webhook alert may post to (#1015) |
-| `HOST_ALERT_NOTIFIER` / `HOST_ALERT_DEST` | `off` / none | the host's own alert: findings no fleet owns, and a fleet's with no alert of its own (#1015); a webhook destination must be on `ALERT_WEBHOOK_HOSTS` (read as none once it is not), shown and logged redacted |
+| `ALERT_WEBHOOK_HOSTS` | none | the hosts a webhook alert may post to (#1015); set on the host only, never from the floor |
+| `HOST_ALERT_NOTIFIER` / `HOST_ALERT_DEST` | `off` / none | the host's own alert: findings no fleet owns, and a fleet's with no alert of its own (#1015); a webhook destination must be on `ALERT_WEBHOOK_HOSTS` (read as none once it is not), shown and logged redacted; set on the host only, never from the floor |
 
 **Admission.** A candidate starts when, with it awake, the memory limits of
 every awake box — running or frozen, every fleet — fit the budget, CPUs fit the
@@ -956,9 +956,17 @@ nothing more, the refusal is logged, and the alert goes to the host's own. A
 topic is shown and journalled as its first three characters, a URL as its
 scheme and host. A raw `FLEET_FLOOR_ALERT_CHANNEL` in the file still wins.
 `crew config alert <fleet>` says where a fleet's alerts go now; the floor asks
-it at every alert. The sentinel sends a finding to its fleet's alert, else to the host's
+it at every alert, and splits a raw `FLEET_FLOOR_ALERT_CHANNEL` with shell-like
+quoting as it always has (the sentinel splits it on spaces, as before). A URL
+anywhere in `crew config` or `crew policy` output, or in their logs, shows only
+its scheme and host. `ALERT_WEBHOOK_HOSTS` and `HOST_ALERT_*` are set on the
+host with `crew policy set`; the floor's Policy page refuses them. The sentinel sends a finding to its fleet's alert, else to the host's
 (`host.conf` `HOST_ALERT_NOTIFIER` / `HOST_ALERT_DEST`), and a finding no fleet
 owns to the host's alone: one fleet's setting never receives another's.
+
+A `fleet.conf` that does not read back every setting (it exits, or redefines
+a shell builtin) makes `get` and `set` fail and say so, never list empty
+values.
 
 Values are held to one alphabet (letters, digits, space and `._/:@%+=,-`, read
 in the C locale) on top of their type, and strings are written single-quoted,

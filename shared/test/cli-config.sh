@@ -379,6 +379,58 @@ capture policy set HOST_ALERT_NOTIFIER=ntfy HOST_ALERT_DEST=host-secret-topic
 capture policy --json
 t policy-host-topic-redacted '"hos***"' "$(jq -c '.keys[] | select(.key == "HOST_ALERT_DEST") | .value' <<<"$OUT")"
 capture policy set HOST_ALERT_NOTIFIER=off HOST_ALERT_DEST= ALERT_WEBHOOK_HOSTS=hooks.example,ntfy.internal.example
+# Every URL is cut to its scheme and host: no user, query or fragment, on
+# the error path, in the file's invalid value, in --json and in the log.
+LEAK='https://user@hooks.example/x?token=SEKRET#frag'
+capture policy set HOST_ALERT_DEST="$LEAK"
+t policy-error-redacts-user-query-fragment "2 0 1" "$RC $(grep -cE 'SEKRET|user@|frag' <<<"$OUT") $(grep -c 'https://hooks.example/…' <<<"$OUT")"
+printf 'HOST_ALERT_DEST="%s"\n' "$LEAK" >>"$CREW_HOST_STATE_DIR/host.conf"
+capture policy
+t policy-show-invalid-redacts-user-query-fragment "0 1" "$(grep -cE 'SEKRET|user@|frag' <<<"$OUT") $(grep -c 'INVALID in the file (https://hooks.example/…)' <<<"$OUT")"
+capture policy --json
+t policy-json-invalid-redacts-user-query-fragment '0 "https://hooks.example/…"' "$(grep -cE 'SEKRET|user@|frag' <<<"$OUT") $(jq -c '.keys[] | select(.key == "HOST_ALERT_DEST") | .written' <<<"$OUT")"
+capture policy set HOST_ALERT_DEST=
+t policy-log-never-saw-it 0 "$(grep -cE 'SEKRET|user@|frag' "$CREW_HOST_STATE_DIR/host-maintenance.log")"
+# The host-only keys, refused when the floor runs the CLI; the host list is
+# never taken from the environment.
+for kv in ALERT_WEBHOOK_HOSTS=evil.example HOST_ALERT_NOTIFIER=ntfy HOST_ALERT_DEST=topic-x; do
+  OUT="$(CREW_POLICY_ORIGIN=floor crew policy set "$kv" 2>&1)"; RC=$?
+  t "policy-host-only-from-the-floor[${kv%%=*}]" "2 1" "$RC $(grep -c 'set on the host only' <<<"$OUT")"
+done
+OUT="$(CREW_POLICY_ORIGIN=floor crew policy set PLANNER_PLAN_HOUR=07 2>&1)"; RC=$?
+t policy-other-keys-from-the-floor 0 "$RC"
+printf 'HOST_ALERT_DEST="https://evil.example/x"\n' >>"$CREW_HOST_STATE_DIR/host.conf"
+OUT="$(POLICY_PENDING_HOSTS=evil.example crew policy --json 2>&1)"
+t policy-pending-hosts-from-the-env-ignored '"" "invalid"' "$(jq -c '.keys[] | select(.key == "HOST_ALERT_DEST") | .value' <<<"$OUT") $(jq -c '.keys[] | select(.key == "HOST_ALERT_DEST") | .source' <<<"$OUT")"
+OUT="$(POLICY_PENDING_HOSTS=evil.example crew policy set HOST_ALERT_DEST=https://evil.example/y 2>&1)"; RC=$?
+t policy-pending-hosts-from-the-env-never-lets-a-set-through 2 "$RC"
+capture policy set HOST_ALERT_DEST=
+
+# --- a fleet.conf that exits, or shadows printf, is said: never empty keys ---------------------
+for bad in 'exit 0' 'printf() { :; }'; do
+  cp "$CONF" "$TMP/short.orig"
+  { sed "/^$MARK\$/,\$d" "$CONF"; printf '%s\n' "$bad"; sed -n "/^$MARK\$/,\$p" "$CONF"; } >"$TMP/short.conf" && cat "$TMP/short.conf" >"$CONF"
+  SHORT_SUM="$(sum "$CONF")"
+  capture config get lf --json
+  t "short-read-get-json-fails[$bad]" "1 0 1" "$([ "$RC" -ne 0 ] && echo 1 || echo 0) $(grep -c '"keys"' <<<"$OUT") $(grep -c 'could not read every setting' <<<"$OUT")"
+  capture config get lf
+  t "short-read-get-fails[$bad]" "1 1" "$([ "$RC" -ne 0 ] && echo 1 || echo 0) $(grep -c 'read back 0 of' <<<"$OUT")"
+  capture config set lf TICK_BLIND_TICKS=3
+  t "short-read-set-refused[$bad]" "1 $SHORT_SUM" "$([ "$RC" -ne 0 ] && echo 1 || echo 0) $(sum "$CONF")"
+  cat "$TMP/short.orig" >"$CONF"
+done
+
+# --- turning off an alert whose webhook host was delisted ------------------------------------
+capture config set lf FLEET_ALERT_NOTIFIER=webhook FLEET_ALERT_DEST=https://hooks.example/a/b
+t delisted-off-set 0 "$RC"
+capture policy set ALERT_WEBHOOK_HOSTS=ntfy.internal.example
+capture config unset lf FLEET_ALERT_NOTIFIER
+t delisted-off-unset-one-says-how "2 1" "$RC $(grep -c 'unset FLEET_ALERT_NOTIFIER FLEET_ALERT_DEST together' <<<"$OUT")"
+capture config set lf FLEET_ALERT_NOTIFIER=off
+t delisted-off-set-off-says-how "2 1" "$RC $(grep -c 'unset FLEET_ALERT_NOTIFIER FLEET_ALERT_DEST together' <<<"$OUT")"
+capture config unset lf FLEET_ALERT_NOTIFIER FLEET_ALERT_DEST
+t delisted-off-unset-both 0 "$RC"
+capture policy set ALERT_WEBHOOK_HOSTS=hooks.example,ntfy.internal.example
 # The wrapper, on its own: one argument, the message on stdin, https only, no
 # redirects; any destination checked again however it reached the file.
 mkdir -p "$TMP/shim"

@@ -179,6 +179,12 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET":
             self.send_json(200, host_policy.snapshot())
             return True
+        # The same guard /api/config and the world's writes use: JSON, the
+        # floor's own header, never cross-site (#1015).
+        why = world.csrf_refusal(self)
+        if why:
+            self.send_json(403, {"ok": False, "error": why})
+            return True
         body = self.read_json_body()
         if body is None:
             return True
