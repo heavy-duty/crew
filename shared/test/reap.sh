@@ -31,20 +31,20 @@ test_reap_pids() {
 # leaks says so, and the line names the leaker.
 test_reap() {
   local token="$1" round pid sig
-  local -a pids=()
-  local -A seen=()
+  local -a _reap_pids=()
+  local -A _reap_seen=()
   for round in 1 2 3 4 5 6; do
-    mapfile -t pids < <(test_reap_pids "$token")
-    [ "${#pids[@]}" -gt 0 ] || return 0
-    for pid in "${pids[@]}"; do
-      [ -z "${seen[$pid]+x}" ] || continue
-      seen[$pid]=1
+    mapfile -t _reap_pids < <(test_reap_pids "$token")
+    [ "${#_reap_pids[@]}" -gt 0 ] || return 0
+    for pid in "${_reap_pids[@]}"; do
+      [ -z "${_reap_seen[$pid]+x}" ] || continue
+      _reap_seen[$pid]=1
       printf 'reap: pid %s outlived its suite: %s\n' "$pid" \
         "$(tr '\0\n' '  ' <"/proc/$pid/cmdline" 2>/dev/null | cut -c1-160)" >&2
     done
     sig=TERM
     [ "$round" -le 2 ] || sig=KILL
-    kill -s "$sig" "${pids[@]}" 2>/dev/null || true
+    kill -s "$sig" "${_reap_pids[@]}" 2>/dev/null || true
     sleep 0.2
   done
   return 0
@@ -69,20 +69,20 @@ test_reap_supervise() {
   [ -r /proc/self/environ ] || return 0
 
   local token child rc opts
-  local -a launch=()
+  local -a _reap_launch=()
   token="crew-test-$$-$RANDOM$RANDOM"
   # bash starts a background job with INT and QUIT ignored, and a signal
   # ignored at entry can be neither trapped nor delivered: the suite and all
   # it starts would shrug off ^C. env puts them back (coreutils 8.31+).
   if env --default-signal=INT,QUIT true 2>/dev/null; then
-    launch=(env "--default-signal=INT,QUIT")
+    _reap_launch=(env "--default-signal=INT,QUIT")
   fi
   # The shell flags the suite was started with (`bash -x suite.sh`) carry
   # into the re-run; pipefail and the like the suite sets again itself.
   opts="${-//[^aefuvx]/}"
   # `<&0`: a background job's stdin is otherwise /dev/null.
   CREW_TEST_REAP_TOKEN="$token" CREW_TEST_REAP_CHILD="$$" \
-    "${launch[@]}" "$BASH" ${opts:+"-$opts"} "$0" "$@" <&0 &
+    "${_reap_launch[@]}" "$BASH" ${opts:+"-$opts"} "$0" "$@" <&0 &
   child=$!
   # A signal to the supervisor (timeout, ^C) goes on to the suite, the reap
   # still follows, and then the supervisor dies of that same signal, so a
