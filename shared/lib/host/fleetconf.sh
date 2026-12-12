@@ -219,18 +219,22 @@ fleetconf_withheld() {
 # fleetconf_sourced KEY... — NUL-separated, each KEY's value after sourcing
 # FC_FILES (colon-separated) in order, in a clean shell: what the box reads.
 # The fleet's lock fd (FLEETCONF_LOCK_FD, when one is held) is closed for it:
-# a job the file starts in the background must not hold the lock after.
+# a job the file starts in the background must not hold the lock after. It
+# has CREW_CONFIG_SOURCE_TIMEOUT_S (10) to answer: timeout(1) runs it in its
+# own process group and kills the group, and a file that hangs reads back
+# short — broken, said by every caller, never waited on.
 fleetconf_sourced() {
-  local lfd="${FLEETCONF_LOCK_FD:-}"
+  local lfd="${FLEETCONF_LOCK_FD:-}" to="${CREW_CONFIG_SOURCE_TIMEOUT_S:-10}"
+  [[ "$to" =~ ^[1-9][0-9]{0,3}$ ]] || to=10
   # shellcheck disable=SC2016  # expanded by the clean shell, not this one
   local script='
     IFS=: read -r -a fs <<<"$FC_FILES"
     for f in "${fs[@]}"; do [ ! -f "$f" ] || source "$f" >/dev/null 2>&1 </dev/null; done
     for k in "$@"; do printf "%s\0" "${!k-}"; done'
   if [[ "$lfd" =~ ^[0-9]+$ ]]; then
-    env -i PATH="$PATH" HOME="${HOME:-/}" FC_FILES="$FC_FILES" bash -c "$script" fleetconf "$@" {lfd}>&-
+    timeout -k 2 "$to" env -i PATH="$PATH" HOME="${HOME:-/}" FC_FILES="$FC_FILES" bash -c "$script" fleetconf "$@" {lfd}>&-
   else
-    env -i PATH="$PATH" HOME="${HOME:-/}" FC_FILES="$FC_FILES" bash -c "$script" fleetconf "$@"
+    timeout -k 2 "$to" env -i PATH="$PATH" HOME="${HOME:-/}" FC_FILES="$FC_FILES" bash -c "$script" fleetconf "$@"
   fi
 }
 
@@ -743,7 +747,7 @@ fleetconf_alert_argv() {
   if [ -n "$1" ]; then
     mapfile -d '' -t v < <(FC_FILES="$1/fleet.conf" fleetconf_sourced FLEET_FLOOR_ALERT_CHANNEL FLEET_ALERT_NOTIFIER FLEET_ALERT_DEST)
     if [ "${#v[@]}" -ne 3 ]; then
-      echo "alert: the fleet at $1 has a broken fleet.conf (it does not read back: it exits, or redefines a shell builtin) — its alerts go to the host's" >&2
+      echo "alert: the fleet at $1 has a broken fleet.conf (it does not read back: it exits, hangs, or redefines a shell builtin) — its alerts go to the host's" >&2
       return 1
     fi
     ch="${v[0]}"; n="${v[1]}"; d="${v[2]}"
@@ -775,8 +779,12 @@ fleetconf_alert_argv() {
 fleetconf_alert() {
   local fleet="$1" dir="$2" json="${3:-0}" from=fleet note ch=""
   local -a acmd=() raw=()
-  note="$( { fleetconf_alert_argv "$dir" >/dev/null; } 2>&1 || true)"
-  mapfile -d '' -t acmd < <(fleetconf_alert_argv "$dir" 2>/dev/null)
+  if [ "${FLEETCONF_ALERT_HOST_ONLY:-0}" -eq 1 ]; then
+    note="the fleet's own alert was not read (host only)"
+  else
+    note="$( { fleetconf_alert_argv "$dir" >/dev/null; } 2>&1 || true)"
+    mapfile -d '' -t acmd < <(fleetconf_alert_argv "$dir" 2>/dev/null)
+  fi
   if [ "${#acmd[@]}" -eq 0 ]; then
     from=host
     mapfile -d '' -t acmd < <(fleetconf_alert_argv "" 2>/dev/null)
@@ -799,7 +807,7 @@ fleetconf_alert() {
     *) if [ "${acmd[1]:-}" = "$CREW_ROOT/shared/lib/host/alert-notify.sh" ]; then
          echo "fleet $fleet: alerts go to ${acmd[2]} $(fleetconf_redact FLEET_ALERT_DEST "${acmd[3]}") (the $from's)"
        else
-         echo "fleet $fleet: alerts go to the raw FLEET_FLOOR_ALERT_CHANNEL command ${acmd[0]} … (the $from's)"
+         echo "fleet $fleet: alerts go to the raw FLEET_FLOOR_ALERT_CHANNEL $(fleetconf_withheld FLEET_FLOOR_ALERT_CHANNEL "${acmd[0]}") (the $from's)"
        fi ;;
   esac
 }

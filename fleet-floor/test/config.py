@@ -205,19 +205,40 @@ try:
     del os.environ["CREW_FLEET"]
     pidf = os.path.join(TMP, "hang.pid")
     with open(CONF, "w") as f:
-        f.write("sleep 60 & echo $! >%s; wait\n" % pidf + body_text)
+        f.write("sleep 60 & echo $! >>%s; wait\n" % pidf + body_text)
+    host_conf_path = os.path.join(os.environ["CREW_HOST_STATE_DIR"], "host.conf")
+    os.makedirs(os.path.dirname(host_conf_path), exist_ok=True)
+    had_host_conf = open(host_conf_path).read() if os.path.exists(host_conf_path) else None
+    with open(host_conf_path, "a") as f:
+        f.write('HOST_ALERT_NOTIFIER="ntfy"\nHOST_ALERT_DEST="host-topic"\n')
     alerts.RESOLVE_TIMEOUT_S = 2
     t0 = time.monotonic()
     argv, err = alerts.alert_argv(HOME)
-    t("alert-a-hanging-resolve-times-out", (True, [], True), (time.monotonic() - t0 < 15, argv, "timed out" in err))
+    t("alert-a-hanging-resolve-goes-to-the-hosts", (True, ["ntfy", "host-topic"], True, True),
+      (time.monotonic() - t0 < 15, argv[-2:], "timed out" in err, "the host's alert gets it" in err))
     alerts.RESOLVE_TIMEOUT_S = 30
+    # The CLI's own deadline on the source: broken, said, the host's.
+    os.environ["CREW_CONFIG_SOURCE_TIMEOUT_S"] = "2"
+    t0 = time.monotonic()
+    argv, err = alerts.alert_argv(HOME)
+    del os.environ["CREW_CONFIG_SOURCE_TIMEOUT_S"]
+    t("alert-a-hanging-conf-is-broken-and-goes-to-the-hosts", (True, ["ntfy", "host-topic"], True),
+      (time.monotonic() - t0 < 20, argv[-2:], "broken fleet.conf" in err))
+    if had_host_conf is None:
+        os.unlink(host_conf_path)
+    else:
+        with open(host_conf_path, "w") as f:
+            f.write(had_host_conf)
     alive = False
     try:
-        hung = int(open(pidf).read().strip())
+        hungs = [int(x) for x in open(pidf).read().split()]
     except (OSError, ValueError):
-        hung = None
-    if hung:
-        for _ in range(30):
+        hungs = []
+    # The floor's timeout kills the CLI's group; the source's own deadline
+    # (timeout(1), its own group) takes what that started within its 10 s.
+    left_alive = []
+    for hung in hungs:
+        for _ in range(160):
             try:
                 with open("/proc/%d/stat" % hung) as f:
                     alive = f.read().split(") ", 1)[1][:1] != "Z"
@@ -227,8 +248,9 @@ try:
                 break
             time.sleep(0.1)
         if alive:
+            left_alive.append(hung)
             os.kill(hung, 9)
-    t("alert-a-hanging-resolve-leaves-nothing", False, alive)
+    t("alert-a-hanging-resolve-leaves-nothing", ([], True), (left_alive, len(hungs) >= 2))
     with open(CONF, "w") as f:
         f.write(body_text)
     alerts.run = real_run

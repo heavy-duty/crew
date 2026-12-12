@@ -421,6 +421,10 @@ capture policy set HOST_ALERT_DEST=
 # Odd URLs are redacted whole: only a plain host name after the scheme is kept.
 t redact-odd-urls "https://<redacted>|https://<redacted>|https://<redacted>|https://<redacted>|https://<redacted>|https://ok.example/…" \
   "$(lib 'for u in "https://u:p@ss@host/x" "https://h.example\\evil/x" "https://h.ex;x=1/y" "https://h%2Fevil/x" "https://[::1]:80/x" "https://ok.example:8443/p?q=1#f"; do printf "%s|" "$(alert_redact_urls "$u")"; done' | sed 's/|$//')"
+# Only http(s) shows a host; a bad scheme is redacted whole; nothing after
+# the URL is shown.
+t redact-schemes-and-the-rest "ntfy://<redacted>|slack://<redacted>|<redacted>|see <redacted>|a https://ok.example/…|https://<redacted>" \
+  "$(lib 'for u in "ntfy://topic-SEKRIT" "slack://T/SEKRIT" "1x://SEKRIT" "see ://SEKRIT" "a https://ok.example/p then SEKRIT" "https://ok.example SEKRIT"; do printf "%s|" "$(alert_redact_urls "$u")"; done' | sed 's/|$//')"
 # An error never repeats a value (it may be a pasted secret), nor an
 # argument that is not a plain name.
 for args in "set lf FLEET_HUMAN=Bearer-SEKRIT!" "set lf sleep.alpha=SEKRIT" "set lf Bearer SEKRIT" "unset lf FLEET_HUMAN=SEKRIT" "set lf FLEET_ALERT_DEST=https://u:SEKRIT@evil.example/x"; do
@@ -428,6 +432,42 @@ for args in "set lf FLEET_HUMAN=Bearer-SEKRIT!" "set lf sleep.alpha=SEKRIT" "set
   capture config "${av[@]}"
   t "error-repeats-no-value[$args]" "2 0" "$RC $(grep -c 'SEKRIT' <<<"$OUT")"
 done
+# The CLI's own echoes never repeat an argument that is not a plain name.
+for args in "config get lf SEK RIT" "config get SEKRIT;x" "config get lf --SEKRIT!" "config SEKRIT! lf" "policy SEKRIT!" "config get lf SEKRIT!"; do
+  read -r -a av <<<"$args"
+  capture "${av[@]}"
+  t "cli-echo-repeats-no-argument[$args]" "1 0" "$([ "$RC" -ne 0 ] && echo 1 || echo 0) $(grep -c 'SEKRIT' <<<"$OUT")"
+done
+# config alert's text names the raw channel's program at most.
+cp "$CONF" "$TMP/rawtext.orig"
+for ch in "FOO=SEKRIT /usr/bin/curl -H 'Authorization: Bearer SEKRIT' https://x.example/h" "/usr/local/bin/notify-x SEKRIT"; do
+  { sed "/^$MARK\$/,\$d" "$TMP/rawtext.orig"; printf 'FLEET_FLOOR_ALERT_CHANNEL="%s"\n' "$ch"; sed -n "/^$MARK\$/,\$p" "$TMP/rawtext.orig"; } >"$CONF"
+  capture config alert lf
+  t "alert-text-withholds-the-channel[${ch%% *}]" "0 0" "$RC $(grep -c 'SEKRIT' <<<"$OUT")"
+done
+t alert-text-a-path-shows-its-last-part 1 "$(grep -c 'runs notify-x …' <<<"$OUT")"
+cat "$TMP/rawtext.orig" >"$CONF"
+# A fleet.conf that hangs is cut at its deadline, read as broken, and leaves nothing.
+cp "$CONF" "$TMP/hang.orig"
+{ sed "/^$MARK\$/,\$d" "$CONF"; printf 'sleep 60 & echo $! >>%q; wait\n' "$TMP/hang.pids"; sed -n "/^$MARK\$/,\$p" "$CONF"; } >"$TMP/hang.conf" && cat "$TMP/hang.conf" >"$CONF"
+capture policy set HOST_ALERT_NOTIFIER=ntfy HOST_ALERT_DEST=host-topic
+T0=$SECONDS
+OUT="$(CREW_CONFIG_SOURCE_TIMEOUT_S=2 crew config get lf --json 2>&1)"; RC=$?
+t hang-get-fails-in-time "1 1" "$([ "$RC" -ne 0 ] && echo 1 || echo 0) $([ $((SECONDS - T0)) -lt 20 ] && echo 1 || echo 0)"
+OUT="$(CREW_CONFIG_SOURCE_TIMEOUT_S=2 crew config alert lf --json 2>&1)"
+t hang-alert-goes-to-the-hosts '"host" 1' "$(jq -c '.from' <<<"$OUT") $(jq -r '.note' <<<"$OUT" | grep -c 'broken fleet.conf')"
+capture config alert lf --host-only --json
+t alert-host-only-reads-no-fleet-conf '"host" ["ntfy","host-topic"]' "$(jq -c '.from' <<<"$OUT") $(jq -c '.argv[-2:]' <<<"$OUT")"
+capture policy set HOST_ALERT_NOTIFIER=off HOST_ALERT_DEST=
+alive() { [ -d "/proc/$1" ] && [ "$(awk '{print $3}' "/proc/$1/stat" 2>/dev/null)" != Z ]; }
+left=0
+while read -r pid; do
+  for _ in 1 2 3 4 5 6 7 8 9 10; do if ! alive "$pid"; then break; fi; sleep 0.2; done
+  if alive "$pid"; then left=$((left + 1)); kill "$pid" 2>/dev/null; fi
+done <"$TMP/hang.pids"
+t hang-leaves-nothing "0 1" "$left $([ -s "$TMP/hang.pids" ] && echo 1 || echo 0)"
+cat "$TMP/hang.orig" >"$CONF"
+
 # The built pages carry the guard's header on the Policy save (#1015).
 for page in fleet-floor/index.html fleet-floor/phone/index.html; do
   t "built-page-policy-sends-the-header[$page]" 1 "$(grep -c 'fetch(apiURL("/api/policy"),{method:"POST",headers:{"Content-Type":"application/json","X-Crew-Floor":"1"}' "$ROOT/$page")"

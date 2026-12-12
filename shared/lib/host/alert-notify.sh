@@ -31,25 +31,30 @@ alert_dest_valid() {
   esac
 }
 
-# alert_redact_urls TEXT — TEXT with every URL cut to its scheme and host:
-# its user, port, path, query and fragment (where a token lives) dropped.
-# Conservative: unless what follows the scheme is a plain host name
-# ([A-Za-z0-9.-], optionally :port) up to the first / ? or #, the whole URL
-# is `<scheme>://<redacted>` (a user, a second @, a backslash, a `;`, a %-escape,
-# an IPv6 literal…). The one redaction crew config and crew policy show and log.
+# alert_redact_urls TEXT — TEXT as it may be shown or logged once a URL is
+# in it. Conservative: from the first `://` on, nothing of the value is shown
+# but an http(s) URL's plain host name ([A-Za-z0-9.-], optionally :port, up
+# to the first / ? or #) — `https://host/…`. Any other scheme is
+# `scheme://<redacted>`, a host that is not plain (a user, a second @, a
+# backslash, a `;`, a %-escape, an IPv6 literal…) is `scheme://<redacted>`,
+# and a `://` without a scheme is `<redacted>`. The one redaction crew config
+# and crew policy show and log.
 alert_redact_urls() {
-  printf '%s\n' "$1" | LC_ALL=C awk '{
-    out = ""; s = $0
-    while (match(s, /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^ \t]*/)) {
-      pre = substr(s, 1, RSTART - 1); u = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
-      i = index(u, "://"); sch = substr(u, 1, i + 2); a = substr(u, i + 3)
-      sub(/[\/?#].*/, "", a)
-      if (a ~ /^[A-Za-z0-9.-]+(:[0-9]+)?$/ && length(a) <= 260) { h = a; sub(/:.*/, "", h); r = sch h "/…" }
-      else r = sch "<redacted>"
-      out = out pre r
-    }
-    print out s
-  }'
+  local LC_ALL=C v="$1" pre rest sch auth
+  case "$v" in *://*) ;; *) printf '%s\n' "$v"; return ;; esac
+  pre="${v%%://*}"; rest="${v#*://}"
+  sch=""
+  if [[ "$pre" =~ ([A-Za-z0-9+.-]+)$ ]]; then sch="${BASH_REMATCH[1]}"; fi
+  pre="${pre%"$sch"}"
+  if ! [[ "$sch" =~ ^[A-Za-z][A-Za-z0-9+.-]*$ ]]; then printf '%s<redacted>\n' "$pre"; return; fi
+  case "$sch" in
+    http|https|HTTP|HTTPS)
+      auth="${rest%%[/?#]*}"
+      if [[ "$auth" =~ ^[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]] && [ "${#auth}" -le 260 ]; then
+        printf '%s%s://%s/…\n' "$pre" "$sch" "${auth%%:*}"; return
+      fi ;;
+  esac
+  printf '%s%s://<redacted>\n' "$pre" "$sch"
 }
 
 # alert_dest_host URL — the host part of a webhook URL.

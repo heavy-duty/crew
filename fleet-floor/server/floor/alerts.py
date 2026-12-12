@@ -29,6 +29,20 @@ NOTIFY_SH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path
 CLI = os.path.normpath(os.path.join(os.path.dirname(NOTIFY_SH), "..", "..", "..", "cli", "crew"))
 
 
+def _ask(env, host_only=False):
+    """(answer, why): `crew config alert default --json`, or (None, why)."""
+    argv = ["bash", CLI, "config", "alert", "default", "--json"] + (["--host-only"] if host_only else [])
+    rc, out, err = ping.run(argv, RESOLVE_TIMEOUT_S, env=env)
+    if rc != 0:
+        detail = err.strip().splitlines()
+        return None, detail[-1] if detail else "crew config alert exited %d" % rc
+    try:
+        got = json.loads(out)
+    except ValueError:
+        return None, "crew config alert did not answer JSON"
+    return (got, "") if isinstance(got, dict) else (None, "crew config alert did not answer an object")
+
+
 def alert_argv(config_dir):
     """(argv, error): where this fleet's alerts go NOW, asked of the CLI on
     every call (`crew config alert default --json`), so a console change
@@ -44,14 +58,15 @@ def alert_argv(config_dir):
     for k in ("CREW_ACTOR", "CREW_FLEET"):
         env.pop(k, None)
     # Its own process group, killed whole on a timeout (ping.run).
-    rc, out, err = ping.run(["bash", CLI, "config", "alert", "default", "--json"], RESOLVE_TIMEOUT_S, env=env)
-    if rc != 0:
-        detail = err.strip().splitlines()
-        return [], "cannot read the alert of %s%s" % (config_dir, ": %s" % detail[-1] if detail else "")
-    try:
-        got = json.loads(out)
-    except ValueError:
-        return [], "crew config alert did not answer JSON"
+    got, why = _ask(env)
+    if got is None:
+        # The fleet's own could not be read (it timed out, or failed): the
+        # host's own alert gets it, and the log says why.
+        host, why2 = _ask(env, host_only=True)
+        if host is None:
+            return [], "cannot read the alert of %s: %s; nor the host's: %s" % (config_dir, why, why2)
+        argv = [a for a in host.get("argv", []) if isinstance(a, str)]
+        return argv, "cannot read the alert of %s (%s) — the host's alert gets it" % (config_dir, why)
     note = got.get("note", "") or ""
     channel = got.get("channel")
     if isinstance(channel, str) and channel.strip():

@@ -765,7 +765,7 @@ CMDS=(
   "sentinel^[--json] | init [--repo <owner/repo>] [--agent <a>] [--name <n>] [--size s|m|l|xl]^The sentinel: its instruments' open findings, or make the chair that diagnoses them; it never acts^cmd_sentinel"
   "mechanic^[init [--repo <owner/repo>] [--agent <a>] [--name <n>] [--size s|m|l|xl] [--service [--box <b>]] | service [off|retry] | retire]^The mechanic: make the chair that turns a diagnosis into one named remedy, run by the host once approved; or run it as a service in a host box (#994)^cmd_mechanic"
   "policy^[--json] | set <KEY=VALUE>...^The host's policy: the memory budget and reserve, CPU ratio, shares per fleet, the planner's autonomy^cmd_policy"
-  "config^get <fleet> [<KEY>] [--json] | set <fleet> <KEY=VALUE>... [--dry-run] [--json] | unset <fleet> <KEY>... [--dry-run] [--json] | alert <fleet> [--json]^A fleet's settings: each key's effective value and whether it is the default or set here; set or unset the console-writable ones in its fleet.conf, sleep.<member> on its roster line; where its alerts go now^cmd_config"
+  "config^get <fleet> [<KEY>] [--json] | set <fleet> <KEY=VALUE>... [--dry-run] [--json] | unset <fleet> <KEY>... [--dry-run] [--json] | alert <fleet> [--host-only] [--json]^A fleet's settings: each key's effective value and whether it is the default or set here; set or unset the console-writable ones in its fleet.conf, sleep.<member> on its roster line; where its alerts go now^cmd_config"
   "pressure^[--json] [--hours <n>]^How much the host's limits slow the work: waits by cause, time to wake, memory against the budget, each login's headroom^cmd_pressure"
   "flow^[--json] [--refresh]^Work through the fleets' repositories in 7 days: merged PRs, lead time from ready, review rounds, CI wait, cost per merged PR^cmd_flow"
   "down^[--force]^Drain and stop every roster box; --force skips the drain^cmd_down"
@@ -4300,7 +4300,7 @@ cmd_policy() {
         2) exit 2 ;;
         *) die "policy: could not write $(policy_file)" ;;
       esac ;;
-    *) usage_error "unknown argument '$1' (usage: $(synopsis_of policy))" ;;
+    *) usage_error "unknown argument $(fleetconf_named "$1") (usage: $(synopsis_of policy))" ;;
   esac
 }
 
@@ -4321,12 +4321,13 @@ cmd_config() {
     case "$arg" in
       --json) json=1 ;;
       --dry-run) case "$sub" in get|alert) usage_error "config $sub takes no --dry-run" ;; esac; dry=1 ;;
-      --*) usage_error "unknown argument '$arg' (usage: $(synopsis_of config))" ;;
+      --host-only) [ "$sub" = alert ] || usage_error "only config alert takes --host-only"; FLEETCONF_ALERT_HOST_ONLY=1 ;;
+      --*) usage_error "unknown argument $(fleetconf_named "$arg") (usage: $(synopsis_of config))" ;;
       *) rest+=("$arg") ;;
     esac
   done
   dir="$(fleetconf_dir_of "$fleet")" ||
-    die "config: no fleet '$fleet' on this host ($(fleets_dir); 'default' is the one fleet a run is pointed at outside it)"
+    die "config: no fleet $(fleetconf_named "$fleet") on this host ($(fleets_dir); 'default' is the one fleet a run is pointed at outside it)"
   [ -f "$dir/fleet.conf" ] || die "config: fleet $fleet has no fleet.conf in $dir"
   command -v jq >/dev/null 2>&1 || die "jq is required for 'crew config'"
   case "$sub" in
@@ -4338,7 +4339,7 @@ cmd_config() {
       case "$grc" in
         0) ;;
         3) die "config: could not read every setting of $dir/fleet.conf — nothing listed" ;;
-        *) echo "crew: config: no key '$key' in fleet $fleet (writable: $(fleetconf_keys | paste -sd' ' -) and ${FLEETCONF_SLEEP_PREFIX}<member>)" >&2
+        *) echo "crew: config: no key $(fleetconf_named "$key") in fleet $fleet (writable: $(fleetconf_keys | paste -sd' ' -) and ${FLEETCONF_SLEEP_PREFIX}<member>)" >&2
            exit 2 ;;
       esac ;;
     set|unset)
@@ -4348,7 +4349,7 @@ cmd_config() {
     alert)
       [ "${#rest[@]}" -eq 0 ] || usage_error "config alert takes only the fleet (usage: $(synopsis_of config))"
       fleetconf_alert "$fleet" "$dir" "$json" ;;
-    *) usage_error "unknown argument '$sub' (usage: $(synopsis_of config))" ;;
+    *) usage_error "unknown argument $(fleetconf_named "$sub") (usage: $(synopsis_of config))" ;;
   esac
 }
 
