@@ -322,21 +322,22 @@ the operator if they surprise:
   deliberately-requested draft; doctrine says drafts are panel-invisible).
 - **A panel is asked, and a review starts, only once CI has actually run
   at the ready head and passed** (#981): an engine wait, the doctrine's
-  green unchanged. `lib/ready-ci.sh` grades the head commit's check suites,
-  the newest per workflow file, not the rollup (which reads green off a
-  draft run's SKIPPED jobs). Every suite is CI but housekeeping's (by file)
-  and workflows that run on no PR event; a just-queued suite with no jobs
-  holds; a suite's own failure (a broken workflow file) is red. A head with
-  no CI run is read as "no CI" (and logged) only 900 s after the box first
-  saw it ready — the reviewer counts from the review request — and a repo
-  with no PR CI workflow at all is raised for a person (sentinel
-  `no-pr-ci`). A tick that only waits on CI is not counted idle, for at
-  most `READY_CI_HOLD_HOURS` (4) on one PR and head; past that it is raised
-  (`ci-stuck`) and the request stays held. Any red check holds; there is no
-  by-hand request on a red head. The host wakes no reviewer for a draft, and
-  re-wakes a builder or reviewer when its PR's CI grade changes. A builder
-  never pushes to a ready PR: it returns it to draft first
-  (`gh pr ready --undo`).
+  green unchanged, graded with ceremony's semantics (ceremony#659) so the
+  panel request and ceremony's merge gate agree. `lib/ready-ci.sh` grades
+  the head commit's check suites per workflow file, not the rollup (which
+  reads green off a draft run's SKIPPED jobs). Every default-branch workflow
+  with a pull-request trigger (not housekeeping, release, build or deploy)
+  must report since the PR was marked ready; one that did not (a paths
+  filter) or that skipped every job holds, never expiring. Only a
+  repository with no PR CI at all reads as "no CI", 900 s after the box
+  first saw the head ready (the reviewer: or the review request, if later),
+  and is raised for a person (sentinel `no-pr-ci`). A tick that only waits
+  on CI is not counted idle, for at most `READY_CI_HOLD_HOURS` (4) on one PR
+  and head; past that it is raised (`ci-stuck`) and the request stays held.
+  Any red check holds; there is no by-hand request on a red head. The host
+  wakes no reviewer for a draft, and re-wakes a builder or reviewer when its
+  PR's CI grade changes. A builder never pushes to a ready PR: it returns it
+  to draft first (`gh pr ready --undo`).
 - **Ready issues with an assignee don't wake builders** (they're mid-claim
   or a board anomaly; anomalies get a NOTE log line for hygiene).
 - **Gate exit codes are unified**: 0 = present (now or already), 1 = hard

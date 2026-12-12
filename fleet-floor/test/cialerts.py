@@ -70,6 +70,16 @@ t("a stuck hold is raised per PR and head", "CI for acme/site#7 at aaaaaaaaaaaa 
 t("it needs a person", True, stuck.get("needs_human"))
 t("it names the box", "alpha", stuck.get("evidence", {}).get("box"))
 
+# A line its box last refreshed two days ago is stale: a stopped box's file
+# stays in the store, and its alert must not stand forever.
+OLD = NOW - 2 * 86400
+record("alpha", ["no-ci acme/old %d" % OLD, "stuck acme/site#8 %s pending %d %d" % ("b" * 40, OLD - 3600, OLD),
+                 "no-ci acme/new %d" % (OLD + 60)])
+record("beta", None)
+f = found()
+t("stale lines are not raised, a fresh one is", ["no-pr-ci:acme/new"],
+  sorted(k for k in f if k.startswith(("no-pr-ci", "ci-stuck"))))
+
 # The box's file no longer carries them: the findings clear.
 record("alpha", [])
 record("beta", None)

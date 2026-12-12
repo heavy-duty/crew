@@ -684,12 +684,15 @@ _review_check_evidence_list() {
 # `gh pr view` object read here, which the check evidence handed to the
 # session reuses:
 #   green     CI ran at this head and passed
-#   none      no CI ran at this head within the grace, counted from the
-#             review request (ready-ci.sh logs it); never the rollup's word,
-#             which may be a stale green
+#   none      the repository has no PR CI and nothing reported at this head
+#             within the grace, counted from the later of the first sight
+#             and the review request (ready-ci.sh logs it); never the
+#             rollup's word, which may be a stale green
 #   draft     the PR went back to draft since the pulls page was read
-#   awaiting  no CI has run at the head yet
+#   awaiting  …that grace is still running
 #   red|pending  CI at the head failed, or has not finished
+#   missing|notrun  a PR CI workflow has not reported since ready, or ran
+#             and skipped everything: held, never expired
 #   moved     the PR's head is not the head this tick would review
 #   unknown   a lookup failed
 # Everything but green|none holds the request: nothing is dispatched and
@@ -710,7 +713,7 @@ _review_pickup_state() {
   ready_ci_signal "$repo" "$num" "$head" review
   ready_ci_note_hold "$repo" "$num" "$head"
   case "$READY_CI_WORD" in
-    green|red|pending|awaiting|draft|moved) REVIEW_PICKUP_STATE="$READY_CI_WORD" ;;
+    green|red|pending|missing|notrun|awaiting|draft|moved) REVIEW_PICKUP_STATE="$READY_CI_WORD" ;;
     expired) REVIEW_PICKUP_STATE=none ;;
   esac
   return 0

@@ -940,8 +940,11 @@ _request_panel() {
   # THE CI GATE (#981). The rollup reads green before CI has run on a
   # just-readied head (the draft run's SKIPPED jobs beside the guards), while
   # a queued run or a late `needs:` wave has not reported. Request only once
-  # CI has actually run at this ready head and passed (ready-ci.sh), or none
-  # ran within the grace — which ready_ci_signal logs. A hold that only waits
+  # CI has actually run at this ready head and passed (ready-ci.sh), or the
+  # repository has no PR CI and nothing reported within the grace — which
+  # ready_ci_signal logs and raises. A PR CI workflow that never reports
+  # (missing) or skipped everything (notrun) holds, as ceremony's merge gate
+  # does, and is raised for a person past the hold cap. A hold that only waits
   # for CI marks the tick busy, so the host does not stop the box before CI
   # settles, for at most READY_CI_HOLD_HOURS (ready_ci_note_hold).
   ready_ci_signal "$repo" "$num" "$gql_head"

@@ -247,21 +247,30 @@ def detect(fleets, state_dir, policy, now=None, was=None):
     return found
 
 
+# A box refreshes its .ci-alerts lines every tick it still sees them.
+CI_ALERT_STALE_S = 2 * 86400
+
+
 def ci_alerts(conn, now):
     """The CI gate's alerts (#981): (box, finding) for each line of every
     box's `.ci-alerts` (shared/lib/ready-ci.sh). The id is per repository for
     no-pr-ci and per PR and head for ci-stuck, so boxes that saw the same
-    thing raise it once."""
+    thing raise it once. A line its box has not refreshed for two days is
+    stale (the box stopped, or the PR is gone) and is not raised."""
     out = []
+
+    def fresh(seen):
+        return seen.isdigit() and now - int(seen) < CI_ALERT_STALE_S
+
     for box, content in conn.execute(
             "SELECT box, content FROM state_files WHERE name='.ci-alerts' ORDER BY box").fetchall():
         for raw in (content or "").splitlines():
             p = raw.split()
-            if len(p) >= 3 and p[0] == "no-ci":
+            if len(p) >= 3 and p[0] == "no-ci" and fresh(p[2]):
                 out.append((box, {"kind": "no-pr-ci", "subject": p[1],
                                   "what": "%s has no PR CI (ceremony workflows missing?)" % p[1],
-                                  "evidence": {"seen": _iso(int(p[2])) if p[2].isdigit() else p[2]}}))
-            elif len(p) >= 6 and p[0] == "stuck" and p[4].isdigit():
+                                  "evidence": {"seen": _iso(int(p[2]))}}))
+            elif len(p) >= 6 and p[0] == "stuck" and p[4].isdigit() and fresh(p[5]):
                 hours = max(0, int(now - int(p[4])) // 3600)
                 out.append((box, {"kind": "ci-stuck", "subject": "%s@%s" % (p[1], p[2][:12]),
                                   "what": "CI for %s at %s has been %s for %dh" % (p[1], p[2][:12], p[3], hours),

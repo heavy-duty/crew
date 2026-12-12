@@ -21,6 +21,7 @@ drills/*	none
 shared/bin/ready-push-check.sh	ready-push-check,builder
 shared/lib/ready-ci.sh	review,builder,common
 shared/lib/jq/ready-ci.jq	review,builder
+shared/lib/jq/ready-ci-workflows.jq	review,builder
 shared/test/data/981-workflows/*	review
 shared/test/lib.sh	full
 shared/test/run.sh	full

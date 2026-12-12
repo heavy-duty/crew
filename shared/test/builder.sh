@@ -573,6 +573,10 @@ t p981-prompts-no-free-draft-pushes 0 "$(grep -c 'draft pushes are free' "$SHARE
 B981="$(PROMPTS_DIR="$SHARED/prompts" render_prompt build.txt)"
 t p981-no-prompt-redefines-green "0 0" \
   "$(grep -ciE 'not green at once|no check is not green|skipped or neutralled EVERYTHING' <<<"$RR981") $(grep -ciE 'no check is not green' <<<"$B981")"
+# A PR CI workflow that never reports holds, as ceremony's merge gate does,
+# and the prompt says so rather than promising a fifteen-minute wait.
+t p981-a-missing-workflow-holds-in-the-prompt 1 \
+  "$(grep -c "a PR CI workflow that never reports at the ready head (a paths filter that skipped it, say) holds the request, as ceremony's merge gate holds the merge" <<<"$RR981")"
 t p981-the-engine-wait-is-a-wait "1 1" \
   "$(grep -c 'THE ENGINE WAITS LONGER THAN GREEN, and that is its wait, not another meaning of green' <<<"$RR981") $(grep -c 'the engine still waits about fifteen minutes for CI to run at the ready head before it requests' <<<"$B981")"
 # The flip-owed lane's deadlock: a draft whose CI skipped everything behind
@@ -947,6 +951,8 @@ SHARED="$1"; ATT_BEHAVIOR="$2"
 export ATT_CALLS
 LABEL_ATTENTION=attention
 REPOS_FILE="$ATT_BEHAVIOR/repos.txt"
+# A standalone box: no fleet carries anything (duty_attention reads it).
+FLEET_REPOS_FILE="$ATT_BEHAVIOR/fleet-repos.txt"
 DUTY_DIR="$ATT_BEHAVIOR/duty"
 WORK_DIR="$ATT_BEHAVIOR/work"
 TREES_DIR="$ATT_BEHAVIOR/trees"
@@ -6389,6 +6395,10 @@ rc981() { # ready-ci-word check-state -> what _request_panel did
 t p981-request-on-green 'request:rev-a,label' "$(rc981 green green)"
 t p981-no-request-before-ci-runs '' "$(rc981 awaiting green)"
 t p981-no-request-while-ci-runs '' "$(rc981 pending green)"
+# A PR CI workflow that never reported at the ready head, or ran and skipped
+# everything, holds — never expires — as ceremony's merge gate holds it.
+t p981-no-request-while-a-workflow-is-missing '' "$(rc981 missing green)"
+t p981-no-request-on-a-not-run-head '' "$(rc981 notrun green)"
 t p981-no-request-on-red-ci '' "$(rc981 red green)"
 t p981-no-request-on-a-draft '' "$(rc981 draft green)"
 t p981-no-request-on-a-moved-head '' "$(rc981 moved green)"
@@ -6400,8 +6410,8 @@ t p981-rollup-red-still-holds '' "$(rc981 green red)"
 # A hold that waits on CI marks the tick busy; a red or draft hold does not.
 rc981_mark() { rm -f "$READY_CI_STATE_DIR/.tick-held-ci"; rc981 "$1" green >/dev/null
   [ -e "$READY_CI_STATE_DIR/.tick-held-ci" ] && echo busy || echo idle; }
-t p981-waiting-on-ci-is-busy "busy busy idle idle idle" \
-  "$(rc981_mark pending) $(rc981_mark awaiting) $(rc981_mark red) $(rc981_mark draft) $(rc981_mark green)"
+t p981-waiting-on-ci-is-busy "busy busy busy busy idle idle idle" \
+  "$(rc981_mark pending) $(rc981_mark awaiting) $(rc981_mark missing) $(rc981_mark notrun) $(rc981_mark red) $(rc981_mark draft) $(rc981_mark green)"
 # M1: a rollup still running holds before the gate is asked — and is a CI
 # wait too, so the box does not idle-stop while CI visibly runs.
 rm -f "$READY_CI_STATE_DIR/.tick-held-ci" "$READY_CI_STATE_DIR/.ready-ci-seen"
@@ -6438,7 +6448,8 @@ rc981_capped() (
 t p981-past-the-cap-idle-but-still-held '||||idle=2 stuck=1 then request:rev-a,label' "$(rc981_capped)"
 # ...and through the real signal, not the stub: the head's ci workflow still
 # shows only its draft run (every job SKIPPED) beside the guards' SUCCESS — the
-# rollup reads green — and is held; once the ready run passes it is requested.
+# rollup reads green — and is held as missing (ci.yml has not reported since
+# ready); once the ready run passes it is requested.
 # shellcheck disable=SC2317  # the stub is reached only through the library
 rc981_real() ( # ci-run-conclusion -> what _request_panel did
   unset -f ready_ci_signal
@@ -6449,18 +6460,22 @@ rc981_real() ( # ci-run-conclusion -> what _request_panel did
     [ "$1 $2" = "api graphql" ] || return 99
     if [[ "$*" == *'HEAD:.github/workflows'* ]]; then
       jq -cn '{data:{repository:{object:{entries:[
-        {name:"ci.yml",object:{text:"name: ci\non:\n  pull_request:\n"}},
-        {name:"checks.yml",object:{text:"name: checks\non: [push, pull_request]\n"}}]}}}}'
+        {name:"ci.yml",object:{text:"# category: test\nname: ci\non:\n  pull_request:\n    types: [opened, synchronize, reopened, ready_for_review]\n"}},
+        {name:"checks.yml",object:{text:"# category: guard\nname: checks\non: [push, pull_request]\n"}}]}}}}'
       return 0
     fi
-    jq -cn --arg h "$AR_H" --arg run "$RC981_RUN" '{data:{repository:{pullRequest:{isDraft:false,
-      commits:{nodes:[{commit:{oid:$h, status:null, checkSuites:{nodes:([
-        {status:"COMPLETED",createdAt:"2026-12-01T09:01:00Z",workflowRun:{workflow:{name:"ci"}},
+    jq -cn --arg h "$AR_H" --arg run "$RC981_RUN" '
+      def wf($f): {event:"pull_request", file:{path:(".github/workflows/" + $f)}, workflow:{name:($f | rtrimstr(".yml"))}};
+      ([{status:"COMPLETED",conclusion:"SUCCESS",createdAt:"2026-12-01T09:01:00Z",workflowRun:wf("ci.yml"),app:{slug:"github-actions"},
          checkRuns:{totalCount:2,nodes:[{status:"COMPLETED",conclusion:"SKIPPED"},{status:"COMPLETED",conclusion:"SKIPPED"}]}},
-        {status:"COMPLETED",createdAt:"2026-12-01T09:01:00Z",workflowRun:{workflow:{name:"checks"}},
+        {status:"COMPLETED",conclusion:"SUCCESS",createdAt:"2026-12-01T09:01:00Z",workflowRun:wf("checks.yml"),app:{slug:"github-actions"},
          checkRuns:{totalCount:1,nodes:[{status:"COMPLETED",conclusion:"SUCCESS"}]}}]
-        + (if $run == "" then [] else [{status:"COMPLETED",createdAt:"2026-12-01T10:00:05Z",workflowRun:{workflow:{name:"ci"}},
-         checkRuns:{totalCount:1,nodes:[{status:"COMPLETED",conclusion:$run}]}}] end))}}}]}}}}}'
+        + (if $run == "" then [] else [{status:"COMPLETED",conclusion:(if $run == "SUCCESS" then "SUCCESS" else "FAILURE" end),
+         createdAt:"2026-12-01T10:00:05Z",workflowRun:wf("ci.yml"),app:{slug:"github-actions"},
+         checkRuns:{totalCount:1,nodes:[{status:"COMPLETED",conclusion:$run}]}}] end)) as $s
+      | {data:{repository:{pullRequest:{isDraft:false, createdAt:"2026-12-01T08:00:00Z",
+          ready:{nodes:[{createdAt:"2026-12-01T10:00:00Z"}]}, requested:{nodes:[]},
+          commits:{nodes:[{commit:{oid:$h, status:null, checkSuites:{totalCount:($s | length), nodes:$s}}}]}}}}}'
   }
   # The word the gate held on, out of rc_request's subshell.
   eval "$(declare -f ready_ci_signal | sed '1s/^ready_ci_signal/rc981_signal/')"
@@ -6469,7 +6484,7 @@ rc981_real() ( # ci-run-conclusion -> what _request_panel did
 )
 t p981-real-signal-holds-a-just-readied-head '' "$(rc981_real '')"
 # ...and held for the right reason, not a failed read.
-t p981-real-signal-says-why "awaiting red" \
+t p981-real-signal-says-why "missing red" \
   "$(rc981_real '' >/dev/null; RC981_WHY="$(cat "$TMP/rc981-why")"; rc981_real FAILURE >/dev/null; printf '%s %s' "$RC981_WHY" "$(cat "$TMP/rc981-why")")"
 t p981-real-signal-requests-once-ci-passed 'request:rev-a,label' "$(rc981_real SUCCESS)"
 t p981-real-signal-holds-a-failed-ready-run '' "$(rc981_real FAILURE)"

@@ -20,9 +20,9 @@
 # State, in the duty dir (READY_CI_STATE_DIR overrides it, for tests), both
 # carried by the box's record (fleet-floor/server/probe.sh):
 #   .ready-ci-seen  one line per PR: `<repo>#<num> <head> <first-seen> <word>
-#                   <word-since>` — when crew first saw this head READY (a
-#                   draft drops the line: draft time is no grace), and since
-#                   when CI has read the same word there.
+#                   <word-since> <last-seen>` — when crew first saw this head
+#                   READY (a draft drops the line: draft time is no grace),
+#                   and since when CI has read the same word there.
 #   .ci-alerts      what the host's sentinel lists in Needs you:
 #                   `no-ci <repo> <last-seen>` — a repository with no PR CI
 #                   workflow at all (ceremony's workflows missing?), one line
@@ -31,11 +31,14 @@
 #                   a hold past READY_CI_HOLD_HOURS.
 
 READY_CI_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# Seconds a ready head with no CI run waits before it reads as "no CI": a
-# repo with no PR CI, or a head every workflow's paths filter skipped.
+# Seconds a ready head in a repository with no PR CI waits before it reads as
+# "no CI": a third-party check or a status may still report.
 READY_CI_GRACE_SECONDS="${READY_CI_GRACE_SECONDS:-900}"
-# Per repository, for this process (one tick): `<has-pr-ci> <skip-json>`, or
-# `!` when the read failed — a failure is cached too.
+# Seconds of clock skew allowed between a ready moment and the suite it
+# started (ceremony's READY_CI_SKEW_SECONDS).
+READY_CI_SKEW_SECONDS="${READY_CI_SKEW_SECONDS:-60}"
+# Per repository, for this process (one tick): `<has-pr-ci> <workflows-json>`,
+# or `!` when the read failed — a failure is cached too.
 declare -gA _READY_CI_WF=()
 # First-seen lines this tick could not write, kept for the tick.
 declare -gA _READY_CI_MEM=()
@@ -43,81 +46,42 @@ _READY_CI_WRITE_WARNED=""
 # The answers, as globals: the engine's log is stdout, so a function that
 # logs cannot also answer through $(...).
 READY_CI_WORD=""
-READY_CI_SKIP=""
+READY_CI_WFS=""
 READY_CI_HAS_PR_CI=""
 
 _ready_ci_dir() { printf '%s' "${READY_CI_STATE_DIR:-$DUTY_DIR}"; }
 _ready_ci_now() { printf '%s' "${READY_CI_NOW:-$(date +%s)}"; }
 
-# ready_ci_workflow_triggers — one workflow file on stdin; prints the trigger
-# names of its `on:` key, one per line. Only that key is read: a step's
-# `github.event.pull_request.number` names no trigger. Scalar, list, flow and
-# block-map forms; comments ignored.
-ready_ci_workflow_triggers() {
-  awk '
-    { line = $0; sub(/\r$/, "", line)
-      if (line ~ /^[ \t]*#/) line = ""
-      sub(/[ \t]+#.*$/, "", line) }
-    inon {
-      if (line ~ /^[ \t]*$/) next
-      if (line ~ /^[^ \t-]/) inon = 0
-      else {
-        match(line, /^[ \t]*/); ind = RLENGTH
-        if (base < 0) base = ind
-        if (ind == base) { s = line; sub(/^[ \t]*(- *)?/, "", s); sub(/:.*$/, "", s); body = body " " s }
-        next
-      }
-    }
-    !inon && line ~ /^("on"|\047on\047|on|true)[ \t]*:/ {
-      inon = 1; base = -1; s = line; sub(/^[^:]*:/, "", s); body = body " " s; next }
-    END {
-      gsub(/[^A-Za-z0-9_]+/, " ", body); k = split(body, w, " ")
-      for (i = 1; i <= k; i++) if (w[i] != "") print w[i]
-    }'
-}
-
-# ready_ci_workflows REPO — set READY_CI_SKIP to the JSON array of REPO's
-# workflow file paths that are NOT CI, and READY_CI_HAS_PR_CI to true|false.
-# Not CI: housekeeping, known by its `# category: housekeeping` line or its
-# file name, and any workflow whose `on:` runs on neither `pull_request` nor
-# `push` (pull_request_target-only runs the base branch's code). Everything
-# else is CI, a workflow this read does not know included: the list names
-# what to drop, so a miss fails closed. Read from the default branch in one
-# GraphQL call; cached per tick, a failed read included. Nonzero when it
-# cannot be read.
+# ready_ci_workflows REPO — read REPO's default-branch workflow files: set
+# READY_CI_WFS to ready-ci-workflows.jq's array (each file's path, category,
+# whether it is covered CI and whether it runs on ready_for_review) and
+# READY_CI_HAS_PR_CI to true when any file is covered. One GraphQL call,
+# cached per tick, a failed read included. Nonzero when it cannot be read.
 ready_ci_workflows() {
-  local repo="$1" payload file path body skip="[]" has=false
+  local repo="$1" payload wfs
   if [ -n "${_READY_CI_WF[$repo]:-}" ]; then
-    [ "${_READY_CI_WF[$repo]}" != '!' ] || { READY_CI_SKIP='!'; return 1; }
-    READY_CI_HAS_PR_CI="${_READY_CI_WF[$repo]%% *}"; READY_CI_SKIP="${_READY_CI_WF[$repo]#* }"
+    [ "${_READY_CI_WF[$repo]}" != '!' ] || { READY_CI_WFS='!'; return 1; }
+    READY_CI_HAS_PR_CI="${_READY_CI_WF[$repo]%% *}"; READY_CI_WFS="${_READY_CI_WF[$repo]#* }"
     return 0
   fi
-  _READY_CI_WF[$repo]='!'; READY_CI_SKIP='!'
+  _READY_CI_WF[$repo]='!'; READY_CI_WFS='!'
   payload="$(gh api graphql -f owner="${repo%%/*}" -f name="${repo##*/}" -f query='
     query($owner:String!,$name:String!){ repository(owner:$owner,name:$name){
       object(expression:"HEAD:.github/workflows"){ ... on Tree { entries { name object { ... on Blob { text } } } } }
     } }' 2>/dev/null </dev/null)" || return 1
   jq -e '.data.repository' >/dev/null 2>&1 <<<"$payload" || return 1
-  while IFS= read -r file; do
-    [ -n "$file" ] || continue
-    path=".github/workflows/$file"
-    body="$(jq -r --arg f "$file" '.data.repository.object.entries[] | select(.name == $f) | .object.text // ""' <<<"$payload")"
-    if [[ "$file" =~ ^housekeeping\.ya?ml$ ]] || grep -qiE '^#[[:space:]]*category:[[:space:]]*housekeeping[[:space:]]*$' <<<"$body" \
-       || ! grep -qxE 'pull_request|push' <<<"$(ready_ci_workflow_triggers <<<"$body")"; then
-      skip="$(jq -c --arg p "$path" '. + [$p]' <<<"$skip")"
-    else
-      has=true
-    fi
-  done < <(jq -r '.data.repository.object.entries[]? | .name | select(test("\\.ya?ml$"))' <<<"$payload")
-  _READY_CI_WF[$repo]="$has $skip"; READY_CI_HAS_PR_CI="$has"; READY_CI_SKIP="$skip"
+  wfs="$(jq -c -f "$READY_CI_LIB_DIR/jq/ready-ci-workflows.jq" 2>/dev/null <<<"$payload")" || return 1
+  [ -n "$wfs" ] || return 1
+  READY_CI_HAS_PR_CI="$(jq -r 'any(.[]; .covered)' <<<"$wfs")"
+  _READY_CI_WF[$repo]="$READY_CI_HAS_PR_CI $wfs"; READY_CI_WFS="$wfs"
 }
 
 # _ready_ci_put FILE KEY-AWK-FILTER [LINE] — rewrite FILE without the lines
 # the awk filter drops, plus LINE. Nonzero when it cannot be written.
 _ready_ci_put() {
   local f="$1" drop="$2" line="${3:-}"
-  { awk "!($drop)" "$f" 2>/dev/null; [ -z "$line" ] || printf '%s\n' "$line"; } >"$f.tmp" 2>/dev/null \
-    && mv "$f.tmp" "$f" 2>/dev/null
+  { { awk "!($drop)" "$f" 2>/dev/null; [ -z "$line" ] || printf '%s\n' "$line"; } >"$f.tmp" \
+    && mv "$f.tmp" "$f"; } 2>/dev/null
 }
 
 # _ready_ci_track REPO NUM HEAD WORD — record what CI read at a ready head:
@@ -130,16 +94,15 @@ _ready_ci_track() {
   key="$repo#$num"; now="$(_ready_ci_now)"; f="$(_ready_ci_dir)/.ready-ci-seen"
   line="$(awk -v k="$key" '$1 == k { print; exit }' "$f" 2>/dev/null)"
   [ -n "$line" ] || line="${_READY_CI_MEM[$key]:-}"
-  read -r _ h first w since <<<"$line"
+  read -r _ h first w since _ <<<"$line"
   if [ "$h" != "$head" ] || [ -z "$first" ]; then first="$now" w="" since=""; fi
   if [ "$w" != "$word" ]; then
     since="$now"
     _ready_ci_put "$(_ready_ci_dir)/.ci-alerts" "\$1 == \"stuck\" && \$2 == \"$key\"" || :
   fi
   READY_CI_FIRST="$first"; READY_CI_SINCE="$since"
-  line="$key $head $first $word $since"
-  [ "$line" != "$(awk -v k="$key" '$1 == k { print; exit }' "$f" 2>/dev/null)" ] || return 0
-  if _ready_ci_put "$f" "\$1 == \"$key\" || $now - \$3 >= 604800" "$line"; then
+  line="$key $head $first $word $since $now"
+  if _ready_ci_put "$f" "\$1 == \"$key\"" "$line"; then
     unset "_READY_CI_MEM[$key]"
   else
     _READY_CI_MEM[$key]="$line"
@@ -162,72 +125,82 @@ _ready_ci_forget() {
 # _ready_ci_alert_no_ci REPO — one line per repository with no PR CI.
 _ready_ci_alert_no_ci() {
   local now; now="$(_ready_ci_now)"
-  _ready_ci_put "$(_ready_ci_dir)/.ci-alerts" "(\$1 == \"no-ci\" && \$2 == \"$1\") || (\$1 == \"no-ci\" && $now - \$3 >= 604800)" \
-    "no-ci $1 $now" || :
+  _ready_ci_put "$(_ready_ci_dir)/.ci-alerts" "\$1 == \"no-ci\" && \$2 == \"$1\"" "no-ci $1 $now" || :
 }
 
-# ready_ci_signal REPO NUM HEAD [review] — set READY_CI_WORD for HEAD:
-#   green    CI ran at this head and passed
+# _ready_ci_prune — on every signal: an alert lifts itself once nothing
+# refreshes it for a day (its PR merged, closed or moved on; its repository
+# gained PR CI, which also lifts it at once below), and a first-seen line
+# nothing has touched for a week goes.
+_ready_ci_prune() {
+  local now; now="$(_ready_ci_now)"
+  _ready_ci_put "$(_ready_ci_dir)/.ci-alerts" \
+    "(\$1 == \"no-ci\" && $now - \$3 >= 86400) || (\$1 == \"stuck\" && $now - \$6 >= 86400)" || :
+  _ready_ci_put "$(_ready_ci_dir)/.ready-ci-seen" "$now - \$6 >= 604800" || :
+}
+
+# ready_ci_signal REPO NUM HEAD [review] — set READY_CI_WORD for HEAD
+# (ready-ci.jq grades it, with ceremony's semantics):
+#   green    CI ran at this ready head and passed
 #   red      CI at this head failed
-#   pending  CI at this head is queued, running, or awaiting approval
-#   awaiting no CI has run at this head yet, within the grace
-#   expired  none ran within the grace: read as "no CI" (and logged; a repo
-#            with no PR CI workflow at all is also raised for a person)
+#   pending  CI at this head is queued, running, awaiting approval, or a read
+#            of it was incomplete
+#   missing  a PR CI workflow of the default branch reported nothing since
+#            ready (a paths filter, a run not created yet) — never expires
+#   notrun   CI ran and every job was skipped — never expires
+#   awaiting the repository has no PR CI and nothing reported, within the
+#            grace
+#   expired  …and the grace is over: read as "no CI", logged, and the
+#            repository raised for a person
 #   draft    the PR is a draft
 #   moved    the PR's head is no longer HEAD
 #   unknown  a read failed
 # The grace runs from when this box first saw the head ready; for the
-# reviewer (`review`), from the latest review request instead — the panel
-# was asked for once the builder's own wait was over — and in a repository
-# with no PR CI workflow at all, a request ends it: nothing is coming.
+# reviewer (`review`), from the later of that and the latest review request.
 # One GraphQL read per call, plus the per-tick workflow read.
 ready_ci_signal() {
-  local repo="$1" num="$2" head="$3" mode="${4:-}" payload word now anchor requested grace
+  local repo="$1" num="$2" head="$3" mode="${4:-}" payload word now anchor requested
   READY_CI_WORD=unknown
+  _ready_ci_prune
   ready_ci_workflows "$repo" || return 0
-  # Alerts lift themselves: a repository that has PR CI now, and a stuck
-  # line no tick has seen for a day (its PR merged, closed or moved on).
   now="$(_ready_ci_now)"
-  _ready_ci_put "$(_ready_ci_dir)/.ci-alerts" \
-    "(\$1 == \"no-ci\" && \$2 == \"$repo\" && \"$READY_CI_HAS_PR_CI\" == \"true\") || (\$1 == \"stuck\" && $now - \$7 >= 86400)" || :
+  [ "$READY_CI_HAS_PR_CI" != true ] \
+    || _ready_ci_put "$(_ready_ci_dir)/.ci-alerts" "\$1 == \"no-ci\" && \$2 == \"$repo\"" || :
   payload="$(gh api graphql -f query='query($owner:String!,$name:String!,$num:Int!){
     repository(owner:$owner,name:$name){ pullRequest(number:$num){
-      isDraft
-      timelineItems(itemTypes:[REVIEW_REQUESTED_EVENT], last:1){nodes{... on ReviewRequestedEvent{createdAt}}}
+      isDraft createdAt
+      ready: timelineItems(last:20, itemTypes:[READY_FOR_REVIEW_EVENT, REOPENED_EVENT]){
+        nodes{ ... on ReadyForReviewEvent{createdAt} ... on ReopenedEvent{createdAt} }}
+      requested: timelineItems(last:1, itemTypes:[REVIEW_REQUESTED_EVENT]){nodes{... on ReviewRequestedEvent{createdAt}}}
       commits(last:1){nodes{commit{
         oid
-        checkSuites(last:100){nodes{
-          status conclusion createdAt app{slug} workflowRun{file{path} workflow{name}}
+        checkSuites(last:100){totalCount nodes{
+          status conclusion createdAt app{slug} workflowRun{event file{path} workflow{name}}
           checkRuns(first:100, filterBy:{checkType:LATEST}){totalCount nodes{status conclusion}}
         }}
         status{contexts{state}}
       }}}
     } } }' -f owner="${repo%%/*}" -f name="${repo##*/}" -F num="$num" 2>/dev/null </dev/null)" || return 0
-  word="$(jq -r --arg head "$head" --argjson skip "$READY_CI_SKIP" \
+  word="$(jq -r --arg head "$head" --argjson wfs "$READY_CI_WFS" --argjson skew "$READY_CI_SKEW_SECONDS" \
     -f "$READY_CI_LIB_DIR/jq/ready-ci.jq" 2>/dev/null <<<"$payload")" || word=""
   case "$word" in
     draft) READY_CI_WORD=draft; _ready_ci_forget "$repo" "$num"; return 0 ;;
     moved) READY_CI_WORD=moved; return 0 ;;
-    green|red|pending|notrun) _ready_ci_track "$repo" "$num" "$head" "$word" ;;
+    green|red|pending|missing|notrun|none) _ready_ci_track "$repo" "$num" "$head" "$word" ;;
     *) return 0 ;;
   esac
-  [ "$word" = notrun ] || { READY_CI_WORD="$word"; return 0; }
-  anchor="$READY_CI_FIRST"; grace="$READY_CI_GRACE_SECONDS"
+  [ "$word" = none ] || { READY_CI_WORD="$word"; return 0; }
+  anchor="$READY_CI_FIRST"
   if [ "$mode" = review ]; then
-    requested="$(jq -r '[.data.repository.pullRequest.timelineItems.nodes[]?.createdAt // empty] | last // ""
+    requested="$(jq -r '[.data.repository.pullRequest.requested.nodes[]?.createdAt // empty] | last // ""
       | if . == "" then "" else sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601 end' 2>/dev/null <<<"$payload")" || requested=""
-    if [ -n "$requested" ]; then
-      anchor="$requested"
-      [ "$READY_CI_HAS_PR_CI" = true ] || grace=0
-    fi
+    [ -z "$requested" ] || [ "$requested" -le "$anchor" ] || anchor="$requested"
   fi
-  if [ $((now - anchor)) -ge "$grace" ]; then
-    # A skipped CI must be visible, not silent.
-    log "$repo#$num: no CI ran for head ${head:0:12} after ${grace}s; treating it as no CI (#981)"
-    if [ "$READY_CI_HAS_PR_CI" = false ]; then
-      log "$repo: has no PR CI workflow at all (ceremony workflows missing?) — raised for a person (#981)"
-      _ready_ci_alert_no_ci "$repo"
-    fi
+  if [ $((now - anchor)) -ge "$READY_CI_GRACE_SECONDS" ]; then
+    # A head with no CI must be visible, not silent.
+    log "$repo#$num: no CI ran for head ${head:0:12} after ${READY_CI_GRACE_SECONDS}s; treating it as no CI (#981)"
+    log "$repo: has no PR CI workflow at all (ceremony workflows missing?) — raised for a person (#981)"
+    _ready_ci_alert_no_ci "$repo"
     READY_CI_WORD=expired
   else
     READY_CI_WORD=awaiting
@@ -245,15 +218,15 @@ ready_ci_signal() {
 # word changing, re-arms it. duty.sh clears the mark every tick.
 ready_ci_note_hold() {
   local repo="$1" num="$2" head="$3" key now f cap held
-  case "$READY_CI_WORD" in pending|awaiting) ;; *) return 0 ;; esac
+  case "$READY_CI_WORD" in pending|awaiting|missing|notrun) ;; *) return 0 ;; esac
   key="$repo#$num"; now="$(_ready_ci_now)"; f="$(_ready_ci_dir)/.ci-alerts"
   # The clock is this PR's own (READY_CI_SINCE may be another PR's): a
   # repeat of the signal's own record changes nothing.
-  if [ "$READY_CI_WORD" = awaiting ]; then _ready_ci_track "$repo" "$num" "$head" notrun
+  if [ "$READY_CI_WORD" = awaiting ]; then _ready_ci_track "$repo" "$num" "$head" none
   else _ready_ci_track "$repo" "$num" "$head" "$READY_CI_WORD"; fi
   cap=$(( ${READY_CI_HOLD_HOURS:-4} * 3600 )); held=$((now - READY_CI_SINCE))
   if [ "$held" -lt "$cap" ]; then
-    : >"$(_ready_ci_dir)/.tick-held-ci" 2>/dev/null || true
+    { : >"$(_ready_ci_dir)/.tick-held-ci"; } 2>/dev/null || true
     return 0
   fi
   if ! awk -v k="$key" -v h="$head" '$1 == "stuck" && $2 == k && $3 == h { f = 1 } END { exit !f }' "$f" 2>/dev/null; then
