@@ -1351,65 +1351,102 @@ _wt_secret_hits() {
 # WHAT IT READS is everything the push would publish: every commit of every
 # ref pushed that the TARGET does not already hold — not only the tip, so a
 # token committed and then deleted in a later commit is still found — with
-# the same two halves, the same placeholder rules, the commit messages, and
-# an annotated tag's own message.
+# the same two halves and placeholder rules as above, and beside them what a
+# push carries that is not a diff: the ref names, every commit's author and
+# committer and message, every name a commit touches, and each annotated
+# tag's whole object, down a chain of tags. A Git LFS pointer is refused too:
+# git-lfs uploads its content on its own, out of this gate's sight.
 #
-# WHAT IT TRUSTS as already published is only what a remote SAYS it holds,
-# asked over the wire: the push target itself (git hands the hook its URL),
-# and the upstream the engine recorded (`crew.fork-upstream`), asked only at
-# https://github.com/<owner>/<name>, so pointing it at a local repository
-# that holds the secret exempts nothing. Local refs/remotes/* are never
-# trusted: a session can write one onto any commit. When the target cannot be
-# read, the push is refused (fail closed); an unreadable upstream only means
-# more is read.
+# WHAT IT TRUSTS as already published is only what a remote holds, fetched
+# fresh into a private ref namespace for this one run (and deleted after):
+# the push target's own branches and tags (git hands the hook its URL), and
+# the upstream the engine recorded (`crew.fork-upstream`), fetched only from
+# https://github.com/<owner>/<name>, so pointing it at a local repository that
+# holds the secret exempts nothing. Everything reachable from those tips is
+# subtracted, so upstream history a clone never had is never read as the
+# builder's. Local refs/remotes/* are never trusted: a session can write one
+# onto any commit. When what a remote holds cannot be established — a fetch
+# fails, or the commits to read reach a shallow clone's boundary — the push is
+# refused as UNKNOWN, never as a secret.
 #
 # _wt_push_gate_hits PATH URL — stdin is the pre-push hook's own lines
-# (`<local ref> <local sha> <remote ref> <remote sha>`). Prints the hits, path
-# only, as _wt_secret_hits does. rc 0 hits (said) · 1 clean, or nothing pushed.
+# (`<local ref> <local sha> <remote ref> <remote sha>`). Prints one line per
+# hit, never the secret: a secret hit as _wt_secret_hits says it, or
+# `unknown: …` (what the remote holds could not be established) or `lfs: …`.
+# rc 0 hits (said) · 1 clean, or nothing pushed.
+_wt_shown_url() { sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@#\1#' <<<"$1"; }
 _wt_push_gate_hits() {
-  local path="$1" url="$2" lsha rsha up adv sha typ revs hits="" rc=1 tagged f
-  local -a pushed=() excl=()
-  while read -r _ lsha _ rsha; do
+  local path="$1" url="$2" lref lsha rref up sha typ revs hits="" tagged f ns shown shallow obj
+  local -a pushed=() refnames=()
+  local -a g=(git -C "$path" -c core.quotepath=off -c core.attributesFile=/dev/null -c gc.auto=0 -c maintenance.auto=false)
+  shown="$(_wt_shown_url "$url")"
+  while read -r lref lsha rref _; do
     [ -n "${lsha:-}" ] || continue
     [[ "$lsha" =~ ^0+$ ]] && continue # a delete publishes nothing
-    pushed+=("$lsha")
-    [[ "${rsha:-0}" =~ ^0+$ ]] || excl+=("$rsha")
+    pushed+=("$lsha"); refnames+=("$lref" "$rref")
   done
   [ "${#pushed[@]}" -gt 0 ] || return 1
-  if adv="$(GIT_TERMINAL_PROMPT=0 timeout 60 git -C "$path" ls-remote --heads --tags "$url" 2>/dev/null)"; then
-    while read -r sha _; do [ -n "$sha" ] && excl+=("$sha"); done <<<"$adv"
-  else
-    printf 'unscanned: could not read what %s already holds\n' "$url"
-    return 0
+  ns="refs/crew-push-gate/$$-$RANDOM"
+  revs="$(mktemp "${TMPDIR:-/tmp}/wt-push-gate.XXXXXX")" || { echo "unknown: no scratch file"; return 0; }
+  tagged="$(mktemp "${TMPDIR:-/tmp}/wt-push-gate.XXXXXX")" || { rm -f "$revs"; echo "unknown: no scratch file"; return 0; }
+  # What the target holds, and what the upstream holds.
+  if ! GIT_TERMINAL_PROMPT=0 timeout 300 "${g[@]}" fetch -q --no-tags --no-write-fetch-head --no-recurse-submodules \
+      "$url" "+refs/heads/*:$ns/t/heads/*" "+refs/tags/*:$ns/t/tags/*" </dev/null >/dev/null 2>&1; then
+    hits="unknown: could not establish what $shown already holds (its fetch failed)"
   fi
-  up="$(git -C "$path" config --get crew.fork-upstream 2>/dev/null || true)"
-  if [[ "$up" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] \
-    && adv="$(GIT_TERMINAL_PROMPT=0 timeout 60 git -C "$path" ls-remote --heads --tags "https://github.com/$up.git" 2>/dev/null)"; then
-    while read -r sha _; do [ -n "$sha" ] && excl+=("$sha"); done <<<"$adv"
+  up="$("${g[@]}" config --get crew.fork-upstream 2>/dev/null || true)"
+  if [ -z "$hits" ] && [[ "$up" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] \
+    && ! GIT_TERMINAL_PROMPT=0 timeout 300 "${g[@]}" fetch -q --no-tags --no-write-fetch-head --no-recurse-submodules \
+      "https://github.com/$up.git" "+refs/heads/*:$ns/u/heads/*" "+refs/tags/*:$ns/u/tags/*" </dev/null >/dev/null 2>&1; then
+    hits="unknown: could not establish what upstream $up already has (its fetch failed)"
   fi
-  revs="$(mktemp "${TMPDIR:-/tmp}/wt-push-gate.XXXXXX")" || { echo "unscanned: no scratch file"; return 0; }
-  printf '%s\n' "${pushed[@]}" >"$revs"
-  # Only what this repository has can be subtracted; the rest it never had.
-  if [ "${#excl[@]}" -gt 0 ]; then
-    printf '%s\n' "${excl[@]}" | sort -u \
-      | git -C "$path" cat-file --batch-check='%(objectname) %(objecttype)' 2>/dev/null \
-      | awk '$2 != "missing" { print "^" $1 }' >>"$revs"
+  if [ -z "$hits" ]; then
+    printf '%s\n' "${pushed[@]}" >"$revs"
+    "${g[@]}" for-each-ref --format='^%(objectname)' "$ns/" >>"$revs" 2>/dev/null
+    # A shallow clone's boundary hides its parents: what lies below it is unknown.
+    shallow="$("${g[@]}" rev-parse --git-path shallow 2>/dev/null)"
+    if [ -s "$shallow" ] && [ "$("${g[@]}" rev-list --stdin <"$revs" 2>/dev/null | grep -cFxf "$shallow")" -gt 0 ]; then
+      hits="unknown: could not establish what $shown already has below this shallow clone's boundary (git fetch --unshallow, then push again)"
+    fi
   fi
-  hits="$(_wt_secret_hits "$path" "revs:$revs")" && rc=0
-  # An annotated tag's message is published with it.
-  tagged="$(mktemp "${TMPDIR:-/tmp}/wt-push-gate.XXXXXX")" || { rm -f "$revs"; echo "unscanned: no scratch file"; return 0; }
-  for sha in "${pushed[@]}"; do
-    typ="$(git -C "$path" cat-file -t "$sha" 2>/dev/null)" || { hits="${hits:+$hits$'\n'}unscanned: $sha is not here"; rc=0; continue; }
-    [ "$typ" = tag ] || continue
-    git -C "$path" cat-file tag "$sha" 2>/dev/null | sed '1,/^$/d' | sed "s/^/tag message ${sha:0:12}	/" >>"$tagged"
-  done
+  if [ -z "$hits" ]; then
+    hits="$(_wt_secret_hits "$path" "revs:$revs")"
+    # The names a push publishes: its refs, every name a commit touches.
+    printf 'ref name\t%s\n' "${refnames[@]}" >"$tagged"
+    "${g[@]}" log --stdin --no-renames --format= --name-only <"$revs" 2>/dev/null | sed '/^$/d; s/^/file name\t/' >>"$tagged"
+    # Who made every commit.
+    "${g[@]}" log --stdin --format='author or committer %h%x09%an <%ae> %cn <%ce>' <"$revs" 2>/dev/null >>"$tagged"
+    # Every annotated tag's whole object, down the chain.
+    for sha in "${pushed[@]}"; do
+      obj="$sha"
+      while typ="$("${g[@]}" cat-file -t "$obj" 2>/dev/null)" && [ "$typ" = tag ]; do
+        "${g[@]}" cat-file tag "$obj" 2>/dev/null | sed "s/^/tag ${obj:0:12}	/" >>"$tagged"
+        obj="$("${g[@]}" cat-file tag "$obj" 2>/dev/null | sed -n '1s/^object //p')"
+        [ -n "$obj" ] || break
+      done
+      [ -n "$typ" ] || hits="${hits:+$hits$'\n'}unknown: $sha is not in this repository"
+    done
+    while IFS= read -r f; do
+      [ -n "$f" ] && hits="${hits:+$hits$'\n'}token-shaped content in: $f"
+    done < <(_wt_scan_tagged "$tagged")
+    # Git LFS content goes up through git-lfs, which this gate cannot read.
+    while IFS= read -r f; do
+      [ -n "$f" ] && hits="${hits:+$hits$'\n'}lfs: a Git LFS pointer in $f"
+    done < <("${g[@]}" log --stdin --no-renames --format= -p --text --no-textconv --no-color --no-ext-diff <"$revs" 2>/dev/null \
+      | LC_ALL=C awk '/^diff --git /{ h = 1; next }
+             h && /^\+\+\+ /{ f = substr($0, 5); sub(/^b\//, "", f); next }
+             h && /^@@/{ h = 0; next }
+             h { next }
+             /^\+version https:\/\/git-lfs\.github\.com\/spec\// { print f }' | sort -u)
+  fi
+  "${g[@]}" for-each-ref --format='delete %(refname)' "$ns/" 2>/dev/null | "${g[@]}" update-ref --stdin 2>/dev/null
+  rm -f "$revs" "$tagged"
+  [ -n "$hits" ] || return 1
+  # A name can itself be the secret: a hit line that holds one is redacted.
   while IFS= read -r f; do
     [ -n "$f" ] || continue
-    hits="${hits:+$hits$'\n'}token-shaped content in: $f"; rc=0
-  done < <(_wt_scan_tagged "$tagged")
-  rm -f "$revs" "$tagged"
-  [ "$rc" -eq 0 ] || return 1
-  printf '%s\n' "$hits" | sed '/^$/d' | sort -u
+    if _wt_line_secret "$f"; then printf '%s\n' "${f%%:*}: (redacted: a token-shaped name)"; else printf '%s\n' "$f"; fi
+  done <<<"$hits" | sort -u
   return 0
 }
 

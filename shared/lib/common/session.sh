@@ -880,22 +880,46 @@ _session_resume_preamble() {
 # GIT_CONFIG_COUNT/KEY/VALUE, which outranks every config file (a repo's own
 # hooksPath included — push-gate.sh chains to it) and reaches any git binary
 # the session calls. The pre-push hook is the secrets gate. Appended after any
-# GIT_CONFIG_* entries the engine itself was given, never over them. rc 1
-# when the hooks cannot be laid down: the caller refuses the session rather
-# than launch one whose pushes go out unread.
+# GIT_CONFIG_* entries the engine itself was given, never over them.
+#
+# The hooks directory is laid down or VERIFIED first (push-gate.sh --install:
+# read-only, exactly the gate's links). rc 0 sound · 2 it had been changed (a
+# hook installer in an earlier session, or a hand): repaired, and what was
+# found is in _SESSION_GATE_REPORT · 1 it could not be laid down. On anything
+# but 0 the caller refuses the session: it never launches one whose pushes
+# could go out unread, and a change to the gate is a thing to look at.
 # The gate ships beside the engine's lib/ (bin/ in an install, shared/bin/ in
 # a checkout); found from this file, so a session never asks PATH for it.
 # Resolved once: a copy of this file sourced from elsewhere (the suite's
 # mutants) keeps the engine's gate.
 [ -x "${_SESSION_GATE_SCRIPT:-}" ] \
   || _SESSION_GATE_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../bin" 2>/dev/null && pwd -P)/push-gate.sh"
+push_gate_dir() { printf '%s\n' "$DUTY_DIR/.push-gate/hooks"; }
 _session_push_gate_env() {
-  local gate="$_SESSION_GATE_SCRIPT" dir n="${GIT_CONFIG_COUNT:-0}"
+  local dir n="${GIT_CONFIG_COUNT:-0}" rc=0
   _SESSION_GATE_ENV=()
-  dir="$DUTY_DIR/.push-gate/hooks"
-  [ -x "$gate" ] && bash "$gate" --install "$dir" >/dev/null 2>&1 && [ -L "$dir/pre-push" ] || return 1
+  _SESSION_GATE_REPORT=""
+  dir="$(push_gate_dir)"
+  [ -x "$_SESSION_GATE_SCRIPT" ] || { _SESSION_GATE_REPORT="no gate script at $_SESSION_GATE_SCRIPT"; return 1; }
+  _SESSION_GATE_REPORT="$(bash "$_SESSION_GATE_SCRIPT" --install "$dir" 2>&1)" || rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
   [[ "$n" =~ ^[0-9]+$ ]] || n=0
   _SESSION_GATE_ENV=("GIT_CONFIG_COUNT=$((n + 1))" "GIT_CONFIG_KEY_$n=core.hooksPath" "GIT_CONFIG_VALUE_$n=$dir")
+}
+
+# push_gate_tick_check — every duty tick verifies the gate's hooks before any
+# session, and says once, loudly, when they had been changed or are missing.
+push_gate_tick_check() {
+  local rc=0
+  _session_push_gate_env || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    2) warn "push gate: ${_SESSION_GATE_REPORT:-its hooks had been changed} (#1006)"
+       alert "🚨 $(hostname): crew's push gate hooks had been changed — ${_SESSION_GATE_REPORT:-?}" ;;
+    *) warn "push gate: its hooks could not be laid down — ${_SESSION_GATE_REPORT:-?}; no session runs until they are (#1006)"
+       alert "🚨 $(hostname): crew's push gate hooks could not be laid down — no session runs: ${_SESSION_GATE_REPORT:-?}" ;;
+  esac
+  return "$rc"
 }
 
 # run_session KIND KEY DIR TIMEOUT PROMPT — the only way a duty launches the
@@ -917,8 +941,11 @@ run_session() {
   _session_cli_cmd "$kind"
   _session_structured_cmd
   if ! _session_push_gate_env; then
+    warn "session $kind $key not launched: crew's push gate hooks were not sound — ${_SESSION_GATE_REPORT:-?} (#1006)"
+    alert "🚨 $(hostname): $kind session not launched — crew's push gate hooks were not sound: ${_SESSION_GATE_REPORT:-?}"
     log "SESSION SKIP kind=$kind key=$key reason=push-gate"
-    warn "session $kind $key not launched: crew's push gate hooks could not be laid down under $DUTY_DIR/.push-gate (#1006)"
+    RUN_SESSION_RC=75
+    RUN_SESSION_LOG=""
     return 0
   fi
   # D4 — THE RESUME DECISION LIVES HERE, NOT IN THE DUTY LANES. Everything it

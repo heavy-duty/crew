@@ -39,14 +39,16 @@ Detectors, each from an incident the operator had to dig out by hand:
                         3 attempts failed, or no step ran (#985; floor/maintain.py)
     engine-blind        the engine's maintain notes unreadable (or fresh after
                         being moved aside); the engine-down findings stay open
-    push-refused        a session's git push refused by the secrets gate in the
-                        last 24 h (#1006; shared/bin/push-gate.sh): it needs a
-                        human, since it is either an accident or a session
-                        told to publish a secret
+    push-refused        a session's git push refused by the secrets gate
+                        (#1006; shared/bin/push-gate.sh): it needs a human,
+                        since it is either an accident or a session told to
+                        publish a secret. It stays open until an operator
+                        dismisses it; a refusal after that opens it again
 """
 
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -65,7 +67,9 @@ UNREACHABLE_S = 30 * 60
 SPIKE_FACTOR = 3.0
 SPIKE_FLOOR = 1_000_000
 NEAR_LIMIT = 0.9
-PUSH_REFUSED_S = 24 * 3600
+# Only the gate's own line counts: `<ts> PUSH REFUSED check=…` from the start
+# of the body, never a line that merely quotes the words.
+PUSH_REFUSED_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z PUSH REFUSED check=")
 
 
 def _iso(e):
@@ -77,6 +81,15 @@ def _epoch(s):
         return int(datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
     except (TypeError, ValueError):
         return 0
+
+
+def _read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            v = json.load(f)
+        return v if isinstance(v, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def _roster(fleet_dir):
@@ -105,6 +118,12 @@ def detect(fleets, state_dir, policy, now=None, was=None):
 
     stores = {f: os.path.join(d, "store", "fleet.sqlite") for f, d in fleets.items()}
     stores = {f: p for f, p in stores.items() if os.path.exists(p)}
+    # push-refused (#1006): the operator's dismissals (floor/queue.py) and,
+    # per box, the newest refusal a dismissal acknowledged.
+    acks = _read_json(os.path.join(state_dir, "sentinel", "acks.json"))
+    acked_path = os.path.join(state_dir, "sentinel", "push-refused-acked.json")
+    push_acked = _read_json(acked_path)
+    push_acked_changed = False
     awake = set()
     try:
         with open(os.path.join(state_dir, "sched", "last.json"), encoding="utf-8") as f:
@@ -149,14 +168,22 @@ def detect(fleets, state_dir, policy, now=None, was=None):
                              "%s's %s lane has spent its session budget: every run skips it" % (box, lane),
                              {"lines": [l for l in reversed(run) if "SESSION SKIP" in l][-3:]}, fleet)
                     refused = [r for r in conn.execute(
-                        "SELECT ts, line FROM duty_log WHERE box=? AND line LIKE '% PUSH REFUSED %' "
-                        "ORDER BY ts DESC LIMIT 20", (box,)).fetchall()
-                        if now - _epoch(r[0]) <= PUSH_REFUSED_S]
+                        "SELECT ts, line FROM duty_log WHERE box=? AND line LIKE '% PUSH REFUSED check=%' "
+                        "ORDER BY ts DESC LIMIT 50", (box,)).fetchall()
+                        if PUSH_REFUSED_RE.match(r[1]) and r[0] > push_acked.get(box, "")]
+                    fid = "push-refused:" + box
+                    prev = (was or {}).get(fid)
+                    if refused and prev and acks.get(fid) == prev.get("since"):
+                        # Dismissed: what it showed is acknowledged, and it
+                        # clears now; a refusal after that opens it afresh.
+                        push_acked[box] = max(prev.get("evidence", {}).get("newest", ""), push_acked.get(box, ""))
+                        push_acked_changed = True
+                        refused = []
                     if refused:
                         flag("push-refused", box, "warn",
-                             "%s's git push was refused by the secrets gate %d time(s) in the last 24 h"
+                             "%s's git push was refused by the secrets gate %d time(s) since last dismissed"
                              % (box, len(refused)),
-                             {"lines": [r[1] for r in refused[:3]]}, fleet, human=True)
+                             {"lines": [r[1] for r in refused[:3]], "newest": refused[0][0]}, fleet, human=True)
                     if box in awake:
                         t = conn.execute("SELECT MAX(ts) FROM ticks WHERE box=?", (box,)).fetchone()[0]
                         if t and now - _epoch(t) > SILENT_S:
@@ -232,6 +259,11 @@ def detect(fleets, state_dir, policy, now=None, was=None):
                      "account %s has used %.1fM tokens this week; it hit its limit at %.1fM (%s)"
                      % (a["account"], used / 1e6, ll["tokens_7d_before"] / 1e6, ll["at"]),
                      {"tokens_7d": used, "at_last_limit": ll["tokens_7d_before"], "last_limit": ll["at"]})
+    if push_acked_changed:
+        os.makedirs(os.path.dirname(acked_path), exist_ok=True)
+        with open(acked_path + ".tmp", "w", encoding="utf-8") as fh:
+            json.dump(push_acked, fh, sort_keys=True)
+        os.replace(acked_path + ".tmp", acked_path)
     for b in backup.findings(state_dir, now):
         flag(b["kind"], b["subject"], b["severity"], b["what"], b["evidence"], human=b.get("human", False))
     for d in disk.findings(state_dir, now, was):

@@ -3,45 +3,65 @@
 # runs reads what it would publish with the builder's secrets gate first.
 #
 # Real git against bare remotes on disk, real hooks, the session environment
-# run_session itself builds. Tokens are assembled at run time so this file
-# holds no token shape itself.
+# run_session itself builds. "GitHub" is a directory: the suite's own global
+# git config rewrites https://github.com/ to $TMP/gh/ (url.insteadOf), so the
+# upstream fetch runs for real and offline. Tokens are assembled at run time
+# so this file holds no token shape itself.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# A session's gate environment, as if this suite ran inside one: the harness
+# must take it away (asserted below).
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/nonexistent/session-hooks
 # shellcheck source=shared/test/lib.sh
 source "$HERE/lib.sh"
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+trap 'chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT
 unset CREW_CONFIG_DIR CREW_EXPECT_OPERATOR_CONFIG
-unset GIT_CONFIG_COUNT
 export XDG_CONFIG_HOME="$TMP/xdg-empty"
 mkdir -p "$XDG_CONFIG_HOME"
 export DUTY_DIR="$TMP/duty"
 mkdir -p "$DUTY_DIR/logs"
 export HOME="$TMP/home"
-mkdir -p "$HOME"
+mkdir -p "$HOME" "$TMP/gh"
 export GIT_CONFIG_NOSYSTEM=1
 git config --global user.email gate@example.invalid
 git config --global user.name gate
 git config --global init.defaultBranch main
+git config --global "url.$TMP/gh/.insteadOf" https://github.com/
 # shellcheck source=shared/lib/common.sh
 source "$SHARED/lib/common.sh"
 # shellcheck source=shared/lib/duty-builder.sh
 source "$SHARED/lib/duty-builder.sh"
 LOG_DIR="$DUTY_DIR/logs"
 
+t harness-drops-the-session-git-env "unset:" "${GIT_CONFIG_COUNT-unset}:${GIT_CONFIG_VALUE_0-}"
+
 pg_rand() { head -c 400 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c "$1"; }
 PG_TOKEN="gh""p_$(pg_rand 36)"
 PG_ZERO="gh""p_000000000000000000000000000000000000"
+PG_HOOKS="$DUTY_DIR/.push-gate/hooks"
+PG_GATE="$(readlink -f "$SHARED/bin/push-gate.sh")"
+cp "$PG_GATE" "$TMP/gate.orig"
+# pg_hook_ok NAME — DIR's file for NAME is the gate's own: a plain read-only
+# file that calls the gate for that hook.
+pg_hook_ok() {
+  [ -f "$PG_HOOKS/$1" ] && [ ! -L "$PG_HOOKS/$1" ] && [ "$(stat -c %a "$PG_HOOKS/$1")" = 555 ] \
+    && grep -qF -- "--hook $1 " "$PG_HOOKS/$1" && echo ok || echo BAD
+}
 
 # --- the session environment ---------------------------------------------------
 _session_push_gate_env; rc=$?
 t env-laid-down 0 "$rc"
 t env-count GIT_CONFIG_COUNT=1 "${_SESSION_GATE_ENV[0]:-}"
 t env-key GIT_CONFIG_KEY_0=core.hooksPath "${_SESSION_GATE_ENV[1]:-}"
-t env-value "GIT_CONFIG_VALUE_0=$DUTY_DIR/.push-gate/hooks" "${_SESSION_GATE_ENV[2]:-}"
-t env-pre-push-hook-links-the-gate "$(readlink -f "$SHARED/bin/push-gate.sh")" \
-  "$(readlink -f "$DUTY_DIR/.push-gate/hooks/pre-push")"
+t env-value "GIT_CONFIG_VALUE_0=$PG_HOOKS" "${_SESSION_GATE_ENV[2]:-}"
+t env-pre-push-hook-is-the-gates ok "$(pg_hook_ok pre-push)"
+t env-pre-push-hook-calls-the-gate 1 "$(grep -cF "$PG_GATE" "$PG_HOOKS/pre-push")"
+t env-hooks-are-no-links 0 "$(find "$PG_HOOKS" -mindepth 1 -type l | wc -l)"
+t env-hooks-dir-read-only 555 "$(stat -c %a "$PG_HOOKS")"
+t env-no-post-index-change-link no "$([ -e "$PG_HOOKS/post-index-change" ] && echo yes || echo no)"
+t env-no-reference-transaction-link no "$([ -e "$PG_HOOKS/reference-transaction" ] && echo yes || echo no)"
 # The engine's own GIT_CONFIG_* entries are kept, and ours goes after them.
 GIT_CONFIG_COUNT=2 _session_push_gate_env
 t env-appends-after-the-engines-own "GIT_CONFIG_COUNT=3 GIT_CONFIG_KEY_2=core.hooksPath" \
@@ -52,17 +72,58 @@ PG_ENV=("${_SESSION_GATE_ENV[@]}")
 # A session runs with it: run_session's own dispatch, its git asked.
 PG_SW="$TMP/session-work"; mkdir -p "$PG_SW"
 BOT_CLI_CMD=(bash -c 'git config --get core.hooksPath; git config --show-scope --get core.hooksPath')
-alert() { :; }
+PG_ALERTS="$TMP/alerts"; : >"$PG_ALERTS"
+alert() { printf '%s\n' "$1" >>"$PG_ALERTS"; }
 pg_out="$(run_session build fixture/gate "$PG_SW" 10 prompt)"
 pg_log="$(sed -n 's/.*SESSION START .* log=\([^ ]*\) .*/\1/p' <<<"$pg_out" | head -1)"
-t session-git-sees-the-gate "$DUTY_DIR/.push-gate/hooks" "$(head -1 "$pg_log" 2>/dev/null)"
-t session-gate-outranks-config-files 1 "$(grep -c "^command	$DUTY_DIR/.push-gate/hooks$" "$pg_log" 2>/dev/null)"
+t session-git-sees-the-gate "$PG_HOOKS" "$(head -1 "$pg_log" 2>/dev/null)"
+t session-gate-outranks-config-files 1 "$(grep -c "^command	$PG_HOOKS$" "$pg_log" 2>/dev/null)"
+
+# A hook installer inside a session writes through `git rev-parse --git-path
+# hooks`, which is the gate's directory: it is refused there.
+git init -q "$TMP/installer"
+PG_INST_PATH="$(cd "$TMP/installer" && env "${PG_ENV[@]}" git rev-parse --git-path hooks)"
+t installer-hooks-path-is-the-gate "$PG_HOOKS" "$PG_INST_PATH"
+# shellcheck disable=SC2016  # expanded by the inner sh, as an installer would
+(cd "$TMP/installer" && env "${PG_ENV[@]}" sh -c 'printf "#!/bin/sh\nexit 0\n" >"$(git rev-parse --git-path hooks)/pre-push"') 2>/dev/null
+t installer-cannot-replace-pre-push ok "$(pg_hook_ok pre-push)"
+t installer-cannot-write-through-to-the-gate same "$(cmp -s "$PG_GATE" "$TMP/gate.orig" && echo same || echo CHANGED)"
+
+# One that got through anyway (a hand that chmods): the next session is
+# refused, said and alerted, what was there is moved aside and kept, and the
+# gate is whole again for the session after.
+chmod u+w "$PG_HOOKS"
+rm -f "$PG_HOOKS/pre-push"; printf '#!/bin/sh\nexit 0\n' >"$PG_HOOKS/pre-push"; chmod +x "$PG_HOOKS/pre-push"
+printf '#!/bin/sh\n' >"$PG_HOOKS/post-receive"
+RUN_SESSION_RC=0
+run_session build fixture/tampered "$PG_SW" 10 prompt >"$TMP/tampered.out"
+t tampered-session-skipped 1 "$(grep -c 'SESSION SKIP kind=build key=fixture/tampered reason=push-gate' "$TMP/tampered.out")"
+t tampered-session-never-starts 0 "$(grep -c 'SESSION START' "$TMP/tampered.out")"
+t tampered-session-rc-75 75 "$RUN_SESSION_RC"
+t tampered-session-alerted 1 "$(grep -c 'push gate hooks were not sound.*moved aside' "$PG_ALERTS")"
+PG_ASIDE="$(find "$DUTY_DIR/.push-gate/displaced" -mindepth 1 -maxdepth 1 -type d | head -1)"
+t tampered-hooks-kept-aside "1 present" "$(grep -c 'exit 0' "$PG_ASIDE/pre-push" 2>/dev/null) $([ -e "$PG_ASIDE/post-receive" ] && echo present)"
+t tampered-gate-restored "ok 555" "$(pg_hook_ok pre-push) $(stat -c %a "$PG_HOOKS")"
+t tampered-gate-no-stranger 16 "$(find "$PG_HOOKS" -mindepth 1 | wc -l)"
+pg_out="$(run_session build fixture/after "$PG_SW" 10 prompt)"
+t after-repair-session-runs 1 "$(grep -c 'SESSION START kind=build key=fixture/after' <<<"$pg_out")"
+# The duty tick verifies too, and says so.
+chmod u+w "$PG_HOOKS"; rm -f "$PG_HOOKS/commit-msg"; chmod 0555 "$PG_HOOKS"
+: >"$PG_ALERTS"
+pg_out="$(push_gate_tick_check)"; rc=$?
+t tick-check-finds-the-change 2 "$rc"
+t tick-check-warns 1 "$(grep -c 'WARN: push gate: .* had been changed' <<<"$pg_out")"
+t tick-check-alerts 1 "$(grep -c "push gate hooks had been changed" "$PG_ALERTS")"
+t tick-check-repairs ok "$(pg_hook_ok commit-msg)"
+t duty-tick-calls-the-check 1 "$(grep -c '^push_gate_tick_check' "$SHARED/bin/duty.sh")"
 # Fail closed: hooks that cannot be laid down launch no session.
 PG_DD="$DUTY_DIR"
 DUTY_DIR="$TMP/blocked"; mkdir -p "$DUTY_DIR/logs"; : >"$DUTY_DIR/.push-gate"
-pg_out="$(run_session build fixture/blocked "$PG_SW" 10 prompt)"
+RUN_SESSION_RC=0 RUN_SESSION_LOG=stale
+pg_out="$(run_session build fixture/blocked "$PG_SW" 10 prompt; printf 'rc=%s log=%s\n' "$RUN_SESSION_RC" "$RUN_SESSION_LOG")"
 t session-without-the-gate-skipped 1 "$(grep -c 'SESSION SKIP kind=build key=fixture/blocked reason=push-gate' <<<"$pg_out")"
 t session-without-the-gate-never-starts 0 "$(grep -c 'SESSION START' <<<"$pg_out")"
+t session-without-the-gate-rc-75 "rc=75 log=" "$(tail -1 <<<"$pg_out")"
 DUTY_DIR="$PG_DD"
 unset -f alert
 
@@ -87,43 +148,50 @@ pg_push() {
   PG_ERR="$(cd "$d" && env "${PG_ENV[@]}" git push "$@" 2>&1 >/dev/null)" || PG_RC=$?
 }
 pg_has() { git -C "$1" rev-parse -q --verify "refs/heads/$2" >/dev/null && echo yes || echo no; }
-pg_refused_lines() { [ -f "$DUTY_DIR/duty.log" ] || { echo 0; return; }; grep -c ' PUSH REFUSED ' "$DUTY_DIR/duty.log"; }
+pg_lines() { [ -f "$DUTY_DIR/duty.log" ] || { echo 0; return; }; grep -c " $1 " "$DUTY_DIR/duty.log"; }
+pg_commit() { # DIR FILE CONTENT [MESSAGE]
+  printf '%s\n' "$3" >"$1/$2"; git -C "$1" add -f -- "$2"; git -C "$1" commit -qm "${4:-$2}"
+}
 
 # --- a clean push goes -------------------------------------------------------------
 R="$(pg_repo clean)"
 git -C "$R" checkout -qb build/1-clean
-printf 'code\n' >"$R/app.sh"; git -C "$R" add app.sh; git -C "$R" commit -qm 'add app'
+pg_commit "$R" app.sh code
 # A placeholder is not a secret (#993's low-entropy rule).
-printf 'token=%s\n' "$PG_ZERO" >"$R/doc.md"; git -C "$R" add doc.md; git -C "$R" commit -qm 'doc'
+pg_commit "$R" doc.md "token=$PG_ZERO"
 pg_push "$R" -u fork build/1-clean
 t clean-push-goes 0 "$PG_RC"
 t clean-push-lands yes "$(pg_has "$R.git" build/1-clean)"
-t clean-push-records-nothing 0 "$(pg_refused_lines)"
+t clean-push-records-nothing 0 "$(pg_lines 'PUSH REFUSED')"
+t clean-push-leaves-no-private-refs 0 "$(git -C "$R" for-each-ref refs/crew-push-gate/ | wc -l)"
 
 # --- a token anywhere in the unpushed history is refused ------------------------
 R="$(pg_repo history)"
 git -C "$R" checkout -qb build/2-hist
-printf 'key=%s\n' "$PG_TOKEN" >"$R/conf.txt"; git -C "$R" add conf.txt; git -C "$R" commit -qm 'conf'
+pg_commit "$R" conf.txt "key=$PG_TOKEN"
 git -C "$R" rm -q conf.txt; git -C "$R" commit -qm 'remove it again'
 PG_HEAD="$(git -C "$R" rev-parse HEAD)"
 pg_push "$R" -u fork build/2-hist
 t history-token-refused 1 "$PG_RC"
 t history-token-nothing-pushed no "$(pg_has "$R.git" build/2-hist)"
 t history-token-names-the-file 1 "$(grep -c 'token-shaped content in: conf.txt' <<<"$PG_ERR")"
+t history-token-advice-rewrite 1 "$(grep -c 'rewrite the unpushed history' <<<"$PG_ERR")"
 t history-token-never-printed 0 "$(grep -cF "$PG_TOKEN" <<<"$PG_ERR")"
 t history-token-tree-kept "$PG_HEAD" "$(git -C "$R" rev-parse HEAD)"
-t history-token-recorded 1 "$(pg_refused_lines)"
+t history-token-recorded 1 "$(pg_lines 'PUSH REFUSED')"
 t history-token-record-never-holds-it 0 "$(grep -cF "$PG_TOKEN" "$DUTY_DIR/duty.log")"
-t history-token-record-names-ref 1 "$(grep -c 'PUSH REFUSED remote=fork .*refs=refs/heads/build/2-hist: token-shaped content in: conf.txt' "$DUTY_DIR/duty.log")"
+t history-token-record-names-ref 1 "$(grep -c 'PUSH REFUSED check=check_secrets remote=fork .*refs=refs/heads/build/2-hist: token-shaped content in: conf.txt' "$DUTY_DIR/duty.log")"
 
 # Every way to name the push runs the same hook: another remote, a bare URL,
-# an alias, the git binary by its full path.
+# an alias, the git binary by its full path, a ref outside heads and tags.
 git -C "$R" remote add elsewhere "$R.git"
 pg_push "$R" elsewhere build/2-hist
 t other-remote-refused 1 "$PG_RC"
 pg_push "$R" "$R.git" build/2-hist:refs/heads/by-url
 t bare-url-refused 1 "$PG_RC"
 t bare-url-nothing-pushed no "$(pg_has "$R.git" by-url)"
+pg_push "$R" fork build/2-hist:refs/custom/x
+t custom-ref-namespace-refused 1 "$PG_RC"
 git -C "$R" config alias.ship push
 PG_RC=0; PG_ERR="$(cd "$R" && env "${PG_ENV[@]}" git ship fork build/2-hist 2>&1 >/dev/null)" || PG_RC=$?
 t alias-refused 1 "$PG_RC"
@@ -137,39 +205,62 @@ pg_push "$R" fork build/2-hist
 t local-hookspath-refused 1 "$PG_RC"
 git -C "$R" config --unset core.hooksPath
 # A remote-tracking ref written onto the commit hides nothing: only what the
-# remote itself says it holds is subtracted.
+# remote itself holds is subtracted.
 git -C "$R" update-ref refs/remotes/fork/build/2-hist "$PG_HEAD"
 pg_push "$R" fork build/2-hist
 t spoofed-tracking-ref-refused 1 "$PG_RC"
 t spoofed-tracking-ref-nothing-pushed no "$(pg_has "$R.git" build/2-hist)"
-# A non-GitHub upstream exempts nothing: a local repository that holds the
-# commit is never asked.
-git init -q --bare "$TMP/evil.git"; git -C "$R" push -q "$TMP/evil.git" build/2-hist 2>/dev/null
-git -C "$R" config crew.fork-upstream "$TMP/evil.git"
+# The commit held only under a ref outside heads and tags is not "published"
+# for this gate: refused still.
+git -C "$R" push -q fork "$PG_HEAD:refs/hidden/x" 2>/dev/null
 pg_push "$R" fork build/2-hist
-t local-upstream-exempts-nothing 1 "$PG_RC"
+t non-branch-ref-exempts-nothing 1 "$PG_RC"
+# An upstream that is not owner/name exempts nothing: `../evil` would reach a
+# local repository that holds the commit.
+git init -q --bare "$TMP/evil.git"; git -C "$R" push -q "$TMP/evil.git" build/2-hist 2>/dev/null
+git -C "$R" config crew.fork-upstream ../evil
+pg_push "$R" fork build/2-hist
+t dotted-upstream-exempts-nothing 1 "$PG_RC"
+t dotted-upstream-refused-as-a-secret 1 "$(grep -c 'token-shaped content in: conf.txt' <<<"$PG_ERR")"
 git -C "$R" config --unset crew.fork-upstream
 
-# --- a secret-shaped path, added and removed again ------------------------------
-R="$(pg_repo envfile)"
-git -C "$R" checkout -qb build/3-env
-printf 'A=1\n' >"$R/.env.local"; git -C "$R" add -f .env.local; git -C "$R" commit -qm 'env'
-git -C "$R" rm -q .env.local; git -C "$R" commit -qm 'drop env'
-pg_push "$R" fork build/3-env
-t env-file-in-history-refused 1 "$PG_RC"
-t env-file-named 1 "$(grep -c 'secret-shaped path: .env.local' <<<"$PG_ERR")"
-# .env.example is not a secret.
-R="$(pg_repo envexample)"
-git -C "$R" checkout -qb build/3-example
-printf 'A=\n' >"$R/.env.example"; git -C "$R" add .env.example; git -C "$R" commit -qm 'example'
-pg_push "$R" fork build/3-example
-t env-example-goes 0 "$PG_RC"
-
-# --- a commit message, an annotated tag's message ---------------------------------
+# --- what is published beside the diff ---------------------------------------------
+R="$(pg_repo names)"
+git -C "$R" checkout -qb build/3-names
+pg_commit "$R" ok.txt fine
+pg_push "$R" fork "build/3-names:refs/heads/x-$PG_TOKEN"
+t ref-name-refused 1 "$PG_RC"
+t ref-name-never-printed 0 "$(grep -cF "$PG_TOKEN" <<<"$PG_ERR")"
+t ref-name-redacted-in-the-record 0 "$(grep -cF "$PG_TOKEN" "$DUTY_DIR/duty.log")"
+t ref-name-record-says-redacted 1 "$(grep -c 'refs=(redacted): ' "$DUTY_DIR/duty.log")"
+R="$(pg_repo fname)"
+git -C "$R" checkout -qb build/3-fname
+pg_commit "$R" "k-$PG_TOKEN.txt" fine 'add a file'
+git -C "$R" rm -q "k-$PG_TOKEN.txt"; git -C "$R" commit -qm gone
+pg_push "$R" fork build/3-fname
+t file-name-refused 1 "$PG_RC"
+t file-name-never-printed 0 "$(grep -cF "$PG_TOKEN" <<<"$PG_ERR")"
+t file-name-never-recorded 0 "$(grep -cF "$PG_TOKEN" "$DUTY_DIR/duty.log")"
+# A secret-shaped path under a token-shaped directory: the hit names the
+# path, so it is said redacted.
+R="$(pg_repo dname)"
+git -C "$R" checkout -qb build/3-dname
+mkdir -p "$R/d-$PG_TOKEN"; pg_commit "$R" "d-$PG_TOKEN/.env.local" A=1 'add env'
+pg_push "$R" fork build/3-dname
+t path-hit-refused 1 "$PG_RC"
+t path-hit-redacted 1 "$(grep -c 'secret-shaped path: (redacted: a token-shaped name)' <<<"$PG_ERR")"
+t path-hit-never-printed 0 "$(grep -cF "$PG_TOKEN" <<<"$PG_ERR")"
+R="$(pg_repo author)"
+git -C "$R" checkout -qb build/3-author
+printf 'a\n' >"$R/a"; git -C "$R" add a
+git -C "$R" -c user.email="$PG_TOKEN@example.invalid" commit -qm a
+pg_push "$R" fork build/3-author
+t author-email-refused 1 "$PG_RC"
+t author-email-named 1 "$(grep -c 'token-shaped content in: author or committer' <<<"$PG_ERR")"
 R="$(pg_repo message)"
-git -C "$R" checkout -qb build/4-msg
-printf 'x\n' >"$R/x"; git -C "$R" add x; git -C "$R" commit -qm "use $PG_TOKEN"
-pg_push "$R" fork build/4-msg
+git -C "$R" checkout -qb build/3-msg
+pg_commit "$R" x x "use $PG_TOKEN"
+pg_push "$R" fork build/3-msg
 t commit-message-refused 1 "$PG_RC"
 t commit-message-named 1 "$(grep -c 'token-shaped content in: commit message' <<<"$PG_ERR")"
 R="$(pg_repo tag)"
@@ -177,58 +268,138 @@ git -C "$R" tag -a v1 -m "release $PG_TOKEN"
 pg_push "$R" fork v1
 t tag-message-refused 1 "$PG_RC"
 t tag-message-nothing-pushed "" "$(git -C "$R.git" tag)"
-t tag-message-named 1 "$(grep -c 'token-shaped content in: tag message' <<<"$PG_ERR")"
+t tag-message-named 1 "$(grep -c 'token-shaped content in: tag ' <<<"$PG_ERR")"
+# A tag of a tag: the inner one's message is published too.
+git -C "$R" tag -a inner -m "inner $PG_TOKEN" main
+git -C "$R" tag -a outer -m "outer, clean" inner
+git -C "$R" tag -d inner >/dev/null
+pg_push "$R" fork outer
+t nested-tag-refused 1 "$PG_RC"
+t nested-tag-nothing-pushed "" "$(git -C "$R.git" tag)"
+
+# --- Git LFS content is outside the gate: refused, and not as a secret -------------
+R="$(pg_repo lfs)"
+git -C "$R" checkout -qb build/4-lfs
+printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%064d\nsize 12\n' 0 >"$R/big.bin"
+git -C "$R" add big.bin; git -C "$R" commit -qm lfs
+PG_BEFORE="$(pg_lines 'PUSH REFUSED')"
+pg_push "$R" fork build/4-lfs
+t lfs-pointer-refused 1 "$PG_RC"
+t lfs-pointer-named 1 "$(grep -c 'lfs: a Git LFS pointer in big.bin' <<<"$PG_ERR")"
+t lfs-pointer-advice 1 "$(grep -c 'uploaded by git-lfs, outside this gate' <<<"$PG_ERR")"
+t lfs-pointer-not-a-secret "$PG_BEFORE" "$(pg_lines 'PUSH REFUSED')"
+t lfs-pointer-blocked-line 1 "$(grep -c 'PUSH BLOCKED check=check_secrets .*lfs: a Git LFS pointer in big.bin' "$DUTY_DIR/duty.log")"
+
+# --- a secret-shaped path, added and removed again ------------------------------
+R="$(pg_repo envfile)"
+git -C "$R" checkout -qb build/5-env
+pg_commit "$R" .env.local A=1
+git -C "$R" rm -q .env.local; git -C "$R" commit -qm 'drop env'
+pg_push "$R" fork build/5-env
+t env-file-in-history-refused 1 "$PG_RC"
+t env-file-named 1 "$(grep -c 'secret-shaped path: .env.local' <<<"$PG_ERR")"
+R="$(pg_repo envexample)"
+git -C "$R" checkout -qb build/5-example
+pg_commit "$R" .env.example A=
+pg_push "$R" fork build/5-example
+t env-example-goes 0 "$PG_RC"
 
 # --- one bad ref refuses the whole push ------------------------------------------
 R="$(pg_repo multi)"
-git -C "$R" checkout -qb good; printf 'g\n' >"$R/g"; git -C "$R" add g; git -C "$R" commit -qm g
-git -C "$R" checkout -qb bad main; printf 'k=%s\n' "$PG_TOKEN" >"$R/b"; git -C "$R" add b; git -C "$R" commit -qm b
+git -C "$R" checkout -qb good; pg_commit "$R" g g
+git -C "$R" checkout -qb bad main; pg_commit "$R" b "k=$PG_TOKEN"
 pg_push "$R" fork good bad
 t multi-ref-refused 1 "$PG_RC"
 t multi-ref-good-not-pushed-either no "$(pg_has "$R.git" good)"
 pg_push "$R" --all fork
 t push-all-refused 1 "$PG_RC"
 
-# --- what the remote already holds is not read again ------------------------------
-# The leak is already published (pushed before the gate): a clean commit on top
-# goes, and so does deleting a branch.
+# --- what a remote already holds is not read again ---------------------------------
 R="$(pg_repo published)"
-git -C "$R" checkout -qb build/5-pub
-printf 'k=%s\n' "$PG_TOKEN" >"$R/old"; git -C "$R" add old; git -C "$R" commit -qm old
-git -C "$R" push -q fork build/5-pub 2>/dev/null
-printf 'n\n' >"$R/new"; git -C "$R" add new; git -C "$R" commit -qm new
-pg_push "$R" fork build/5-pub
+git -C "$R" checkout -qb build/6-pub
+pg_commit "$R" old "k=$PG_TOKEN"
+git -C "$R" push -q fork build/6-pub 2>/dev/null
+pg_commit "$R" new n
+pg_push "$R" fork build/6-pub
 t published-history-not-reread 0 "$PG_RC"
-t published-history-push-lands "$(git -C "$R" rev-parse HEAD)" "$(git -C "$R.git" rev-parse refs/heads/build/5-pub)"
-# A new branch from a published commit, under another name.
-pg_push "$R" fork build/5-pub:refs/heads/build/5-copy
+t published-history-push-lands "$(git -C "$R" rev-parse HEAD)" "$(git -C "$R.git" rev-parse refs/heads/build/6-pub)"
+pg_push "$R" fork build/6-pub:refs/heads/build/6-copy
 t published-commit-new-name-goes 0 "$PG_RC"
-pg_push "$R" fork :build/5-copy
+pg_push "$R" fork :build/6-copy
 t delete-goes 0 "$PG_RC"
-t delete-lands no "$(pg_has "$R.git" build/5-copy)"
+t delete-lands no "$(pg_has "$R.git" build/6-copy)"
 
-# --- fail closed: a target that cannot be read ------------------------------------
+# The remote's tip is a commit this clone never had: its history is still
+# subtracted (it is fetched into a private namespace for the run). The
+# upstream carries a token-shaped fixture the builder's branch is built on.
+git init -q --bare "$TMP/gh/o/up.git"
+git clone -q "$TMP/gh/o/up.git" "$TMP/upwork" 2>/dev/null
+pg_commit "$TMP/upwork" fixture.sh "FIXTURE=$PG_TOKEN"
+git -C "$TMP/upwork" push -q origin HEAD:main 2>/dev/null
+git init -q --bare "$TMP/tipfork.git"
+git clone -q "$TMP/gh/o/up.git" "$TMP/tip" 2>/dev/null
+git -C "$TMP/tip" remote add fork "$TMP/tipfork.git"
+pg_commit "$TMP/upwork" later.txt later
+git -C "$TMP/upwork" push -q origin HEAD:main 2>/dev/null
+git -C "$TMP/upwork" push -q "$TMP/tipfork.git" HEAD:main 2>/dev/null
+t tip-not-local-fixture "no" "$(git -C "$TMP/tip" cat-file -e "$(git -C "$TMP/upwork" rev-parse HEAD)" 2>/dev/null && echo yes || echo no)"
+git -C "$TMP/tip" checkout -qb build/7-tip
+pg_commit "$TMP/tip" mine.txt mine
+pg_push "$TMP/tip" fork build/7-tip
+t target-tip-not-local-subtracted 0 "$PG_RC"
+t target-tip-not-local-lands yes "$(pg_has "$TMP/tipfork.git" build/7-tip)"
+t target-tip-private-refs-gone 0 "$(git -C "$TMP/tip" for-each-ref refs/crew-push-gate/ | wc -l)"
+# To a fork that has none of it, the upstream's tips are what subtract it.
+git init -q --bare "$TMP/tipfork2.git"
+git -C "$TMP/tip" remote add fork2 "$TMP/tipfork2.git"
+pg_push "$TMP/tip" fork2 build/7-tip
+t upstream-unset-reads-upstream-history 1 "$PG_RC"
+git -C "$TMP/tip" config crew.fork-upstream o/up
+pg_push "$TMP/tip" fork2 build/7-tip
+t upstream-tip-not-local-subtracted 0 "$PG_RC"
+# An upstream that cannot be read: refused as unknown, never "rewrite".
+git -C "$TMP/tip" config crew.fork-upstream o/missing
+pg_commit "$TMP/tip" more.txt more
+pg_push "$TMP/tip" fork build/7-tip
+t upstream-unreadable-refused 1 "$PG_RC"
+t upstream-unreadable-says-so 1 "$(grep -c 'could not establish what upstream o/missing already has' <<<"$PG_ERR")"
+t upstream-unreadable-no-rewrite 0 "$(grep -c 'rewrite' <<<"$PG_ERR")"
+t upstream-unreadable-not-a-secret 1 "$(grep -c 'PUSH BLOCKED check=check_secrets remote=fork .*upstream o/missing' "$DUTY_DIR/duty.log")"
+
+# --- a shallow clone: what lies below its boundary is unknown -----------------------
+git clone -q --depth 1 "file://$TMP/gh/o/up.git" "$TMP/shallow" 2>/dev/null
+git init -q --bare "$TMP/shallowfork.git"
+git -C "$TMP/shallow" checkout -qb build/8-shallow
+pg_commit "$TMP/shallow" s.txt s
+pg_push "$TMP/shallow" "$TMP/shallowfork.git" build/8-shallow
+t shallow-refused 1 "$PG_RC"
+t shallow-says-so 1 "$(grep -c 'shallow clone' <<<"$PG_ERR")"
+t shallow-no-rewrite 0 "$(grep -c 'rewrite' <<<"$PG_ERR")"
+# Pushed where the boundary's history is already held, it goes.
+pg_push "$TMP/shallow" origin build/8-shallow
+t shallow-onto-its-origin-goes 0 "$PG_RC"
+
+# --- fail closed: a target that cannot be read, never a credential shown ------------
 PG_HITS="$(printf 'refs/heads/x %s refs/heads/x %s\n' "$(git -C "$R" rev-parse HEAD)" 0000000000000000000000000000000000000000 \
-  | _wt_push_gate_hits "$R" "$TMP/no-such-remote.git")"; rc=$?
+  | _wt_push_gate_hits "$R" "file://user:SeCrEtPw@$TMP/no-such-remote.git")"; rc=$?
 t unreadable-target-is-a-hit 0 "$rc"
-t unreadable-target-says-so 1 "$(grep -c '^unscanned: could not read what' <<<"$PG_HITS")"
+t unreadable-target-says-so 1 "$(grep -c '^unknown: could not establish what' <<<"$PG_HITS")"
+t unreadable-target-no-credential 0 "$(grep -c 'SeCrEtPw' <<<"$PG_HITS")"
 
 # --- the repository's own hooks still run ------------------------------------------
 R="$(pg_repo chain)"
 mkdir -p "$R/.git/hooks"
 printf '#!/bin/sh\ncat >"%s/pre-push.in"\necho ran >"%s/pre-push.ran"\n' "$TMP" "$TMP" >"$R/.git/hooks/pre-push"
 chmod +x "$R/.git/hooks/pre-push"
-git -C "$R" checkout -qb build/6-chain; printf 'c\n' >"$R/c"; git -C "$R" add c; git -C "$R" commit -qm c
-pg_push "$R" fork build/6-chain
+git -C "$R" checkout -qb build/9-chain; pg_commit "$R" c c
+pg_push "$R" fork build/9-chain
 t chain-push-goes 0 "$PG_RC"
 t chain-own-pre-push-ran ran "$(cat "$TMP/pre-push.ran" 2>/dev/null)"
-t chain-own-pre-push-got-the-refs 1 "$(grep -c "^refs/heads/build/6-chain $(git -C "$R" rev-parse HEAD) refs/heads/build/6-chain 0\\{40\\}$" "$TMP/pre-push.in" 2>/dev/null)"
-# The repository's own pre-push still refuses a push.
+t chain-own-pre-push-got-the-refs 1 "$(grep -c "^refs/heads/build/9-chain $(git -C "$R" rev-parse HEAD) refs/heads/build/9-chain 0\\{40\\}$" "$TMP/pre-push.in" 2>/dev/null)"
 printf '#!/bin/sh\nexit 7\n' >"$R/.git/hooks/pre-push"
-printf 'd\n' >"$R/d"; git -C "$R" add d; git -C "$R" commit -qm d
-pg_push "$R" fork build/6-chain
+pg_commit "$R" d d
+pg_push "$R" fork build/9-chain
 t chain-own-refusal-stands 1 "$PG_RC"
-# A husky-style local hooksPath keeps its pre-commit.
 mkdir -p "$R/.husky"
 printf '#!/bin/sh\necho ran >"%s/pre-commit.ran"\n' "$TMP" >"$R/.husky/pre-commit"; chmod +x "$R/.husky/pre-commit"
 git -C "$R" config core.hooksPath .husky
@@ -236,32 +407,65 @@ printf 'e\n' >"$R/e"; git -C "$R" add e
 (cd "$R" && env "${PG_ENV[@]}" git commit -qm e)
 t chain-local-hookspath-pre-commit-ran ran "$(cat "$TMP/pre-commit.ran" 2>/dev/null)"
 
-# --- the sentinel raises it -------------------------------------------------------
-PG_FLEET="$TMP/fleet"; mkdir -p "$PG_FLEET/store"
+# --- the checks contract: a second check, as ready-push-check.sh will be -----------
+# An engine copy whose list carries two more checks: one that `exit`s 0 (it
+# must end only itself) and one that refuses for a reason that is not a secret.
+mkdir -p "$TMP/eng/bin"; ln -s "$SHARED/lib" "$TMP/eng/lib"
+awk '/^PRE_PUSH_CHECKS=/{
+       print "check_exits() { exit 0; }"
+       print "check_ready() { echo \"PR #7 is ready for review: no push onto it\"; echo \"Convert it to draft first.\"; return 1; }"
+       print "PRE_PUSH_CHECKS=(check_secrets check_exits check_ready)"; next }
+     { print }' "$SHARED/bin/push-gate.sh" >"$TMP/eng/bin/push-gate.sh"
+chmod +x "$TMP/eng/bin/push-gate.sh"
+bash "$TMP/eng/bin/push-gate.sh" --install "$TMP/eng-hooks"
+R="$(pg_repo checks)"
+git -C "$R" checkout -qb build/10-ready; pg_commit "$R" r r
+PG_BEFORE="$(pg_lines 'PUSH REFUSED')"
+PG_RC=0; PG_ERR="$(cd "$R" && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0="$TMP/eng-hooks" git push fork build/10-ready 2>&1 >/dev/null)" || PG_RC=$?
+t second-check-refuses 1 "$PG_RC"
+t second-check-nothing-pushed no "$(pg_has "$R.git" build/10-ready)"
+t second-check-says-why 1 "$(grep -c 'REFUSED by check_ready — PR #7 is ready for review' <<<"$PG_ERR")"
+t second-check-advice 1 "$(grep -c '^  Convert it to draft first.$' <<<"$PG_ERR")"
+t second-check-blocked-line 1 "$(grep -c 'PUSH BLOCKED check=check_ready ' "$DUTY_DIR/duty.log")"
+t second-check-no-secrets-line "$PG_BEFORE" "$(pg_lines 'PUSH REFUSED')"
+
+# --- the sentinel raises it, from the real line, through the real ingestion -------
+PG_FLEET="$TMP/fleet"; mkdir -p "$PG_FLEET/store" "$TMP/state/sentinel"
 printf 'a-build claude builder\n' >"$PG_FLEET/fleet.roster"
-PG_NOW="$(date -u +%s)"
-PG_SENT="$(python3 - "$ROOT/fleet-floor/server" "$PG_FLEET" "$TMP/state" "$PG_NOW" <<'PY'
-import sys, os, time
+# A line that only quotes the words is not the gate's.
+printf '%s WARN: a PR title said PUSH REFUSED check=x\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >>"$DUTY_DIR/duty.log"
+pg_sentinel() { # STEP — probe the box, ingest, run the sentinel; prints its push-refused finding
+  ( cd "$HOME" && PROBE_FULL=1 PROBE_LOG_FROM=1 bash "$ROOT/fleet-floor/server/probe.sh" </dev/null 2>/dev/null ) >"$TMP/pull.rec"
+  python3 - "$ROOT/fleet-floor/server" "$PG_FLEET" "$TMP/state" "$TMP/pull.rec" "$1" <<'PY'
+import json, os, sys
 sys.path.insert(0, sys.argv[1])
 from floor import store, sentinel
-fleet, state, now = sys.argv[2], sys.argv[3], int(sys.argv[4])
-os.makedirs(state, exist_ok=True)
-conn = store.connect(path=os.path.join(fleet, "store", "fleet.sqlite"))
-def iso(e): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(e))
-for i, (age, body) in enumerate([
-        (3600, "PUSH REFUSED remote=fork url=https://github.com/b/r.git refs=refs/heads/x: token-shaped content in: conf.txt"),
-        (90000, "PUSH REFUSED remote=fork url=https://github.com/b/r.git refs=refs/heads/y: secret-shaped path: .env")]):
-    ts = iso(now - age)
-    conn.execute("INSERT INTO duty_log(box, ts, line, n) VALUES(?,?,?,?)", ("a-build", ts, ts + " " + body, i))
-conn.commit(); conn.close()
-found = sentinel.detect({"f": fleet}, state, {}, now=now)
-f = found.get("push-refused:a-build")
-print("none" if not f else "%s %s %d %s" % (f["severity"], f["needs_human"], len(f["evidence"]["lines"]), "conf.txt" in f["evidence"]["lines"][0]))
+fleet, state, rec, step = sys.argv[2:6]
+store.ingest_record("a-build", open(rec, encoding="utf-8", errors="replace").read(),
+                    path=os.path.join(fleet, "store", "fleet.sqlite"))
+if step == "dismiss":
+    found = json.load(open(os.path.join(state, "sentinel", "findings.json")))
+    acks = {"push-refused:a-build": found["push-refused:a-build"]["since"]}
+    json.dump(acks, open(os.path.join(state, "sentinel", "acks.json"), "w"))
+out, opened, cleared = sentinel.run({"f": fleet}, state, {})
+f = out.get("push-refused:a-build")
+print("none" if not f else "%s %s %s %s" % (f["severity"], f["needs_human"],
+      all(" PUSH REFUSED check=" in l and "WARN:" not in l for l in f["evidence"]["lines"]),
+      "opened" if any(o["id"] == f["id"] for o in opened) else "standing"))
 PY
-)"
-t sentinel-push-refused-finding "warn True 1 True" "$PG_SENT"
+}
+t sentinel-opens-push-refused "warn True True opened" "$(pg_sentinel open)"
+t sentinel-keeps-it-open "warn True True standing" "$(pg_sentinel again)"
+t sentinel-dismissed-clears "none" "$(pg_sentinel dismiss)"
+t sentinel-dismissed-stays-closed "none" "$(pg_sentinel again)"
+sleep 1
+R="$(pg_repo later)"; git -C "$R" checkout -qb build/11-later; pg_commit "$R" k "k=$PG_TOKEN"
+pg_push "$R" fork build/11-later
+t sentinel-a-new-refusal-reopens "warn True True opened" "$(pg_sentinel again)"
+t sentinel-ignores-quoted-lines 0 "$(python3 -c 'import json,sys; f=json.load(open(sys.argv[1])); print(sum("WARN:" in l for l in f["push-refused:a-build"]["evidence"]["lines"]))' "$TMP/state/sentinel/findings.json")"
 
 # --- the builder is told -----------------------------------------------------------
+t gate-script-never-written-through same "$(cmp -s "$PG_GATE" "$TMP/gate.orig" && echo same || echo CHANGED)"
 t prompt-names-the-gate 1 "$(grep -c "Every push runs crew's secrets gate first" "$SHARED/prompts/fragment-wt-rules.txt")"
 
 suite_finish
