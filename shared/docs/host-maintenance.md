@@ -505,14 +505,21 @@ chains to the repository's own (its `core.hooksPath`, husky's say, or
   since a session could write one. A high-risk name that is not a secret
   (`.env.development`, `locales/*.key`) is let through by
   `PUSH_GATE_ALLOW_NAMES` in the fleet's `fleet.conf`: comma-separated globs
-  over the repo-relative path (`*` crosses `/`). It lifts the name block
-  only; the content is still read. The gate reads it from the box's conf,
-  never from the session's environment; the BLOCKED message names the key.
+  over the repo-relative path (`*` crosses `/`, case ignored; a glob that
+  matches every path, `*` or `**`, makes the gate ignore the whole list and
+  say so). It lifts the name block only; the content is still read. The
+  gate reads it from the box's conf, not from a variable the session sets;
+  the conf's location follows `DUTY_DIR`/`HOME`, which a session can change
+  (unenforceable, see #1024). The BLOCKED message names the key.
   A false refusal on content is fixed in the shared rules.
 - **A session's git config changes nothing the gate reads.** Every scan pins
   the config that changes what log and diff print (`log.showRoot`, diff
   prefixes, `diff.relative`, colour, output encoding, mailmap, …) and reads
-  through no replace ref or graft, since a push sends the real objects.
+  through no replace ref, since a push sends the real objects. A repository
+  with a grafts file is blocked as unknown. Commits are read as git stores
+  them (every header, ident and the message), and one that declares a
+  message encoding other than UTF-8 is blocked. A merge's names and LFS
+  pointers count only where they differ from every parent.
 - **A local bare remote loses its receive-side hooks.** A push to a
   repository on the box's own disk runs its `pre-receive`, `update` and
   `post-receive` from the gate's directory too, which has none.

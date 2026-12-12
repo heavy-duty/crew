@@ -432,6 +432,18 @@ git -C "$R" checkout -q -B allow-content main
 pg_commit "$R" .env.development "GH=$PG_TOKEN"
 pg_push "$R" fork allow-content
 t allow-list-content-still-read 1 "$(grep -c 'push REFUSED by check_secrets — token-shaped content in: .env.development' <<<"$PG_ERR")"
+# Case is ignored, as the name check ignores it (#1006 r5).
+git -C "$R" checkout -q -B allow-case main
+mkdir -p "$R/Locales"; pg_commit "$R" Locales/FR.KEY 'greeting=bonjour'
+pg_push "$R" fork allow-case
+t allow-list-ignores-case 0 "$PG_RC"
+# A glob that matches every path makes the whole list ignored, and said.
+printf '%s\n' "PUSH_GATE_ALLOW_NAMES='.env.development, **'" >"$DUTY_DIR/conf/fleet.conf"
+git -C "$R" checkout -q -B allow-all main
+pg_commit "$R" .env.development 'API_URL=http://localhost'
+pg_push "$R" fork allow-all
+t allow-list-match-all-ignored 1 "$(grep -c 'blocked: .*: \.env\.development$' <<<"$PG_ERR")"
+t allow-list-match-all-said 1 "$(grep -c 'PUSH_GATE_ALLOW_NAMES in fleet.conf has a glob that matches every path' <<<"$PG_ERR")"
 rm -f "$DUTY_DIR/conf/fleet.conf"
 git -C "$R" checkout -q -B allow-env main
 pg_commit "$R" .env.development 'API_URL=http://localhost'
@@ -445,6 +457,20 @@ pg_commit "$R" k.txt 'plain'
 pg_push "$R" fork 'HEAD:refs/heads/x/_password=Hunter2xyzQ'
 t keyed-ref-name-refused 1 "$(grep -c 'push REFUSED by check_secrets — token-shaped ref name' <<<"$PG_ERR")"
 t keyed-ref-name-redacted 0 "$(grep -c 'Hunter2xyzQ' "$DUTY_DIR/duty.log")"
+# A keyed shape in a name needs a value that looks like a secret (#1006 r5).
+for pg_n in 'fix/user_password=reset-flow' 'data/user_password=redacted'; do
+  pg_push "$R" fork "HEAD:refs/heads/$pg_n"
+  t "keyed-ref-name-words-go:$pg_n" "0 yes" "$PG_RC $(pg_has "$R.git" "$pg_n")"
+done
+# A ref name cannot hold `:`; a file name can.
+git -C "$R" checkout -q -B keyed-file main
+mkdir -p "$R/docs"; pg_commit "$R" 'docs/_auth:loginFlowWorks.md' 'how login works' 'add a doc'
+pg_push "$R" fork keyed-file
+t keyed-file-name-words-go 0 "$PG_RC"
+git -C "$R" checkout -q -B keyed-file-real main
+mkdir -p "$R/docs"; pg_commit "$R" 'docs/_auth:Hunter2xyzQ.md' 'x' 'add a doc'
+pg_push "$R" fork keyed-file-real
+t keyed-file-name-secret-refused 1 "$(grep -c 'push REFUSED by check_secrets — token-shaped file name' <<<"$PG_ERR")"
 
 # --- a session's own log and diff config changes nothing the gate reads (#1006 r4) --
 R="$(pg_repo pinned)"
@@ -465,6 +491,66 @@ pg_push "$R" fork replaced
 t replace-ref-not-seen-through 1 "$(grep -c 'push REFUSED by check_secrets — token-shaped content in: leak.txt' <<<"$PG_ERR")"
 t replace-ref-not-pushed no "$(pg_has "$R.git" replaced)"
 git -C "$R" replace -d "$pg_real"
+
+# --- a grafts file is blocked as unknown (#1006 r5) ----------------------------------
+# The graft makes g's parent the secret commit; a scan that ignored grafts
+# would read none of it, and the push walks it.
+R="$(pg_repo grafted)"
+git -C "$R" checkout -q -B sec main; pg_commit "$R" s.txt "k=$PG_TOKEN"; pg_sec="$(git -C "$R" rev-parse HEAD)"
+git -C "$R" checkout -q -B g main; pg_commit "$R" g g; git -C "$R" branch -qD sec
+printf '%s %s %s\n' "$(git -C "$R" rev-parse HEAD)" "$(git -C "$R" rev-parse main)" "$pg_sec" >"$R/.git/info/grafts"
+pg_push "$R" fork g
+t grafts-blocked 1 "$(grep -c 'push BLOCKED by check_secrets — unknown: this repository has a grafts file' <<<"$PG_ERR")"
+t grafts-not-pushed no "$(pg_has "$R.git" g)"
+rm -f "$R/.git/info/grafts"
+
+# --- commits are read as git stores them (#1006 r5) --------------------------------
+R="$(pg_repo rawcommit)"
+pg_tree="$(git -C "$R" rev-parse 'main^{tree}')"; pg_par="$(git -C "$R" rev-parse main)"
+pg_raw() { # HEADERS MESSAGE — a commit on main, as given
+  printf 'tree %s\nparent %s\nauthor a <a@example.invalid> 1700000000 +0000\ncommitter a <a@example.invalid> 1700000000 +0000\n%s\n%s\n' \
+    "$pg_tree" "$pg_par" "$1" "$2" | git -C "$R" hash-object -t commit -w --stdin
+}
+git -C "$R" update-ref refs/heads/enc "$(pg_raw 'encoding IBM037
+' 'plain message')"
+pg_push "$R" fork enc
+t encoding-not-utf8-blocked 1 "$(grep -c 'push BLOCKED by check_secrets — encoding: commit .* declares its message in IBM037, not UTF-8' <<<"$PG_ERR")"
+t encoding-not-utf8-advice 1 "$(grep -c 'recommit it in UTF-8' <<<"$PG_ERR")"
+t encoding-not-utf8-not-pushed no "$(pg_has "$R.git" enc)"
+git -C "$R" update-ref refs/heads/enc8 "$(pg_raw 'encoding UTF-8
+' 'plain message')"
+pg_push "$R" fork enc8
+t encoding-utf8-goes 0 "$PG_RC"
+git -C "$R" update-ref refs/heads/xhdr "$(pg_raw "x-note $PG_TOKEN
+" 'plain message')"
+pg_push "$R" fork xhdr
+t extra-header-token-refused 1 "$(grep -c 'push REFUSED by check_secrets — token-shaped content in: commit header' <<<"$PG_ERR")"
+# The encoding a session's own config writes is caught the same way.
+git -C "$R" checkout -q -B cfgenc main
+git -C "$R" -c i18n.commitEncoding=ISO-8859-1 commit -q --allow-empty -m 'plain'
+pg_push "$R" fork cfgenc
+t encoding-from-config-blocked 1 "$(grep -c 'encoding: commit .* declares its message in ISO-8859-1' <<<"$PG_ERR")"
+
+# --- merging main in re-flags nothing main already has (#1006 r5) -------------------
+R="$(pg_repo mergemain)"
+git -C "$R" checkout -q -b feat main; pg_commit "$R" f f
+git -C "$R" push -q fork feat 2>/dev/null
+git -C "$R" checkout -q main
+printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%064d\nsize 12\n' 0 >"$R/big.bin"
+printf 'A=1\n' >"$R/.env"
+git -C "$R" add -f big.bin .env; git -C "$R" commit -qm 'lfs and env, on main'
+git -C "$R" push -q fork main 2>/dev/null
+git -C "$R" checkout -q feat; git -C "$R" merge -q --no-edit main
+pg_push "$R" fork feat
+t merge-from-main-goes 0 "$PG_RC"
+# A pointer the merge itself adds, in no parent, is still read.
+git -C "$R" checkout -q -B evil-lfs feat~1; pg_commit "$R" e e
+git -C "$R" merge -q --no-commit main 2>/dev/null
+printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%064d\nsize 13\n' 1 >"$R/new.bin"
+git -C "$R" add new.bin; git -C "$R" commit -qm 'merge main'
+pg_push "$R" fork evil-lfs
+t evil-merge-lfs-blocked 1 "$(grep -c 'lfs: a Git LFS pointer in new.bin' <<<"$PG_ERR")"
+t evil-merge-lfs-only-its-own 0 "$(grep -c 'lfs: a Git LFS pointer in big.bin' <<<"$PG_ERR")"
 
 # --- an evil merge's own file names are read (#1006 r4) ---------------------------
 R="$(pg_repo evilmerge)"

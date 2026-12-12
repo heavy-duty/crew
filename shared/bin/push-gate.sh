@@ -185,10 +185,15 @@ source "$LIB/duty-builder.sh" >/dev/null 2>&1 || true
 
 # The operator's allow list for high-risk NAMES (_wt_gate_allowed): read from
 # the box's own conf, shipped defaults then fleet.conf, as the engine reads
-# them — never from the environment the session hands its git.
+# them — not from a variable the session sets. (The conf's location follows
+# DUTY_DIR and HOME, which a session can change: unenforceable here, #1024.)
 PUSH_GATE_ALLOW_NAMES="$(bash -c 'PUSH_GATE_ALLOW_NAMES=""
   for f in "$1/fleet.defaults.conf" "$1/fleet.conf"; do [ ! -r "$f" ] || source "$f"; done >/dev/null 2>&1
   printf "%s" "${PUSH_GATE_ALLOW_NAMES:-}"' _ "${CONF_DIR:-$DUTY_DIR/conf}" 2>/dev/null </dev/null)" || PUSH_GATE_ALLOW_NAMES=""
+if declare -F _wt_gate_allow_globs >/dev/null && ! _wt_gate_allow_globs >/dev/null; then
+  echo "crew push gate: PUSH_GATE_ALLOW_NAMES in fleet.conf has a glob that matches every path; the whole list is ignored. Tell the operator." >&2
+  PUSH_GATE_ALLOW_NAMES=""
+fi
 
 # shown TEXT — a URL without a credential written into it.
 shown() { sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@#\1#' <<<"$1"; }
@@ -257,7 +262,7 @@ check_secrets() {
   local hits secret
   declare -F _wt_push_gate_hits >/dev/null || { echo "this engine has no push gate"; echo "Tell the operator."; return 1; }
   hits="$(_wt_push_gate_hits . "$URL")" || return 0
-  secret="$(grep -vE '^(unknown|unscanned|lfs|blocked):' <<<"$hits")"
+  secret="$(grep -vE '^(unknown|unscanned|lfs|blocked|encoding):' <<<"$hits")"
   paste -sd';' - <<<"$hits" | sed 's/;/; /g'
   if [ -n "$secret" ]; then
     if grep -q '^token-shaped ref name$' <<<"$secret"; then
@@ -272,6 +277,9 @@ check_secrets() {
   if grep -q '^blocked:' <<<"$hits"; then
     echo "That file is a secret by its name, though no token was found in it: confirm it holds none. A real one belongs in .gitignore; a template is named like .env.example. Then push again."
     echo "If it is not a secret and must be pushed under that name, ask the operator to allow its path in fleet.conf's PUSH_GATE_ALLOW_NAMES (host-side; its content is still read)."
+  fi
+  if grep -q '^encoding:' <<<"$hits"; then
+    echo "A commit whose message is declared in another encoding cannot be read for secrets: recommit it in UTF-8 (git -c i18n.commitEncoding=UTF-8 commit --amend, or rebase), then push again."
   fi
   if grep -q '^lfs:' <<<"$hits"; then
     echo "Git LFS content is uploaded by git-lfs, outside this gate: commit the file without LFS, or ask the operator."
