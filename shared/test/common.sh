@@ -335,7 +335,12 @@ t duty-a-corrupt-count-restarts-at-one 1 "$(cat "$TMP/idle-out")"
 ( DUTY_DIR="$W759_HOME"; rm -f "$DUTY_DIR/.tick-acted"; printf '2\n' >"$DUTY_DIR/.idle-ticks"; : >"$DUTY_DIR/.tick-held-ci"
   idle_ticks_account; idle_ticks_account; idle_ticks_account; idle_ticks_account; cat "$DUTY_DIR/.idle-ticks" ) >"$TMP/idle-out"
 t duty-981-a-ci-hold-is-not-idle 2 "$(cat "$TMP/idle-out")"
-t duty-981-the-hold-mark-is-cleared-each-tick 1 "$(grep -c '^rm -f "$DUTY_DIR/.tick-acted" "$DUTY_DIR/.tick-held-ci"$' "$W759_DUTY")"
+# duty.sh's own tick-start line, run: a hold from the last tick does not
+# outlive it, so a tick that holds nothing counts idle again.
+W981_START="$(grep -E '^rm -f "\$DUTY_DIR/\.tick-acted"' "$W759_DUTY")"
+( DUTY_DIR="$W759_HOME"; printf '2\n' >"$DUTY_DIR/.idle-ticks"; : >"$DUTY_DIR/.tick-held-ci"; : >"$DUTY_DIR/.tick-acted"
+  eval "$W981_START"; idle_ticks_account; cat "$DUTY_DIR/.idle-ticks" ) >"$TMP/idle-out"
+t duty-981-the-hold-mark-is-cleared-each-tick 3 "$(cat "$TMP/idle-out")"
 unset -f idle_ticks_account
 
 # ── #794 — the outside-repos attention alert, carried vs uncarried ──────────

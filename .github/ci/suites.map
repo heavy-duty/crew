@@ -19,7 +19,7 @@
 VERSION	artifact,install-lifecycle,install-manifest,cli-lifecycle,cli-reset,cli-host,host-engine,boot-gate,release,drill,drill-install,common/identity
 drills/*	none
 shared/bin/ready-push-check.sh	ready-push-check,builder
-shared/lib/ready-ci.sh	review,builder
+shared/lib/ready-ci.sh	review,builder,common
 shared/lib/jq/ready-ci.jq	review,builder
 shared/test/data/981-workflows/*	review
 shared/test/lib.sh	full
@@ -117,6 +117,7 @@ shared/bin/crew-service-outbox-watch.py	bus
 fleet-floor/server/floor/releaseguard.py	maintain,floor-no-browser
 fleet-floor/test/releaseguard.py	maintain
 fleet-floor/test/enginedown.py	maintain
+fleet-floor/test/cialerts.py	maintain
 fleet-floor/server/floor/fleet.py	floor-no-browser,bus
 fleet-floor/test/stub-box	floor-no-browser,cli-world
 fleet-floor/server/floor/queue.py	floor-no-browser,cli-world,maintain,cli-host

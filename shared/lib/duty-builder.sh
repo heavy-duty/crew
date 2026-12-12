@@ -921,9 +921,16 @@ _request_panel() {
   # pending both hold (wait, do not abandon — the next tick re-evaluates once the
   # check settles). The argued-exception (a red genuinely outside the PR) stays a
   # session judgement in fragment-round-rules.txt, never made here.
+  if ! declare -F ready_ci_signal >/dev/null; then
+    # shellcheck source=shared/lib/ready-ci.sh
+    source "$BUILDER_LIB_DIR/ready-ci.sh"
+  fi
   case "$check_state" in
     green|none) : ;;
-    *) log "$repo#$num: round answered but check at head is ${check_state:-unknown} — holding request (#45/#133)"; return 0 ;;
+    *) # A running check is a CI wait like the gate's below (#981): the tick
+       # is busy, so the box does not idle-stop while CI visibly runs.
+       if [ "$check_state" = pending ]; then READY_CI_WORD=pending; ready_ci_note_hold "$repo" "$num" "$gql_head"; fi
+       log "$repo#$num: round answered but check at head is ${check_state:-unknown} — holding request (#45/#133)"; return 0 ;;
   esac
   # The green verdict must be ABOUT the head we would request on. head-checks.jq
   # read one gh-pr-list snapshot and this loop read a later GraphQL one; if a
@@ -936,15 +943,11 @@ _request_panel() {
   # CI has actually run at this ready head and passed (ready-ci.sh), or none
   # ran within the grace — which ready_ci_signal logs. A hold that only waits
   # for CI marks the tick busy, so the host does not stop the box before CI
-  # settles (ready_ci_note_hold).
-  if ! declare -F ready_ci_signal >/dev/null; then
-    # shellcheck source=shared/lib/ready-ci.sh
-    source "$BUILDER_LIB_DIR/ready-ci.sh"
-  fi
+  # settles, for at most READY_CI_HOLD_HOURS (ready_ci_note_hold).
   ready_ci_signal "$repo" "$num" "$gql_head"
   case "$READY_CI_WORD" in
     green|expired) : ;;
-    *) ready_ci_note_hold
+    *) ready_ci_note_hold "$repo" "$num" "$gql_head"
        log "$repo#$num: round answered but CI has not run and passed on ready head ${gql_head:0:12} yet (${READY_CI_WORD}) — holding request (#981)"; return 0 ;;
   esac
   # The panel for THIS head (#761): risk-sized once per head, and the same

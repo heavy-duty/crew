@@ -170,7 +170,10 @@ t ctx-no-pr-of-mine-is-nothing "-" "$(wake_reason_ctx nobody "$HT_CTX_ROWS" 'rea
 HT_CTX_RV=$'P 10 2026-10-23T10:00:00Z me 0 rv ok red - - pending\nP 11 2026-10-23T10:00:00Z me 0 rv ok ok'
 t ctx-981-a-review-rests-on-the-reviewers-grade "pending" "$(wake_reason_ctx rv "$HT_CTX_RV" 'review#o/r#10')"
 t ctx-981-a-short-row-review-rests-on-nothing "-" "$(wake_reason_ctx rv "$HT_CTX_RV" 'review#o/r#11')"
-t ctx-981-a-pr-still-reads-the-coarse-column "ok/red" "$(wake_reason_ctx me "$HT_CTX_RV" 'pr#o/r#10')"
+# A pr# rests on the gate's grade too: the builder's gate holds the panel
+# request on it, so a stopped builder is woken when CI settles.
+t ctx-981-a-pr-rests-on-the-gates-grade-too "ok/red/pending" "$(wake_reason_ctx me "$HT_CTX_RV" 'pr#o/r#10')"
+t ctx-981-a-pr-with-no-grade-is-as-before "ok/ok" "$(wake_reason_ctx me "$HT_CTX_RV" 'pr#o/r#11')"
 t ctx-other-reasons-rest-on-nothing "-" "$(wake_reason_ctx me "$HT_CTX_ROWS" 'attention#o/r#5')"
 # The board read carries both, from gh's own fields.
 # #981: the reviewer's column, through wake_board_rows' own --jq program:
@@ -182,8 +185,8 @@ ht981_col() { # column pr-json -> that column of its row
       [ "$1" != pr ] || jq -r "$q" <<<"[$HT981_PR]"; }
     wake_board_rows o/r | awk -v c="$1" '$1 == "P" { print $c }' )
 }
-ht981_pr() { # draft requests-json rollup-json
-  jq -cn --argjson d "$1" --argjson q "$2" --argjson r "$3" '{number:40,updatedAt:"T",author:{login:"au"},isDraft:$d,
+ht981_pr() { # draft requests-json rollup-json [updatedAt]
+  jq -cn --argjson d "$1" --argjson q "$2" --argjson r "$3" --arg u "${4:-T}" '{number:40,updatedAt:$u,author:{login:"au"},isDraft:$d,
     reviewRequests:$q,mergeable:"MERGEABLE",statusCheckRollup:$r,labels:[],body:""}'
 }
 ht981_run() { # workflow name status conclusion [startedAt]
@@ -212,7 +215,18 @@ t board-981-housekeeping-is-not-ci "notrun notrun" "$(ht981_rv "[$HT981_HKRUN]")
 # grade does not (the LOW the reviewer's context once read).
 t board-981-coarse-red-is-not-the-reviewers "red green" \
   "$(ht981_col 8 "$(ht981_pr false "$HT981_Q" "[$HT981_GUARD,$HT981_HKX]")") $(ht981_rv "[$HT981_GUARD,$HT981_HKX]")"
-t board-981-no-request-no-grade - "$(ht981_rv "[$HT981_QUEUED]" false '[]')"
+# Every ready PR is graded: the builder's own gate holds its panel request
+# on the same grade before any review is requested.
+t board-981-a-ready-pr-without-requests-is-graded pending "$(ht981_rv "[$HT981_QUEUED]" false '[]')"
+# Red first: a failed check beside a running one is the builder's work.
+t board-981-red-before-pending red "$(ht981_rv "[$HT981_GUARD,$HT981_FAIL,$(ht981_run checks lint QUEUED '')]")"
+# A head where nothing ran reads `none` once it is older than the gate's
+# grace (the box has stopped waiting), so the context moves and a stopped
+# box is woken for it; a fresh one still reads notrun.
+t board-981-not-run-past-the-grace-is-none "none notrun" \
+  "$(ht981_col 11 "$(ht981_pr false "$HT981_Q" "[$HT981_SKIP]" 2020-01-01T00:00:00Z)") $(ht981_col 11 "$(ht981_pr false "$HT981_Q" "[$HT981_SKIP]" "$(date -u +%Y-%m-%dT%H:%M:%SZ)")")"
+t board-981-the-grace-is-the-gates "notrun" \
+  "$(READY_CI_GRACE_SECONDS=999999999 ht981_col 11 "$(ht981_pr false "$HT981_Q" "[$HT981_SKIP]" 2020-01-01T00:00:00Z)")"
 t board-981-a-draft-no-grade - "$(ht981_rv "[$HT981_QUEUED]" true)"
 t board-981-the-check-column-is-red-or-ok ok "$(ht981_col 8 "$(ht981_pr false "$HT981_Q" "[$HT981_QUEUED]")")"
 t board-read-asks-for-merge-state-and-checks 1 "$(grep -c 'json number,updatedAt,author,isDraft,reviewRequests,mergeable,statusCheckRollup' "$ROOT/shared/lib/host/wake.sh")"

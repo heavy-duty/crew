@@ -684,8 +684,9 @@ _review_check_evidence_list() {
 # `gh pr view` object read here, which the check evidence handed to the
 # session reuses:
 #   green     CI ran at this head and passed
-#   none      no CI ran at this head within the grace (ready-ci.sh logs it);
-#             never the rollup's word, which may be a stale green
+#   none      no CI ran at this head within the grace, counted from the
+#             review request (ready-ci.sh logs it); never the rollup's word,
+#             which may be a stale green
 #   draft     the PR went back to draft since the pulls page was read
 #   awaiting  no CI has run at the head yet
 #   red|pending  CI at the head failed, or has not finished
@@ -706,8 +707,8 @@ _review_pickup_state() {
   if [ "$(jq -r '.headRefOid // ""' 2>/dev/null <<<"$snap")" != "$head" ]; then
     REVIEW_PICKUP_STATE=moved; return 0
   fi
-  ready_ci_signal "$repo" "$num" "$head"
-  ready_ci_note_hold
+  ready_ci_signal "$repo" "$num" "$head" review
+  ready_ci_note_hold "$repo" "$num" "$head"
   case "$READY_CI_WORD" in
     green|red|pending|awaiting|draft|moved) REVIEW_PICKUP_STATE="$READY_CI_WORD" ;;
     expired) REVIEW_PICKUP_STATE=none ;;

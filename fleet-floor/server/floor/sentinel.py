@@ -39,6 +39,12 @@ Detectors, each from an incident the operator had to dig out by hand:
                         3 attempts failed, or no step ran (#985; floor/maintain.py)
     engine-blind        the engine's maintain notes unreadable (or fresh after
                         being moved aside); the engine-down findings stay open
+    no-pr-ci            a repository with no PR CI workflow at all, as a box's
+                        CI gate found it (#981; .ci-alerts): one per repository
+    ci-stuck            CI at one PR's head held a box past
+                        READY_CI_HOLD_HOURS (#981; .ci-alerts)
+    ci-state-unwritable a box whose CI gate could not record its state, so its
+                        grace and hold cap restart every tick (#981)
 """
 
 import json
@@ -156,6 +162,18 @@ def detect(fleets, state_dir, policy, now=None, was=None):
                         flag("unreachable", box, "critical",
                              "%s has not answered a pull for %d min" % (box, (now - _epoch(bad[1])) // 60),
                              {"failed_pulls": bad[0], "since": bad[1], "last_ok": p}, fleet)
+                for box, f in ci_alerts(conn, now):
+                    flag(f["kind"], f["subject"], "warn", f["what"], dict(f["evidence"], box=box), fleet, human=True)
+                for box in sorted(members):
+                    lines = [r[0] for r in conn.execute(
+                        "SELECT line FROM duty_log WHERE box=? ORDER BY n DESC LIMIT 200", (box,)).fetchall()]
+                    for line in lines:
+                        if "ready-ci: could not record" in line:
+                            flag("ci-state-unwritable", box, "warn",
+                                 "%s cannot record its CI gate's state: its grace and hold cap restart every tick" % box,
+                                 {"line": line}, fleet, human=True)
+                        if "duty run start" in line:
+                            break
                 conn.close()
             except Exception:                               # noqa: BLE001
                 pass
@@ -227,6 +245,28 @@ def detect(fleets, state_dir, policy, now=None, was=None):
     for m in maintain.findings(state_dir, fleets, now, was):
         flag(m["kind"], m["subject"], m["severity"], m["what"], m["evidence"], m["fleet"], human=m["human"])
     return found
+
+
+def ci_alerts(conn, now):
+    """The CI gate's alerts (#981): (box, finding) for each line of every
+    box's `.ci-alerts` (shared/lib/ready-ci.sh). The id is per repository for
+    no-pr-ci and per PR and head for ci-stuck, so boxes that saw the same
+    thing raise it once."""
+    out = []
+    for box, content in conn.execute(
+            "SELECT box, content FROM state_files WHERE name='.ci-alerts' ORDER BY box").fetchall():
+        for raw in (content or "").splitlines():
+            p = raw.split()
+            if len(p) >= 3 and p[0] == "no-ci":
+                out.append((box, {"kind": "no-pr-ci", "subject": p[1],
+                                  "what": "%s has no PR CI (ceremony workflows missing?)" % p[1],
+                                  "evidence": {"seen": _iso(int(p[2])) if p[2].isdigit() else p[2]}}))
+            elif len(p) >= 6 and p[0] == "stuck" and p[4].isdigit():
+                hours = max(0, int(now - int(p[4])) // 3600)
+                out.append((box, {"kind": "ci-stuck", "subject": "%s@%s" % (p[1], p[2][:12]),
+                                  "what": "CI for %s at %s has been %s for %dh" % (p[1], p[2][:12], p[3], hours),
+                                  "evidence": {"pr": p[1], "head": p[2], "since": _iso(int(p[4]))}}))
+    return out
 
 
 def run(fleets, state_dir, policy, now=None):

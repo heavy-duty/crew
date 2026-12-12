@@ -568,8 +568,17 @@ t p981-round-rules-undo-before-push 1 "$(grep -c 'FIRST return it to draft yours
 # no-check head green at once, and a head where CI skipped everything is not
 # green.
 t p981-prompts-no-free-draft-pushes 0 "$(grep -c 'draft pushes are free' "$SHARED/prompts/fragment-round-rules.txt")"
-t p981-build-no-check-is-not-green "0 1" "$(grep -c 'treats a no-check head as green' "$SHARED/prompts/build.txt") $(grep -c 'no check is not green' "$SHARED/prompts/build.txt")"
-t p981-round-rules-all-skipped-is-not-green 1 "$(grep -c 'a head where CI skipped or neutralled EVERYTHING' <<<"$RR981")"
+# Doctrine (BUILDER.md) keeps its green; the engine's longer wait is said as
+# a wait, never as "not green" (#981 round 3).
+B981="$(PROMPTS_DIR="$SHARED/prompts" render_prompt build.txt)"
+t p981-no-prompt-redefines-green "0 0" \
+  "$(grep -ciE 'not green at once|no check is not green|skipped or neutralled EVERYTHING' <<<"$RR981") $(grep -ciE 'no check is not green' <<<"$B981")"
+t p981-the-engine-wait-is-a-wait "1 1" \
+  "$(grep -c 'THE ENGINE WAITS LONGER THAN GREEN, and that is its wait, not another meaning of green' <<<"$RR981") $(grep -c 'the engine still waits about fifteen minutes for CI to run at the ready head before it requests' <<<"$B981")"
+# The flip-owed lane's deadlock: a draft whose CI skipped everything behind
+# its draft gate must be markable ready, or CI never runs at all.
+t p981-draft-gate-skips-may-be-marked-ready "1 1" \
+  "$(grep -c 'A draft whose only skips are the draft gate' <<<"$RR981") $(PROMPTS_DIR="$SHARED/prompts" render_prompt resume.txt | grep -c "a draft's skips from the draft gate .* are green, and marking ready is what runs that CI")"
 t p981-round-rules-ready-when-tests-pass 1 "$(grep -c 'mark ready only when the scope is complete and the tests you can run locally pass' <<<"$RR981")"
 t p981-round-rules-before-and-after-ceremony-645 1 "$(grep -c 'once heavy-duty/ceremony#645 ships, ceremony converts both' <<<"$RR981")"
 t p981-build-opens-draft 1 "$(grep -c 'gh pr create --draft' "$SHARED/prompts/build.txt")"
@@ -5067,9 +5076,9 @@ else
 fi
 t round-rules-no-builder-check-wait-ci-red clear "$r1"
 # ...with the one carve-out that keeps a CI-less repo from waiting forever for
-# a check that is never coming — since #981 the gate's grace, not "green at
-# once" (the same `expired` case as the gate above).
-if grep -qi 'a head with NO checks is not green at once either: the engine reads it as "no CI" only after a grace' "$SHARED/prompts/fragment-round-rules.txt"; then
+# a check that is never coming — the doctrine's green, unchanged by #981
+# (the engine's grace is its own wait, stated beside it).
+if grep -qi 'NO checks configured is green' "$SHARED/prompts/fragment-round-rules.txt"; then
   r1=carved
 else
   r1=MISSING
@@ -6393,6 +6402,11 @@ rc981_mark() { rm -f "$READY_CI_STATE_DIR/.tick-held-ci"; rc981 "$1" green >/dev
   [ -e "$READY_CI_STATE_DIR/.tick-held-ci" ] && echo busy || echo idle; }
 t p981-waiting-on-ci-is-busy "busy busy idle idle idle" \
   "$(rc981_mark pending) $(rc981_mark awaiting) $(rc981_mark red) $(rc981_mark draft) $(rc981_mark green)"
+# M1: a rollup still running holds before the gate is asked — and is a CI
+# wait too, so the box does not idle-stop while CI visibly runs.
+rm -f "$READY_CI_STATE_DIR/.tick-held-ci" "$READY_CI_STATE_DIR/.ready-ci-seen"
+t p981-a-running-rollup-holds-busy ":busy" \
+  "$(rc981 green pending):$([ -e "$READY_CI_STATE_DIR/.tick-held-ci" ] && echo busy || echo idle)"
 # P4: a hold that outlasts IDLE_TICKS_BEFORE_STOP (3) still requests once CI
 # goes green — the held ticks never counted idle, so the host never stopped
 # the box. duty.sh's per-tick order: clear the marks, act, account.
@@ -6407,6 +6421,21 @@ rc981_ticks() (
   printf '%s idle=%s then %s' "$out" "$(cat "$DUTY_DIR/.idle-ticks")" "$(rc981 green green)"
 )
 t p981-a-long-ci-hold-still-requests '||||| idle=0 then request:rev-a,label' "$(rc981_ticks)"
+# The cap (operator): past READY_CI_HOLD_HOURS on one PR+head the ticks
+# count idle again — the host may stop the box — but the request stays held,
+# and goes out when CI settles.
+rc981_capped() (
+  DUTY_DIR="$READY_CI_STATE_DIR"; rm -f "$DUTY_DIR/.ready-ci-seen" "$DUTY_DIR/.ci-alerts"; printf '0\n' >"$DUTY_DIR/.idle-ticks"
+  local at t0=1800000000 out=""
+  for at in 0 3600 14400 18000; do
+    rm -f "$DUTY_DIR/.tick-acted" "$DUTY_DIR/.tick-held-ci"
+    out="$out$(READY_CI_NOW=$((t0 + at)) rc981 pending green)|"
+    idle_ticks_account
+  done
+  printf '%sidle=%s stuck=%s then %s' "$out" "$(cat "$DUTY_DIR/.idle-ticks")" \
+    "$(grep -c '^stuck owner/repo#7 ' "$DUTY_DIR/.ci-alerts")" "$(READY_CI_NOW=$((t0 + 18060)) rc981 green green)"
+)
+t p981-past-the-cap-idle-but-still-held '||||idle=2 stuck=1 then request:rev-a,label' "$(rc981_capped)"
 # ...and through the real signal, not the stub: the head's ci workflow still
 # shows only its draft run (every job SKIPPED) beside the guards' SUCCESS — the
 # rollup reads green — and is held; once the ready run passes it is requested.
