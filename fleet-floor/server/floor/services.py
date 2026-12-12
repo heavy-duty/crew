@@ -209,6 +209,45 @@ def staged_path(role="mechanic", config_dir=None):
     return os.path.join(config_dir or CONFIG_DIR or "", "service", "%s-staged.json" % role)
 
 
+KEY_LINE_RE = re.compile(r"\A[^\x00-\x1f\x7f]{1,400}\Z")
+
+
+def mark_handed(role, key, config_dir=None):
+    """The ledger's one writer of `handed` (shared/lib/host/rolesvc.sh, THE
+    LEDGER): KEY, a staged item whose answer the engine accepted, recorded so
+    the host stages it no more. Under service/.failures.lock, as the host
+    reads it, and written whole by a rename, never appended in place. True
+    when it is on record; False when it could not be written (the host then
+    stages the item again: an answer twice, never none)."""
+    import fcntl
+    import tempfile
+    if role not in ROLES or not isinstance(key, str) or not KEY_LINE_RE.match(key):
+        return False
+    sd = os.path.dirname(staged_path(role, config_dir))
+    try:
+        with open(os.path.join(sd, ".failures.lock"), "a") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            path = os.path.join(sd, "handed")
+            try:
+                with open(path, encoding="utf-8") as f:
+                    have = [ln.rstrip("\n") for ln in f if ln.strip()]
+            except FileNotFoundError:
+                have = []
+            if key in have:
+                return True
+            fd, tmp = tempfile.mkstemp(prefix="handed.", dir=sd)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write("".join(k + "\n" for k in have + [key]))
+                os.replace(tmp, path)
+            except BaseException:
+                os.unlink(tmp)
+                raise
+            return True
+    except OSError:
+        return False
+
+
 def bus(on_accept, path=None, config_dir=None):
     """The floor's service collector: a bus.Bus over the configured service
     streams. Started only when a service is configured."""

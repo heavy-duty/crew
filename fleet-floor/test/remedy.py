@@ -245,6 +245,34 @@ try:
       ["box", "exec", "--user", "crew-svc-mechanic-host", "hostbox", "--", "/usr/bin/env", "-i",
        "PATH=/usr/bin:/bin", "/usr/bin/python3", "-I", "/opt/crew/shared/bin/crew-service-outbox-watch.py",
        "--dir", "/var/lib/crew-services/host/mechanic"], services.watch_command(KEY, run=tree_ok))
+    # The ledger's floor half (#994): the engine marks an accepted item handed,
+    # written whole under the host's lock; never a key that breaks a line.
+    lsd = os.path.join(MECH, "service")
+    os.makedirs(lsd, exist_ok=True)
+    t("mark-handed-records-a-key", (True, "a 1\n"),
+      (services.mark_handed("mechanic", "a 1"), open(os.path.join(lsd, "handed")).read()))
+    ino = os.stat(os.path.join(lsd, "handed")).st_ino
+    t("mark-handed-appends-by-a-rename", (True, "a 1\nb 2\n", True),
+      (services.mark_handed("mechanic", "b 2"), open(os.path.join(lsd, "handed")).read(),
+       os.stat(os.path.join(lsd, "handed")).st_ino != ino))
+    t("mark-handed-once", (True, "a 1\nb 2\n"),
+      (services.mark_handed("mechanic", "a 1"), open(os.path.join(lsd, "handed")).read()))
+    t("mark-handed-refuses-a-line-break-or-an-unknown-role", [False, False, False],
+      [services.mark_handed("mechanic", "x\ny"), services.mark_handed("mechanic", ""),
+       services.mark_handed("planner", "c 3")])
+    t("mark-handed-leaves-no-temp-file", ["handed"],
+      sorted(f for f in os.listdir(lsd) if f.startswith("handed")))
+    import fcntl
+    with open(os.path.join(lsd, ".failures.lock"), "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        import threading
+        res = []
+        th = threading.Thread(target=lambda: res.append(services.mark_handed("mechanic", "c 3")))
+        th.start(); th.join(0.5)
+        t("mark-handed-waits-for-the-host-s-lock", (True, []), (th.is_alive(), res))
+    th.join(5)
+    t("...and writes once it is free", ([True], "a 1\nb 2\nc 3\n"), (res, open(os.path.join(lsd, "handed")).read()))
+    shutil.rmtree(lsd)
     boxentry._mode = "stamp"
     t("stamp-mode-collects-no-service", [], services.keys())
     boxentry._mode = "user"

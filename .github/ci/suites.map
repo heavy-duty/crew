@@ -74,6 +74,7 @@ shared/lib/host/engine.sh	engine,host-tick,cli-lifecycle,service
 shared/lib/host/maintain.sh	maintain,host-tick,cli-lifecycle,service
 shared/lib/host/sched.sh	host-sched,host-tick,cli-fleets,cli-disk,mechanic-service
 shared/lib/host/mechsvc.sh	mechanic-service,host-sched,host-tick,cli-host
+shared/lib/host/rolesvc.sh	mechanic-service,host-sched,host-tick,cli-host
 shared/lib/host/policy.sh	host-sched,host-tick,cli-fleets,cli-disk
 shared/lib/host/backup.sh	cli-backup,cli-host,service
 shared/lib/host/wake.sh	host-tick,host-sched,cli-lifecycle

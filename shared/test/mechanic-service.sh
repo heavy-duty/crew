@@ -42,7 +42,8 @@ SECRET='sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123456789'
 # stdin in stdin.<n>; a wake records wake.argv, then, under MS_WAKE_HOLD,
 # waits for wake.release (a wake in flight for as long as the suite says),
 # and ends MS_WAKE_RC (0). A running box's staged fleet.conf lands in
-# conf.<box>; MS_BUSY: a duty holds its lock. root:
+# conf.<box>; MS_BUSY: a duty holds its lock. info's created_at is
+# <box>.created (a box `new` makes gets a fresh one). root:
 # each script in root.<n>.sh, answered "crew-install: ok" for the install
 # unless MS_INSTALL_FAIL.
 cat >"$SHIM/box" <<'EOF'
@@ -60,11 +61,12 @@ case "$cmd" in
   info)
     s="$(state_of "$1")"
     [ "$s" != absent ] || { echo "box: no such box: $1 (see 'box list')" >&2; exit 1; }
-    printf '[{"name":"%s","status":"%s"}]\n' "$1" "$s" ;;
+    printf '[{"name":"%s","status":"%s","created_at":"%s"}]\n' "$1" "$s" "$(cat "$MS_STATE/$1.created" 2>/dev/null || echo 2026-12-01T00:00:00Z)" ;;
   start) echo "start $1" >>"$MS_STATE/calls"; rm -f "$MS_STATE/$1.absent"; echo running >"$MS_STATE/$1.state" ;;
   down) echo "down $1" >>"$MS_STATE/calls"; echo stopped >"$MS_STATE/$1.state" ;;
   new) echo "new $*" >>"$MS_STATE/calls"; name=""; prev=""; for a in "$@"; do [ "$prev" = --name ] && name="$a"; prev="$a"; done
-       rm -f "$MS_STATE/$name.absent"; echo running >"$MS_STATE/$name.state" ;;
+       rm -f "$MS_STATE/$name.absent"; echo running >"$MS_STATE/$name.state"
+       echo "2026-12-12T00:00:$(count new)Z" >"$MS_STATE/$name.created" ;;
   root)
     n="$(count root)"; cat >"$MS_STATE/root.$n.sh"
     if grep -q 'crew-service-root.sh provision' "$MS_STATE/root.$n.sh"; then
@@ -722,5 +724,172 @@ else
   echo "SKIP ns-install: no user and mount namespace (or runuser, chroot, a root-owned /usr/bin/true) here — the install script is NOT run"
   [ "${GITHUB_ACTIONS:-}" != true ] || echo "::warning title=mechanic-service: install script not run::no unprivileged user and mount namespace on this runner — the ns-install checks were skipped"
 fi
+
+# ── the layer with a second role (#994): a fixture beside the mechanic ──────
+# rolesvc.sh is role-agnostic; the mechanic alone would leave its generic
+# parts untested. A fixture role, planner (a chair with no service of its
+# own), plugs in through CREW_SVC_FIXTURE: a descriptor with a ledger and a
+# cap of 2, and hooks reading asks.json. It runs first in SVC_ROLES.
+FIX="$TMP/fixture-role.sh"
+cat >"$FIX" <<'EOF'
+SVC_ROLES="planner mechanic"
+svc_role_planner() { SVC_IN=asks; SVC_ONE=ask; SVC_OUT=answers; SVC_STAGE=asks.json; SVC_LIST_JQ='[.asks[].key] | join(",")'; SVC_LEDGER=1; SVC_MAX=2; }
+plannersvc_items() { [ -z "${MS_ASKS_FAIL:-}" ] || return 1; cat "$MS_STATE/asks.json"; }
+plannersvc_unreadable() { echo "the asks could not be read"; }
+plannersvc_none() { echo "no ask waits"; }
+plannersvc_staged() { jq -c --arg home "$1" --argjson boxes "$2" '{home: $home, boxes: $boxes, asks: .}'; }
+plannersvc_wake_extra() { SVC_WAKE_EXTRA=(--fixture); SVC_WAKE_NOTE="fixture"; }
+EOF
+PSVC="$FLEETS/planner/service"
+asks() { local a o=""; for a in "$@"; do o="$o${o:+,}{\"key\":\"$a\",\"label\":\"$a\"}"; done; printf '[%s]\n' "$o" >"$STATE/asks.json"; }
+# The floor's half: the engine accepted the answer to KEY.
+accepted() { python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); from floor import services
+services.ROLES["planner"] = "host"; print(services.mark_handed("planner", sys.argv[2], sys.argv[3]))' "$ROOT/fleet-floor/server" "$1" "$FLEETS/planner"; }
+handed() { paste -sd' ' "$PSVC/handed" 2>/dev/null; }
+wait_asleep_p() { local _i pid; pid="$(cat "$PSVC/wake.pid" 2>/dev/null)"; [ -n "$pid" ] || return 0
+  for _i in $(seq 1 600); do kill -0 "$pid" 2>/dev/null || return 0; sleep 0.05; done; return 1; }
+fx() { CREW_SVC_FIXTURE="$FIX" capture "$@"; }
+pwakes() { local n; n="$(grep -c 'wake.sh planner' "$STATE/exec.log" 2>/dev/null)"; echo "${n:-0}"; }
+
+# A role is one word: a listed name with a hyphen is no role.
+t layer-a-hyphenated-role-is-none "1 0" \
+  "$(bash -c '. "$1"; SVC_ROLES="mech-anic mechanic"; svc_is_role mech-anic; printf "%s " $?; svc_is_role mechanic; echo $?' _ "$ROOT/shared/lib/host/rolesvc.sh")"
+
+capture planner init --repo o/plan --name plan-1
+t layer-fixture-the-planner-chair 0 "$RC"
+printf '%s' "$SECRET" | bash "$CLI" --fleet planner creds add agent planlogin claude >/dev/null 2>&1
+bash "$CLI" --fleet planner creds assign plan-1 agent:planlogin >/dev/null 2>&1
+# chair_cmd's gating: `service` only for a listed role.
+capture planner service
+t layer-service-is-refused-for-an-unlisted-role 2 "$RC"
+fx planner service
+t layer-service-answers-for-a-listed-role "0 1" "$RC $(grep -c '^planner service: off — the planner box answers asks' <<<"$OUT")"
+
+# init --service shares a box minted for another role, copying its record.
+echo running >"$STATE/crew-host.state"; rm -f "$STATE/crew-host.absent"
+MID="$(cat "$SVC/minted.crew-host.id")"
+t layer-the-mint-is-recorded-with-its-identity 2026-12-12T00:00:1Z "$MID"
+printf 'gone-box\n' >>"$SVC/minted"; echo x >"$SVC/minted.gone-box.id"
+reset
+fx planner init --service
+t layer-init-shares-a-box-minted-for-another-role "0 1" "$RC $(grep -cx 'PLANNER_SERVICE_BOX=crew-host' "$FLEETS/planner/fleet.conf")"
+t layer-init-copies-the-record "crew-host $MID" "$(cat "$PSVC/minted") $(cat "$PSVC/minted.crew-host.id")"
+t layer-init-prunes-a-record-whose-box-is-gone "crew-host" "$(paste -sd' ' "$SVC/minted")$([ ! -e "$SVC/minted.gone-box.id" ] || echo ' id-left')"
+t layer-init-provisions-its-own-role 1 "$(grep -lx '/opt/crew/shared/bin/crew-service-root.sh provision planner host' "$STATE"/root.*.sh | wc -l)"
+
+# The host passes, in SVC_ROLES's order, one wake a box: the planner's wake
+# held in flight, the mechanic waits for it.
+printf 'MECHANIC_SERVICE_BOX=crew-host\n' >>"$FLEETS/mechanic/fleet.conf"
+D7k="${D7/10:00:00Z/17:00:00Z}"; diags "[$D5,$D7k]"
+asks a1 a2 a3
+reset; rm -f "$STATE/wake.release"
+MS_WAKE_HOLD=1 fx tick
+wait_wake
+t layer-passes-run-in-svc-roles-order "planner mechanic" \
+  "$(grep -oE '^  (planner|mechanic) service:' <<<"$OUT" | awk '{print $1}' | paste -sd' ' -)"
+t layer-the-planner-is-woken-with-its-own-args 1 "$(grep -c '^  planner service: staged a1 a2 and woke it in crew-host as crew-svc-planner-host (fixture)$' <<<"$OUT")"
+t layer-the-cap-stages-two 1 "$(grep -c 'crew-service-wake.sh planner host --fixture$' "$STATE/wake.argv")"
+t layer-one-wake-a-box 1 "$(grep -c "^  mechanic service: the planner service's wake is running in crew-host (one wake a box) — woken once it ends$" <<<"$OUT")"
+t layer-the-mechanic-is-not-woken-beside-it 1 "$(grep -c 'crew-service-wake.sh' "$STATE/exec.log")"
+t layer-handing-is-on-record "a1 a2" "$(paste -sd' ' "$PSVC/handing")"
+# A reinstall for any role is refused while a wake runs from the tree.
+rm -f "$STATE"/root.*
+fx mechanic init --service
+t layer-init-refused-while-another-role-wakes "1 0" "$RC $(find "$STATE" -maxdepth 1 -name 'root.*.sh' | wc -l)"
+t layer-init-says-whose-wake 1 "$(grep -c "the planner service's wake is running in crew-host, from the tree this would replace — nothing installed" <<<"$OUT")"
+touch "$STATE/wake.release"; wait_asleep_p; rm -f "$STATE/wake.release"
+# A tick holding the host lock: init waits, then refuses.
+exec {HL}>>"$CREW_HOST_STATE_DIR/.host-maintenance.lock"; flock "$HL"
+CREW_SVC_INIT_LOCK_WAIT_S=1 fx mechanic init --service
+t layer-init-refused-under-the-host-lock "1 1" "$RC $(grep -c 'the host maintenance lock is held (a tick or another job) — nothing installed' <<<"$OUT")"
+exec {HL}>&-
+
+# THE LEDGER: the wake ended 0, but the floor accepted only a1. a2 is not
+# handed: the next pass counts the wake failed, and a2 stays eligible.
+t layer-a-wake-s-rc-marks-nothing "" "$(handed)"
+t layer-the-floor-marks-what-it-accepted True "$(accepted a1)"
+bash "$CLI" mechanic service off >/dev/null 2>&1
+reset
+fx tick
+t layer-an-unanswered-item-counts-as-a-failed-wake 1 "$(grep -c '^  planner service: its last wake ended 0 but left 1 of what it was handed unanswered — counted as a failed wake; they stay open and are staged again$' <<<"$OUT")"
+t layer-...and-backs-off 1 "$(grep -c '^  planner service: its last wake failed (1 in a row) — a2 a3 wait; backing off until' <<<"$OUT")"
+t layer-...its-handing-settled "absent a1" "$([ -e "$PSVC/handing" ] && echo left || echo absent) $(handed)"
+reset
+CREW_PLANNER_WAKE_BACKOFF="0 0 0 0" fx tick
+wait_wake; wait_asleep_p
+t layer-the-unanswered-one-is-staged-again 1 "$(grep -c '^  planner service: staged a2 a3 and woke it' <<<"$OUT")"
+accepted a2 >/dev/null; accepted a3 >/dev/null
+reset
+fx tick
+t layer-all-answered-none-waits-and-no-failure "1 0 0" \
+  "$(grep -c '^  planner service: no ask waits$' <<<"$OUT") $(grep -c 'counted as a failed wake' <<<"$OUT") $(svc_c="$(cat "$PSVC/wake.failures" 2>/dev/null)"; echo "${svc_c:-0}" | cut -d' ' -f1)"
+# Pruned to what is still open, written whole (a new file, not appended).
+INO="$(stat -c %i "$PSVC/handed")"
+asks a2 a4
+reset
+fx tick
+wait_wake; wait_asleep_p
+t layer-the-ledger-keeps-only-open-items a2 "$(handed)"
+t layer-...rewritten-by-a-rename 1 "$([ "$(stat -c %i "$PSVC/handed")" != "$INO" ] && echo 1 || echo 0)"
+t layer-a-new-item-is-staged 1 "$(grep -c '^  planner service: staged a4 and woke it' <<<"$OUT")"
+# Read under the lock: no lock, nothing staged.
+accepted a4 >/dev/null; asks a2 a4 a5
+reset
+MS_FLOCK_FAIL=1 fx tick
+t layer-no-lock-nothing-staged "1 0" "$(grep -c "^  planner service: could not read its ledger under $PSVC/.failures.lock — nothing staged$" <<<"$OUT") $(pwakes)"
+# The handing write is checked: not on record, not woken.
+rm -f "$PSVC/handing"; mkdir -p "$PSVC/handing/x"
+reset
+fx tick
+t layer-an-unwritten-handing-is-not-woken "1 0" "$(grep -c "^  planner service: cannot write $PSVC/handing — not woken$" <<<"$OUT") $(pwakes)"
+rm -rf "$PSVC/handing"
+# A person's retry clears the ledger: every open item is staged afresh.
+fx planner service retry
+t layer-retry-clears-the-ledger 0 "$([ -e "$PSVC/handed" ] && echo 1 || echo 0)"
+
+# The KillMode loop covers every listed role: the planner's box, up, is
+# staged with its switch overridden.
+echo running >"$STATE/plan-1.state"; rm -f "$STATE/conf.plan-1"
+reset
+MS_KILLMODE=control-group fx tick
+t layer-killmode-the-second-role-s-box-answers "" "$(sed -n 's/^PLANNER_SERVICE_BOX=//p' "$STATE/conf.plan-1" 2>/dev/null | tail -1)"
+t layer-killmode-...its-staging-names-the-switch-then-overrides 2 "$(grep -c '^PLANNER_SERVICE_BOX=' "$STATE/conf.plan-1" 2>/dev/null || echo 0)"
+echo stopped >"$STATE/plan-1.state"
+
+# The minted record and the box's identity: a record from before identities
+# is trusted once and takes the box's; a box made again under the name (a
+# new identity) is refused, and the stale records pruned.
+rm -f "$PSVC/minted.crew-host.id"
+reset
+fx planner init --service
+t layer-a-legacy-record-is-trusted-once "0 $MID" "$RC $(cat "$PSVC/minted.crew-host.id")"
+echo 2026-12-31T00:00:00Z >"$STATE/crew-host.created"
+reset
+fx planner init --service
+t layer-a-box-of-another-identity-is-refused "1 1" "$RC $(grep -c 'crew-host was not minted by crew for the service' <<<"$OUT")"
+t layer-...its-records-are-pruned "0 0" "$({ grep -cx crew-host "$PSVC/minted"; grep -cx crew-host "$SVC/minted"; } | paste -sd' ' -)"
+
+# The switch is written under the fleet definition's .config.lock, held from
+# its read to its rename (#1022): a `crew config set` that read fleet.conf
+# first and writes it while the lock is held keeps its line, and the switch
+# write that waited for it reads that line in.
+PC="$FLEETS/planner/fleet.conf"
+printf 'PLANNER_SERVICE_BOX=crew-host\n' >>"$PC"
+exec {CL}>>"$FLEETS/planner/.config.lock"; flock "$CL"
+BEFORE="$(cat "$PC")"
+# (The writer's lock descriptor is not inherited: a child holding it would
+# hold the lock itself.)
+( exec {CL}>&-; CREW_SVC_FIXTURE="$FIX" bash "$CLI" planner service off >"$TMP/off.out" 2>&1 ) & OFFPID=$!
+for _ in $(seq 1 60); do kill -0 "$OFFPID" 2>/dev/null || break; sleep 0.05; done
+{ printf '%s\n' "$BEFORE"; echo 'RACED_KEY=1'; } >"$PC.cs" && mv -f "$PC.cs" "$PC"
+exec {CL}>&-
+wait "$OFFPID"
+t layer-the-switch-write-waits-for-the-config-lock "1 0" "$(grep -cx RACED_KEY=1 "$PC") $(grep -c '^PLANNER_SERVICE_BOX=' "$PC")"
+# A symlinked fleet.conf is followed, never replaced.
+mv "$PC" "$TMP/planner.conf.real"; ln -s "$TMP/planner.conf.real" "$PC"
+printf 'PLANNER_SERVICE_BOX=crew-host\n' >>"$TMP/planner.conf.real"
+fx planner service off
+t layer-the-switch-write-follows-a-linked-conf "link 0 1" \
+  "$([ -L "$PC" ] && echo link) $(grep -c '^PLANNER_SERVICE_BOX=' "$TMP/planner.conf.real") $(grep -cx RACED_KEY=1 "$TMP/planner.conf.real")"
 
 suite_finish

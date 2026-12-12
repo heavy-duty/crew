@@ -75,8 +75,14 @@ source "$CREW_ROOT/shared/lib/host/policy.sh"
 # shellcheck source=shared/lib/host/sched.sh
 source "$CREW_ROOT/shared/lib/host/sched.sh"
 # The mechanic as a service (#994): its switch, its staging and its wake.
+# shellcheck source=shared/lib/host/rolesvc.sh
+source "$CREW_ROOT/shared/lib/host/rolesvc.sh"
 # shellcheck source=shared/lib/host/mechsvc.sh
 source "$CREW_ROOT/shared/lib/host/mechsvc.sh"
+# The suite's fixture role (shared/test/mechanic-service.sh): a descriptor and
+# hooks the role-agnostic layer is driven with beside the mechanic.
+# shellcheck disable=SC1090
+[ -z "${CREW_SVC_FIXTURE:-}" ] || source "$CREW_SVC_FIXTURE"
 # The floor's operator logins, one per person (#923).
 # shellcheck source=shared/lib/host/operators.sh
 source "$CREW_ROOT/shared/lib/host/operators.sh"
@@ -1808,11 +1814,14 @@ stage_fleet_definition() { # BOX
     # The planner's autonomy and planning hour (#938), from the host's policy.
     printf '\n# Staged from the host policy (host.conf, #938).\n'
     printf 'PLANNER_AUTONOMY="%s"\nPLANNER_PLAN_HOUR="%s"\nMECHANIC_AUTONOMY="%s"\n' "$(policy_value PLANNER_AUTONOMY)" "$(policy_value PLANNER_PLAN_HOUR)" "$(policy_value MECHANIC_AUTONOMY)"
-    # The mechanic as a service whose wake the tick's unit would kill (#994):
-    # the box answers instead, so its duty is not told to stand down.
-    if [ -n "$(mechsvc_box "$CONFIG_DIR")" ] && [ -n "$(mechsvc_killmode_why)" ]; then
-      printf '\n# The mechanic service cannot be woken (the tick unit'"'"'s KillMode): this box answers.\nMECHANIC_SERVICE_BOX=\n'
-    fi
+    # A role as a service whose wake the tick's unit would kill (#994): the
+    # box answers instead, so its duty is not told to stand down.
+    local _svr
+    for _svr in $SVC_ROLES; do
+      if [ -n "$(svc_box "$_svr" "$CONFIG_DIR")" ] && [ -n "$(svc_killmode_why)" ]; then
+        printf '\n# The %s service cannot be woken (the tick unit'"'"'s KillMode): this box answers.\n%s_SERVICE_BOX=\n' "$_svr" "${_svr^^}"
+      fi
+    done
   } >"$runtime_conf"
   # Resolved ONCE and held in a variable, not called inline twice. A box with a
   # selection gets a generated file (registry_seed, above), so an inline call
@@ -4190,23 +4199,23 @@ chair_cmd() {
           [ ! -f "$dir/fleet.roster" ] || echo "  reads beside it: $(CONFIG_DIR="$dir" planner_watch_repos | paste -sd' ' -)"
           echo "  autonomy: $(policy_value PLANNER_AUTONOMY) · daily plan at $(policy_value PLANNER_PLAN_HOUR):00 · trusted minters: $(policy_value TRUSTED_MINTERS)" ;;
         sentinel) sentinel_py list --state "$HOST_STATE_DIR" ;;
-        mechanic) echo "  autonomy: $(policy_value MECHANIC_AUTONOMY)"; [ ! -f "$dir/fleet.roster" ] || mechsvc_status "$dir" | sed 's/^/  /' ;;
+        mechanic) echo "  autonomy: $(policy_value MECHANIC_AUTONOMY)"; [ ! -f "$dir/fleet.roster" ] || svc_status mechanic "$dir" | sed 's/^/  /' ;;
       esac
       return 0 ;;
     init) shift ;;
     service|retire)
-      [ "$chair" = mechanic ] || usage_error "unknown argument '$sub' (usage: $(synopsis_of "$chair"))"
-      [ -f "$dir/fleet.roster" ] || die "the mechanic: none on this host — crew mechanic init makes it"
+      svc_is_role "$chair" || usage_error "unknown argument '$sub' (usage: $(synopsis_of "$chair"))"
+      [ -f "$dir/fleet.roster" ] || die "the $chair: none on this host — crew $chair init makes it"
       case "$sub:${2:-}:${3:-}" in
-        service::) mechsvc_status "$dir" ;;
-        service:off:) mechsvc_off "$dir" ;;
-        service:retry:) mechsvc_retry "$dir" ;;
+        service::) svc_status "$chair" "$dir" ;;
+        service:off:) svc_off "$chair" "$dir" ;;
+        service:retry:) svc_retry "$chair" "$dir" ;;
         retire::)
-          # Drained as the mechanic fleet's own member: its store, its door.
+          # Drained as the chair fleet's own member: its store, its door.
           if [ "$(cd "$CONFIG_DIR" 2>/dev/null && pwd -P)" != "$(cd "$dir" && pwd -P)" ]; then
-            CREW_FLEET_WALK=1 CREW_CONFIG_DIR="$dir" exec "$CREW_ROOT/cli/crew" mechanic retire
+            CREW_FLEET_WALK=1 CREW_CONFIG_DIR="$dir" exec "$CREW_ROOT/cli/crew" "$chair" retire
           fi
-          mechsvc_retire "$dir" ;;
+          svc_retire "$chair" "$dir" ;;
         *) usage_error "usage: $(synopsis_of "$chair")" ;;
       esac
       return ;;
@@ -4219,16 +4228,16 @@ chair_cmd() {
       --name) need_value "$@"; name="$2"; shift 2 ;;
       --size) need_value "$@"; size="$2"; shift 2 ;;
       --login) need_value "$@"; login="$2"; shift 2 ;;
-      --service) [ "$chair" = mechanic ] || usage_error "--service is the mechanic's (usage: $(synopsis_of "$chair"))"; service=1; shift ;;
-      --box) [ "$chair" = mechanic ] || usage_error "--box is the mechanic's (usage: $(synopsis_of "$chair"))"; need_value "$@"; svcbox="$2"; shift 2 ;;
+      --service) svc_is_role "$chair" || usage_error "--service is for a chair that runs as a service ($SVC_ROLES) (usage: $(synopsis_of "$chair"))"; service=1; shift ;;
+      --box) svc_is_role "$chair" || usage_error "--box is for a chair that runs as a service ($SVC_ROLES) (usage: $(synopsis_of "$chair"))"; need_value "$@"; svcbox="$2"; shift 2 ;;
       *) usage_error "unknown argument '$1' (usage: $(synopsis_of "$chair"))" ;;
     esac
   done
   [[ "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$ ]] || usage_error "--repo is owner/repo, not '$repo'"
   case "$size" in s|m|l|xl) ;; *) usage_error "--size is s, m, l or xl" ;; esac
-  # The mechanic as a service (#994) on a chair that exists: its member and
-  # home stay as they are; only the service is set up.
-  if [ "$service" -eq 1 ] && [ -f "$dir/fleet.roster" ]; then mechsvc_init_as "$dir" "$svcbox"; return; fi
+  # A chair as a service (#994) that exists: its member and home stay as
+  # they are; only the service is set up.
+  if [ "$service" -eq 1 ] && [ -f "$dir/fleet.roster" ]; then svc_init_as "$chair" "$dir" "$svcbox"; return; fi
   validate_profiles "$agent" "$chair"
   if [ ! -f "$dir/fleet.roster" ]; then
     CREW_FLEET_WALK=1 "$CREW_ROOT/cli/crew" init --fleet "$chair" || die "could not make the $chair's fleet"
@@ -4252,26 +4261,29 @@ chair_cmd() {
     fi
   fi
   if [ "$service" -eq 1 ]; then
-    # The mechanic as a service (#994): its box is never brought up; the
+    # A chair as a service (#994): its box is never brought up; the
     # member's line keeps its agent and its pool login for the service.
-    mechsvc_init_as "$dir" "$svcbox"
+    svc_init_as "$chair" "$dir" "$svcbox"
     return
   fi
   echo "next: crew --fleet $chair up $name, then its credentials (crew --fleet $chair creds assign $name …); its login needs issue write on $repo$([ "$chair" = planner ] && echo " and every project repository"), nothing more"
 }
 
-# mechsvc_init_as MDIR BOX — mechsvc_init run as the mechanic fleet (its
-# store, its door): it stages and drains the mechanic box. cli/crew
+# svc_init_as ROLE DIR BOX — svc_init run as the role's chair fleet (its
+# store, its door): it stages and drains the role's box. cli/crew
 # re-executes so when the caller is another fleet, as retire does.
-mechsvc_init_as() {
-  if [ "$(cd "$CONFIG_DIR" 2>/dev/null && pwd -P)" != "$(cd "$1" && pwd -P)" ]; then
-    CREW_FLEET_WALK=1 CREW_CONFIG_DIR="$1" exec "$CREW_ROOT/cli/crew" mechanic init --service --box "$2"
+svc_init_as() {
+  if [ "$(cd "$CONFIG_DIR" 2>/dev/null && pwd -P)" != "$(cd "$2" && pwd -P)" ]; then
+    CREW_FLEET_WALK=1 CREW_CONFIG_DIR="$2" exec "$CREW_ROOT/cli/crew" "$1" init --service --box "$3"
   fi
-  mechsvc_init "$1" "$2"
+  svc_init "$1" "$2" "$3"
 }
 
+# svc_passes DRY — every role service's host pass, in SVC_ROLES's order.
+svc_passes() { local r; for r in $SVC_ROLES; do svc_pass "$r" "${1:-0}"; done; }
+
 # The walk's host section: the host pass, then the sentinel over what it left.
-sched_then_sentinel() { sched_host_pass "$@"; sentinel_pass "${2:-0}"; mechsvc_pass "${2:-0}"; remedy_pass "${2:-0}"; }
+sched_then_sentinel() { sched_host_pass "$@"; sentinel_pass "${2:-0}"; svc_passes "${2:-0}"; remedy_pass "${2:-0}"; }
 
 # crew sentinel — the sentinel chair (#941): its open findings, or init.
 cmd_sentinel() { command -v python3 >/dev/null 2>&1 || die "python3 is required for 'crew sentinel'"; chair_cmd sentinel "$@"; }
@@ -6034,20 +6046,20 @@ tick_run() { # DRY_RUN
   fleet_id="$(sched_fleet_id)"; fidx="$(sched_fleet_index "$fleet_id")"
   local planner_home="" svc_box=""
   [ "$fleet_id" != "$SCHED_PLANNER_FLEET" ] || planner_home="$(production_registry | head -1)"
-  # The mechanic as a service (#994): while its switch names a box, the
-  # mechanic box is never woken nor a candidate — the service answers.
-  [ "$fleet_id" != mechanic ] || svc_box="$(mechsvc_box "$CONFIG_DIR")"
+  # A chair as a service (#994): while its switch names a box, the chair's
+  # box is never woken nor a candidate — the service answers.
+  ! svc_is_role "$fleet_id" || svc_box="$(svc_box "$fleet_id" "$CONFIG_DIR")"
   # ...unless the tick's unit would kill every wake (KillMode, #994): then
-  # the service cannot answer, and the mechanic box does, as with the switch
+  # the service cannot answer, and the chair's box does, as with the switch
   # unset — its staging says so (stage_fleet_definition), so its duty answers.
   local svc_broken=""
-  if [ -n "$svc_box" ] && svc_broken="$(mechsvc_killmode_why)" && [ -n "$svc_broken" ]; then
-    echo "  the mechanic service in $svc_box cannot be woken ($svc_broken) — the mechanic box answers meanwhile"
+  if [ -n "$svc_box" ] && svc_broken="$(svc_killmode_why)" && [ -n "$svc_broken" ]; then
+    echo "  the $fleet_id service in $svc_box cannot be woken ($svc_broken) — the $fleet_id box answers meanwhile"
     svc_box=""
   fi
   # A box re-staged for it (below) is marked so, once; the marks go once the
   # service can be woken again (or is off), so a later breakage re-stages.
-  [ "$fleet_id" != mechanic ] || [ -n "$svc_broken" ] || rm -f "$CONFIG_DIR"/service/restaged.*
+  ! svc_is_role "$fleet_id" || [ -n "$svc_broken" ] || rm -f "$CONFIG_DIR"/service/restaged.*
   if [ -z "$run" ]; then
     run="$(sched_run_new)" || die "cannot create the host scheduler's run under $(sched_dir)"
     own_run=1
@@ -6061,10 +6073,10 @@ tick_run() { # DRY_RUN
       # Never woken, never a candidate; a box found up (started by hand) is
       # staged the switch and stopped once idle — the box's own idle-stop,
       # which a chair's box otherwise never has.
-      echo "  $name: the mechanic runs as a service in $svc_box — its box is not woken"
+      echo "  $name: the $fleet_id runs as a service in $svc_box — its box is not woken"
       case "$(box_state "$name")" in
         running)
-          if mechsvc_standdown "$name" "$dry" | sed 's/^/  /' && [ "$dry" -eq 0 ]; then stopped=$((stopped + 1)); running=$((running - 1)); fi ;;
+          if svc_standdown "$fleet_id" "$name" "$dry" | sed 's/^/  /' && [ "$dry" -eq 0 ]; then stopped=$((stopped + 1)); running=$((running - 1)); fi ;;
         frozen) echo "  $name: paused (frozen) — left alone; crew resume, and the next tick stops it" ;;
       esac
       continue
@@ -6317,7 +6329,7 @@ tick_run() { # DRY_RUN
     rm -rf -- "$run"
     started=$SCHED_STARTED; held=$((held + SCHED_HELD)); running=$((running + SCHED_STARTED))
     sentinel_pass "$dry"
-    mechsvc_pass "$dry"
+    svc_passes "$dry"
     remedy_pass "$dry"
   fi
   echo "tick: started $started, woke $woke, held $held, stopped $stopped, vetoed $vetoed, nothing-for $quiet; running $running of $FLEET_MAX_RUNNING"
