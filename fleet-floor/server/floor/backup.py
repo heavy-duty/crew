@@ -6,7 +6,7 @@ it needs around restic, stdlib only:
 
     backup.py stage   --stage <dir> --tree fleets=<dir> --tree state=<dir> [--file host/<name>=<path> ...]
     backup.py verify  --root <dir> [--live fleets=<dir> --live state=<dir>]
-    backup.py record  --state <dir> --op run|prune|check|restore --ok 0|1 [--error <text>] [--snapshot <id>]
+    backup.py record  --state <dir> --op run|prune|check|restore --ok 0|1 [--error <text>] [--snapshot <id>] [--tag <tag>]
     backup.py status  --state <dir> [--json]
 
 STAGE builds the tree restic snapshots. Every SQLite database (found by its
@@ -250,18 +250,42 @@ def load_status(state_dir):
         return None
 
 
-def record(state_dir, op, ok, error="", snapshot="", now=None):
+DRILL_TAG = "crew-drill"
+
+
+def _real(st):
+    """Whether the status holds any record of the host's own backups."""
+    return any(st.get(k) for k in OPS) or bool(st.get("last_success"))
+
+
+def record(state_dir, op, ok, error="", snapshot="", now=None, tag=""):
     now = now or time.time()
     st = load_status(state_dir) or {}
     entry = {"at": _iso(now), "ok": bool(ok), "error": "" if ok else (error or "failed")[:300]}
     if snapshot:
         entry["snapshot"] = snapshot
-    st[op] = entry
-    if op == "run" and ok:
-        st.setdefault("first_success", entry["at"])
-        st["last_success"] = entry["at"]
-        if snapshot:
-            st["last_snapshot"] = snapshot
+    # The snapshot tag the op ran under: crew, or crew-drill for the release
+    # drill's (#991), so a record says which kind of backup it was.
+    if tag:
+        entry["tag"] = tag
+    # A drill op is kept apart, under "drill": it never stands in for the
+    # host's own record, its last success or its findings, so a drill run can
+    # never silence a real host's alert (#991 review). A drill-mode REFUSAL is
+    # tagged "crew" by backup.sh, so it does alert.
+    if tag == DRILL_TAG:
+        drill = st.setdefault("drill", {})
+        drill[op] = entry
+        if op == "run" and ok:
+            drill["last_success"] = entry["at"]
+            if snapshot:
+                drill["last_snapshot"] = snapshot
+    else:
+        st[op] = entry
+        if op == "run" and ok:
+            st.setdefault("first_success", entry["at"])
+            st["last_success"] = entry["at"]
+            if snapshot:
+                st["last_snapshot"] = snapshot
     d = os.path.dirname(status_path(state_dir))
     os.makedirs(d, exist_ok=True)
     tmp = status_path(state_dir) + ".tmp"
@@ -282,7 +306,8 @@ def findings(state_dir, now=None):
     status.json) has none: the timer is enabled only once backups are set up."""
     now = now or time.time()
     st = load_status(state_dir)
-    if st is None:
+    # Drill records alone (a drill's scratch host) are no host backup at all.
+    if st is None or not _real(st):
         return []
     out = []
     last = st.get("last_success")
@@ -341,6 +366,10 @@ def status_lines(state_dir, now=None):
             continue
         lines.append("  %-8s %-7s %s%s" % (op, "ok" if e.get("ok") else "FAILED", e.get("at"),
                                           "" if e.get("ok") else " — " + (e.get("error") or "")))
+    for op in OPS:
+        e = (st.get("drill") or {}).get(op)
+        if e:
+            lines.append("  drill %-8s %-7s %s (crew-drill; not this host's backups)" % (op, "ok" if e.get("ok") else "FAILED", e.get("at")))
     found = findings(state_dir, now)
     for f in found:
         lines.append("ALERT %s backup:%s — %s" % (f["severity"], f["subject"], f["what"]))
@@ -392,7 +421,8 @@ def main(argv):
         state, op = _opt(rest, "--state"), _opt(rest, "--op")
         if not state or op not in OPS:
             raise SystemExit("backup.py record: --state and --op run|prune|check|restore are required")
-        record(state, op, _opt(rest, "--ok") == "1", _opt(rest, "--error"), _opt(rest, "--snapshot"))
+        record(state, op, _opt(rest, "--ok") == "1", _opt(rest, "--error"), _opt(rest, "--snapshot"),
+               tag=_opt(rest, "--tag"))
         return 0
     if verb == "status":
         state = _opt(rest, "--state")

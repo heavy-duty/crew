@@ -138,6 +138,16 @@ jobs:
           # Fails rather than warns: the namespace checks must not silently stop running.
           if unshare -r -m true; then echo "user and mount namespaces: available"
           else echo "::error title=user namespaces::still unavailable after the sysctl — the namespace checks would skip"; exit 1; fi
+      # The restore drill and the drill leg against a real local restic
+      # repository, not the suites' stub (#991). CREW_TEST_RESTIC=real makes
+      # either suite fail when no restic is on PATH, so CI cannot fall back to
+      # the stub unnoticed.
+      - name: restic for the backup drill
+        if: matrix.suite == 'cli-backup' || matrix.suite == 'drill-backup'
+        run: |
+          .github/ci/fetch-restic.sh "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >>"$GITHUB_PATH"
+          echo "CREW_TEST_RESTIC=real" >>"$GITHUB_ENV"
       - run: .github/ci/run-suite.sh "${{ matrix.suite }}"
 
   ci-shell:

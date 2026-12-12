@@ -256,6 +256,15 @@ v="${DRILL_CHAIRS_VERDICT:-ok a silent box diagnosed, remedied, run by the host}
 exit "${DRILL_CHAIRS_RC:-0}"
 CHAIRS
 chmod +x "$HARNESS/rehearsal-chairs.sh"
+# The backup leg (#991): the same channel, its own verdict.
+cat >"$HARNESS/rehearsal-backup.sh" <<'BACKUP'
+#!/usr/bin/env bash
+printf 'backup\n' >>"${DRILL_SECTION_LOG:-/dev/null}"
+v="${DRILL_BACKUP_VERDICT:-ok backup: the drill bucket checks clean}"; [ "$v" = - ] && v=""
+[ -z "${REHEARSAL_BACKUP_STATUS:-}" ] || [ -z "$v" ] || printf '%s\n' "$v" >>"$REHEARSAL_BACKUP_STATUS"
+exit "${DRILL_BACKUP_RC:-0}"
+BACKUP
+chmod +x "$HARNESS/rehearsal-backup.sh"
 
 round_run() {  # <script> <roles> <ref>
   local script="$1" roles="$2" ref="$3"
@@ -339,7 +348,7 @@ t drill-tree-record-names-head 1 \
   "$(grep -cF "## drilled source: $SECOND (tree $SOURCE)" <<<"$tree_out")"
 t drill-tree-phase-zero-names-head 1 \
   "$(grep -cF "phase 0: crew at $SECOND (tree $SOURCE), static checks" <<<"$tree_out")"
-t drill-record-enumerates-all-declared-legs 19 \
+t drill-record-enumerates-all-declared-legs 20 \
   "$(grep -c '^## leg \(executed\|not-executed\) ' <<<"$tree_out")"
 t drill-record-names-browser-exclusion 1 \
   "$(grep -c '^## leg not-executed browser  (skip; --no-app)' <<<"$tree_out")"
@@ -449,7 +458,7 @@ t w842-a-serial-round-calls-no-incus 0 "$(grep -c . "$W842_LOG")"
 t w776-parallel-heartbeat-names-who-is-still-running 1 \
   "$(grep -c '^== --parallel: still running: triage' <<<"$w776_out" | awk '{print ($1 >= 1)}')"
 t w776-parallel-wall-time-line 1 \
-  "$(grep -cE '^## wall time: triage [0-9]+m[0-9]{2}s · builder [0-9]+m[0-9]{2}s · reviewer [0-9]+m[0-9]{2}s · workspaces [0-9]+m[0-9]{2}s · service [0-9]+m[0-9]{2}s · planner [0-9]+m[0-9]{2}s · chairs [0-9]+m[0-9]{2}s · total [0-9]+m[0-9]{2}s \(roles in parallel\)$' <<<"$w776_out")"
+  "$(grep -cE '^## wall time: triage [0-9]+m[0-9]{2}s · builder [0-9]+m[0-9]{2}s · reviewer [0-9]+m[0-9]{2}s · workspaces [0-9]+m[0-9]{2}s · service [0-9]+m[0-9]{2}s · planner [0-9]+m[0-9]{2}s · chairs [0-9]+m[0-9]{2}s · backup [0-9]+m[0-9]{2}s · total [0-9]+m[0-9]{2}s \(roles in parallel\)$' <<<"$w776_out")"
 t w776-parallel-round-is-green 1 "$(grep -cx 'rc=0' <<<"$w776_out")"
 # #783: each role is told which roles tick alongside it.
 t w783-parallel-each-role-hears-its-siblings "builder:triage reviewer|reviewer:triage builder|triage:builder reviewer" \
@@ -463,7 +472,7 @@ w776_out="$(DRILL_SIBLINGS_LOG="$W783_SIBS" DRILL_SLEEP_triage=0.6 w776_round --
 t w776-sequential-keeps-role-order "triage builder" "$(awk '{print $1}' "$ROLE_LOG" | paste -sd' ' -)"
 t w783-sequential-roles-have-no-siblings "builder:|triage:" "$(sort "$W783_SIBS" | paste -sd'|' -)"
 t w776-sequential-wall-time-line 1 \
-  "$(grep -cE '^## wall time: triage [0-9]+m[0-9]{2}s · builder [0-9]+m[0-9]{2}s · workspaces [0-9]+m[0-9]{2}s · service [0-9]+m[0-9]{2}s · planner [0-9]+m[0-9]{2}s · chairs [0-9]+m[0-9]{2}s · total [0-9]+m[0-9]{2}s$' <<<"$w776_out")"
+  "$(grep -cE '^## wall time: triage [0-9]+m[0-9]{2}s · builder [0-9]+m[0-9]{2}s · workspaces [0-9]+m[0-9]{2}s · service [0-9]+m[0-9]{2}s · planner [0-9]+m[0-9]{2}s · chairs [0-9]+m[0-9]{2}s · backup [0-9]+m[0-9]{2}s · total [0-9]+m[0-9]{2}s$' <<<"$w776_out")"
 
 # #845: the host's memory, read before boxes are minted on it. The functions
 # first, driven directly…
@@ -882,9 +891,9 @@ t drill-phase2-records-browser-executed 1 \
 t drill-phase2-records-app-armed-on-its-own-box 1 \
   "$(grep -c "^## leg executed app-armed  (ok; agreement compared; the round's own box" \
     <<<"$phase2_out")"
-t drill-phase2-failure-invokes-config-and-app $'config\napp\napp\nworkspaces\nservice' "$(cat "$SECTION_LOG")"
+t drill-phase2-failure-invokes-config-and-app $'config\napp\napp\nworkspaces\nservice\nbackup' "$(cat "$SECTION_LOG")"
 t drill-phase2-summary-counts-eight-passed 1 \
-  "$(grep -cE '^## section states: 10 passed, 1 failed, [0-9]+ skipped/not-run$' <<<"$phase2_out")"
+  "$(grep -cE '^## section states: 11 passed, 1 failed, [0-9]+ skipped/not-run$' <<<"$phase2_out")"
 
 if armed_out="$(DRILL_ROLE_LOG="$ROLE_LOG" DRILL_INSTALL_LOG="$INSTALL_LOG" \
     DRILL_SECTION_LOG="$SECTION_LOG" DRILL_REMOTE="$REMOTE" \
@@ -1217,8 +1226,11 @@ done
 t drill-preinstall-skips-app-by-role-install 1 \
   "$(grep -cF 'SKIPPED    app  (generated pass blocked by role install: no installed drill box)' \
     <<<"$preinstall_out")"
-t drill-preinstall-invokes-no-independent-section 0 \
-  "$(wc -l <"$SECTION_LOG" | tr -d ' ')"
+# Every independent leg but `backup`, which needs no box (#991 review).
+t drill-preinstall-invokes-no-independent-section-but-backup backup \
+  "$(paste -sd' ' "$SECTION_LOG")"
+t drill-preinstall-backup-is-not-blocked-by-role-install 1 \
+  "$(grep -c '^## leg executed backup  (ok; ' <<<"$preinstall_out")"
 if summary_count_matches_rows "$preinstall_out"; then r1=equal; else r1=MISMATCH; fi
 t drill-preinstall-summary-counts-every-row equal "$r1"
 
@@ -1541,7 +1553,7 @@ runbook_prose_legs() {  # the enumerating sentence, read to its blank line
     | grep -oE '`[a-z][a-z-]*`' | tr -d '`' | sort -u
 }
 
-t drill-runbook-harness-declares-legs 19 "$(runbook_harness_legs | n)"
+t drill-runbook-harness-declares-legs 20 "$(runbook_harness_legs | n)"
 t drill-runbook-documents-every-declared-leg '' \
   "$(comm -23 <(runbook_harness_legs) <(runbook_documented_legs) | paste -sd, -)"
 t drill-runbook-documents-no-undeclared-leg '' \
@@ -1556,7 +1568,7 @@ t drill-runbook-prose-list-matches-declaration '' \
 # this issue's own finding. Both the census and the runbook go stale silently,
 # so the assertion above has to red on a declaration it has never seen.
 MUTATED_ALL="$TMP/rehearsal-all-extra-leg.sh"
-sed 's/^  installer config app browser app-armed fleet workspaces floor-provision service planner chairs teardown$/  installer config app browser app-armed fleet workspaces floor-provision service planner chairs teardown newleg/' \
+sed 's/^  installer config app browser app-armed fleet workspaces floor-provision service planner chairs backup teardown$/  installer config app browser app-armed fleet workspaces floor-provision service planner chairs backup teardown newleg/' \
   "$ROOT/drill/rehearsal-all.sh" >"$MUTATED_ALL"
 t drill-runbook-extra-leg-mutation-applied 1 \
   "$(sed -n '/^declare -a DECLARED_LEGS=(/,/^)/p' "$MUTATED_ALL" \
@@ -5549,7 +5561,7 @@ t w814-one-script-runs-both-legs-once 1 "$(grep -cx workspaces "$SECTION_LOG")"
 t w814-the-leg-is-driven-from-the-drilled-roster 1 \
   "$(grep -cFx -- '--boxes crew-drill-reviewer --agent claude --legs workspaces floor-provision|keep=1|creds=' "$WS_LOG_F")"
 t w814-each-row-once 2 "$(grep -cE '^##   .*  (workspaces|floor-provision)  ' <<<"$ws_out")"
-t w814-the-wall-time-names-the-section 1 "$(grep -cE '^## wall time: .*· workspaces [0-9]+m[0-9]{2}s · (service [0-9]+m[0-9]{2}s · )?(planner [0-9]+m[0-9]{2}s · )?(chairs [0-9]+m[0-9]{2}s · )?total' <<<"$ws_out")"
+t w814-the-wall-time-names-the-section 1 "$(grep -cE '^## wall time: .*· workspaces [0-9]+m[0-9]{2}s · (service [0-9]+m[0-9]{2}s · )?(planner [0-9]+m[0-9]{2}s · )?(chairs [0-9]+m[0-9]{2}s · )?(backup [0-9]+m[0-9]{2}s · )?total' <<<"$ws_out")"
 ws_out="$(DRILL_WS_VERDICT='FAIL a pause reached crew-drill-reviewer' DRILL_WS_RC=0 ws_round)"
 t w814-a-fail-verdict-reds-the-round 1 "$(grep -cx 'rc=1' <<<"$ws_out")"
 t w814-the-fail-names-why 1 "$(grep -c '^## leg executed workspaces  (FAIL; a pause reached crew-drill-reviewer)$' <<<"$ws_out")"
@@ -5642,6 +5654,34 @@ t w822-fast-leaves-it-out 1 "$(grep -c '^## leg not-executed service  (skip; --f
 t w822-the-leg-uses-scratch-names-only 0 \
   "$(grep -nE '(^|[^-])/etc/crew([^-]|$)|/var/lib/crew([^-]|$)|--user crew([^-]|$)|crew-floor\.service' "$ROOT/drill/rehearsal-service.sh" | grep -vE ':[0-9]+:\s*#' | grep -c . || true)"
 t w822-the-leg-is-documented 1 "$(runbook_documented_legs | grep -cx service)"
+
+# --- #991: the backup leg's row ----------------------------------------------------
+: >"$SECTION_LOG"
+bk_out="$(ws_round)"
+t w991-backup-row-is-executed 1 \
+  "$(grep -c '^## leg executed backup  (ok; a snapshot to the drill bucket, restored and verified (every database ok, rows as backed up), pruned and checked)$' <<<"$bk_out")"
+t w991-backup-runs-once 1 "$(grep -cx backup "$SECTION_LOG")"
+t w991-backup-runs-after-chairs-before-teardown 1 \
+  "$(awk '/^## leg executed chairs /{c=NR} /^## leg executed backup /{b=NR} /^## leg [a-z-]+ teardown /{d=NR} END{print (c && b && d && c<b && b<d) ? 1 : 0}' <<<"$bk_out")"
+bk_out="$(DRILL_BACKUP_VERDICT="skip backup: the leg ran — needs the drill bucket's credentials in /etc/crew/backup.env (the PR's operator steps)" ws_round)"
+t w991-no-credentials-is-incomplete 1 "$(grep -c "^## leg not-executed backup  (INCOMPLETE; leg skipped a reading: backup: the leg ran — needs the drill bucket's credentials in /etc/crew/backup.env" <<<"$bk_out")"
+t w991-...and-the-round-is-not-green 0 "$(grep -cx 'rc=0' <<<"$bk_out" || true)"
+bk_out="$(DRILL_BACKUP_VERDICT='FAIL backup: ...with the tables and rows it was backed up with — expected [a] got [b]' ws_round)"
+t w991-a-fail-reds-the-round 1 "$(grep -c '^## leg executed backup  (FAIL; backup: ...with the tables and rows it was backed up with' <<<"$bk_out")"
+t w991-...exit-1 1 "$(grep -cx 'rc=1' <<<"$bk_out")"
+bk_out="$(DRILL_BACKUP_VERDICT=- ws_round)"
+t w991-a-leg-with-no-verdict-is-incomplete 1 "$(grep -c '^## leg not-executed backup  (INCOMPLETE; the leg reached no case)$' <<<"$bk_out")"
+: >"$SECTION_LOG"
+bk_out="$(ws_round --no-backup-drill)"
+t w991-opt-out-is-a-skip 1 "$(grep -c '^## leg not-executed backup  (skip; --no-backup-drill)$' <<<"$bk_out")"
+t w991-opt-out-runs-nothing 0 "$(grep -cx backup "$SECTION_LOG" || true)"
+: >"$ROLE_LOG"; : >"$SECTION_LOG"
+bk_out="$(w776_round --legs backup)"
+t w991-legs-backup-stands-alone 1 "$(grep -c '^== --legs backup: every selected leg stands on its own — the role sections do not run$' <<<"$bk_out")"
+t w991-...no-role-section-ran 0 "$(grep -c . "$ROLE_LOG" || true)"
+t w991-...the-leg-reads-ok 1 "$(grep -c '^##   ok         backup' <<<"$bk_out")"
+t w991-...exits-0 1 "$(grep -cx 'rc=0' <<<"$bk_out")"
+t w991-the-leg-is-documented 1 "$(runbook_documented_legs | grep -cx backup)"
 
 # --- #917: a check the engine skipped on a failed GitHub read -------------
 #

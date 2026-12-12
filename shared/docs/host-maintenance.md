@@ -1350,7 +1350,19 @@ recorded at backup time. The live store's row count is printed beside each,
 since the live store has grown since the backup. Any failure exits 1 and opens
 nothing, so read the `FAIL` line. Delete the scratch dir afterwards.
 `shared/test/cli-backup.sh` runs the same drill against a local repository in
-CI.
+CI, with a real restic (#991). The release drill's `backup` leg
+(`drill/rehearsal-backup.sh`, `shared/docs/rehearsal.md`) runs `run`, this
+restore, `prune` and `check` against a real drill bucket and records the
+outcome in the drill record. Its snapshots are tagged `crew-drill` under the
+host `crew-drill-<hostname>` (`CREW_BACKUP_DRILL=1`), so this host's `prune`,
+`restore` and `snapshots`, which all select `--tag crew`, never touch one.
+Drill mode is refused unless `backup.drill`, beside `backup.env`, is the
+caller's, writable by its owner alone, and names exactly the repository
+`backup.env` sets. Every drill op prints `DRILL MODE`, and `status.json`
+records each op's tag. Drill records are kept apart, under `drill`: they
+never count as the host's last success and open no finding, so a drill run
+cannot silence a real alert. A refused drill-mode op is recorded as the
+host's own (tag `crew`), so it does alert.
 
 **Restoring a host for real.** Set up `/etc/crew/backup.env` and the password
 file on the new host as above. Stop the service: `systemctl stop 'crew-*.timer' crew-floor.service`. A replacement

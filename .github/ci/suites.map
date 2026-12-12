@@ -76,7 +76,7 @@ shared/lib/host/maintain.sh	maintain,host-tick,cli-lifecycle,service
 shared/lib/host/sched.sh	host-sched,host-tick,cli-fleets,cli-disk,mechanic-service
 shared/lib/host/mechsvc.sh	mechanic-service,host-sched,host-tick,cli-host
 shared/lib/host/policy.sh	host-sched,host-tick,cli-fleets,cli-disk
-shared/lib/host/backup.sh	cli-backup,cli-host,service
+shared/lib/host/backup.sh	cli-backup,drill-backup,cli-host,service
 shared/lib/host/wake.sh	host-tick,host-sched,cli-lifecycle
 shared/lib/host/disk.sh	cli-disk,host-sched,host-tick,cli-host,cli-reset
 shared/lib/host/sleep.sh	cli-disk,host-sched,host-tick,cli-host,cli-reset
@@ -84,15 +84,15 @@ shared/lib/host/sleep-preserve.sh	cli-disk
 shared/lib/host/pool-holders.sh	cli-disk
 shared/lib/host/*	host-tick,cli-lifecycle
 fleet-floor/server/probe.sh	floor-no-browser,cli-store,host-tick,release,cli-disk
-cli/crew	mechanic-service,cli-lifecycle,cli-reset,cli-store,cli-fleets,cli-world,host-sched,box-entry,service,host-tick,common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,floor-no-browser,pool,cli-backup,cli-disk,maintain
-drill/*	drill,install-drill,drill-teardown,box-entry,drill-provision,drill-creds,rehearsal-legs,rehearsal-notify,drill-install,host-engine
+cli/crew	mechanic-service,cli-lifecycle,cli-reset,cli-store,cli-fleets,cli-world,host-sched,box-entry,service,host-tick,common,rehearsal-legs,rehearsal-notify,host-engine,drill-install,builder-flow,cli-host,install-manifest,floor-no-browser,pool,cli-backup,drill-backup,cli-disk,maintain
+drill/*	drill,drill-backup,install-drill,drill-teardown,box-entry,drill-provision,drill-creds,rehearsal-legs,rehearsal-notify,drill-install,host-engine
 install.sh	install-lifecycle,artifact,install-drill,service,install-manifest
 shared/install.sh	install-lifecycle,artifact,install-drill,boot-gate,host-engine,install-manifest,drill-install,bus
 dist/*	artifact,install-lifecycle
 fleet-floor/server/floor/boxentry.py	floor-no-browser,box-entry
 fleet-floor/server/floor/sentinel.py	host-sched,floor-no-browser,cli-backup,cli-disk,maintain
 fleet-floor/server/floor/disk.py	cli-disk,host-sched,floor-no-browser
-fleet-floor/server/floor/backup.py	cli-backup,host-sched,floor-no-browser
+fleet-floor/server/floor/backup.py	cli-backup,drill-backup,host-sched,floor-no-browser
 fleet-floor/server/floor/pressure.py	host-sched,floor-no-browser
 fleet-floor/server/floor/store.py	floor-no-browser,host-tick,host-sched,cli-reset,cli-store,cli-lifecycle,bus,cli-disk
 fleet-floor/server/floor/bus.py	bus,floor-no-browser,maintain,cli-host

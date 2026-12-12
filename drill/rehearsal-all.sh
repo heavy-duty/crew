@@ -26,9 +26,10 @@
 # its own fixture mid-tick cannot red this one.
 #
 #   --legs a,b,…        run only these legs (the role sections run too, unless every
-#                       named leg stands on its own: today only `service`)
+#                       named leg stands on its own: `service`, `planner`, `chairs`, `backup`)
 #   --only-failed LOG   run only the legs LOG read FAIL or INCOMPLETE, and
 #                       print the rest of LOG's leg states beside the result
+#   --no-backup-drill   leave out the backup leg (#991: a real drill bucket, as root)
 #   --model NAME        the model every member the round writes runs (#915);
 #                       haiku unless named, nothing for a profile offering none
 #
@@ -81,6 +82,9 @@ PROVISION_DRILL=1
 SERVICE_DRILL=1
 PLANNER_DRILL=1
 CHAIRS_DRILL=1
+# The backup leg (#991): crew backup run, restore and verify, prune and check
+# against the drill bucket the operator configured on this host.
+BACKUP_DRILL=1
 # Section A's installer driver runs once, against the first role box this
 # session actually reached. It acquires the same tree/ref as the role drills.
 # That box is also the config phase's box, on purpose — and the two phases only
@@ -167,6 +171,7 @@ while [ $# -gt 0 ]; do
     --no-service-drill) SERVICE_DRILL=0; shift ;;
     --no-planner-drill) PLANNER_DRILL=0; shift ;;
     --no-chairs-drill) CHAIRS_DRILL=0; shift ;;
+    --no-backup-drill) BACKUP_DRILL=0; shift ;;
     --app-boxes) APP_ARGS+=(--boxes "$2"); shift 2 ;;
     --app-allow-control) APP_ARGS+=(--allow-control); shift ;;
     --app-roster) APP_ROSTER="$2"; shift 2 ;;
@@ -181,7 +186,7 @@ while [ $# -gt 0 ]; do
     # haiku unless named. Exported, so each section's roster carries it.
     --model) export DRILL_MODEL="$2"; shift 2 ;;
     *) echo "usage: drill/rehearsal-all.sh [--agent <name>] [--roles \"triage builder reviewer\"] [--tree <path>] [--remote <url>] [--ref <git-ref>] [--quick]"
-       echo "         [--reuse] [--keep] [--no-app] [--no-config-drill] [--no-install-drill] [--no-resume-drill] [--no-attention-drill] [--no-attention-audit-drill] [--no-release-drill] [--no-hygiene-drill] [--no-notify-drill] [--no-breaker-drill] [--no-fleet-drill] [--no-workspaces-drill] [--no-floor-provision-drill] [--no-service-drill] [--no-planner-drill] [--no-chairs-drill] [--app-boxes \"a b\"] [--app-allow-control]"
+       echo "         [--reuse] [--keep] [--no-app] [--no-config-drill] [--no-install-drill] [--no-resume-drill] [--no-attention-drill] [--no-attention-audit-drill] [--no-release-drill] [--no-hygiene-drill] [--no-notify-drill] [--no-breaker-drill] [--no-fleet-drill] [--no-workspaces-drill] [--no-floor-provision-drill] [--no-service-drill] [--no-planner-drill] [--no-chairs-drill] [--no-backup-drill] [--app-boxes \"a b\"] [--app-allow-control]"
        echo "         [--app-roster <path>] [--no-app-armed-self] [--app-shots <dir>] [--parallel] [--fast] [--legs a,b,...] [--only-failed <log>] [--model <name>] [--creds gh:<name>[,gh:<name>],agent:<name>[,tg:<name>]]"; exit 1 ;;
   esac
 done
@@ -233,7 +238,7 @@ fi
 if [ -n "$LEGS" ]; then
   RESUME_DRILL=0 ATTENTION_DRILL=0 ATTENTION_AUDIT_DRILL=0 RELEASE_DRILL=0
   HYGIENE_DRILL=0 BREAKER_DRILL=0 NOTIFY_DRILL=0 INSTALL_DRILL=0
-  CONFIG_DRILL=0 APP=0 FLEET_DRILL=0 WORKSPACES_DRILL=0 PROVISION_DRILL=0 SERVICE_DRILL=0 PLANNER_DRILL=0 CHAIRS_DRILL=0 KEEP=1
+  CONFIG_DRILL=0 APP=0 FLEET_DRILL=0 WORKSPACES_DRILL=0 PROVISION_DRILL=0 SERVICE_DRILL=0 PLANNER_DRILL=0 CHAIRS_DRILL=0 BACKUP_DRILL=0 KEEP=1
   for leg in ${LEGS//,/ }; do
     case "$leg" in
       hygiene) HYGIENE_DRILL=1 ;;
@@ -252,6 +257,7 @@ if [ -n "$LEGS" ]; then
       service) SERVICE_DRILL=1 ;;
       planner) PLANNER_DRILL=1 ;;
       chairs) CHAIRS_DRILL=1 ;;
+      backup) BACKUP_DRILL=1 ;;
       teardown) KEEP=0 ;;
       *) echo "drill/rehearsal-all.sh: --legs: '$leg' is not a declared leg" >&2; exit 1 ;;
     esac
@@ -261,9 +267,9 @@ fi
 # change is read by the legs it touches, not a 35-minute three-role round
 # (#753, operator 2026-11-26; #860). A standalone leg installs and mints what it
 # reads by itself and acts on no role's box: today only `service`, which
-# stands up its own scratch crew and box. A leg is added to this list only
+# stands up its own scratch crew and box (and `backup`, its own scratch host). A leg is added to this list only
 # once it is checked to read nothing a role section left behind.
-STANDALONE_LEGS=" service planner chairs "
+STANDALONE_LEGS=" service planner chairs backup "
 LEGS_STANDALONE=0
 if [ -n "$LEGS" ]; then
   LEGS_STANDALONE=1
@@ -519,12 +525,13 @@ PROVISION_STATUS="$(mktemp)"
 SERVICE_STATUS="$(mktemp)"
 PLANNER_STATUS="$(mktemp)"
 CHAIRS_STATUS="$(mktemp)"
+BACKUP_STATUS="$(mktemp)"
 # One row per independently runnable leg. The final record is checked against
 # this list before it is printed: adding a leg here without wiring a result is
 # therefore a visible red row, never an absence that looks like coverage.
 declare -a DECLARED_LEGS=(
   hygiene breaker resume attention attention-audit release notify
-  installer config app browser app-armed fleet workspaces floor-provision service planner chairs teardown
+  installer config app browser app-armed fleet workspaces floor-provision service planner chairs backup teardown
 )
 
 leg_is_declared() {
@@ -585,6 +592,7 @@ cleanup_role_hygiene_files() {
   [ -z "${SERVICE_STATUS:-}" ] || rm -f -- "$SERVICE_STATUS"
   [ -z "${PLANNER_STATUS:-}" ] || rm -f -- "$PLANNER_STATUS"
   [ -z "${CHAIRS_STATUS:-}" ] || rm -f -- "$CHAIRS_STATUS"
+  [ -z "${BACKUP_STATUS:-}" ] || rm -f -- "$BACKUP_STATUS"
   # A round interrupted inside the self-armed pass (#789) must not leave its
   # box armed or skewed: the stage says what was changed, and only that is
   # undone. Here and not under a second trap, for the reason given above.
@@ -1529,6 +1537,29 @@ elif [ "$CHAIRS_DRILL" -eq 1 ]; then
   TIMINGS+=("chairs $((SECONDS - section_start))")
 else
   SUMMARY+=("skip       chairs   ($(omitted --no-chairs-drill))")
+fi
+
+# The backup leg (#991): `crew backup run`, `restore --to` a root-owned mktemp
+# dir with its verification lines graded, `prune` and `check`, as root, against
+# the drill bucket in /etc/crew/backup.env and marked by /etc/crew/backup.drill.
+# The host it backs up is a scratch one the leg seeds and removes; it mints no
+# box and reads nothing a role left, so unlike the legs above it runs whether
+# or not a role reached a box. Without passwordless sudo, restic, or a marked
+# drill bucket, its reading is a skip and the row is INCOMPLETE.
+if [ "$BACKUP_DRILL" -eq 1 ]; then
+  echo
+  echo "############################################################"
+  echo "## backups — run, restore and verify, prune, check against the drill bucket (#991)"
+  echo "############################################################"
+  section_start=$SECONDS
+  : >"$BACKUP_STATUS"
+  REHEARSAL_BACKUP_STATUS="$BACKUP_STATUS" "$HERE/rehearsal-backup.sh"
+  rc=$?
+  workspaces_row backup "$BACKUP_STATUS" "$rc" \
+    "a snapshot to the drill bucket, restored and verified (every database ok, rows as backed up), pruned and checked"
+  TIMINGS+=("backup $((SECONDS - section_start))")
+else
+  SUMMARY+=("skip       backup  ($(omitted --no-backup-drill))")
 fi
 
 # Validate the declaration/result agreement before teardown decides whether a
