@@ -57,13 +57,79 @@ _checkout_recovered() { # $1=state-file $2=dir [$3=message]
   fi
 }
 
+# THE HOST COPY (#1024). When the fleet reads through the host
+# (HOST_MIRROR=1 in the fleet.conf the host stages), the host feeds this box a
+# REPLICA of each repository (shared/bin/crew-mirror-recv.sh, at
+# $DUTY_DIR/mirror/<owner>/<name>.git), and a checkout reads that and never
+# GitHub: it is cloned from the replica (a local clone, so instant at any
+# size), and `url.<replica>.insteadOf https://github.com/<repo>.git` sends
+# every fetch of origin there — `git fetch`, `origin/main`, worktrees and
+# readers of origin's configured URL work as before. Pushes keep GitHub until
+# #1024's second PR: origin's pushurl is the same repository spelled without
+# `.git`, which no insteadOf rewrites, and the fork is not fetched by
+# `fetch --all`. With the switch off, a checkout wired so is put back.
+checkout_mirror_on() { [ "${HOST_MIRROR:-}" = 1 ]; }
+checkout_replica() { printf '%s/mirror/%s.git\n' "$DUTY_DIR" "$1"; }
+CHECKOUT_PR_REFSPEC='+refs/pull/*/head:refs/remotes/origin/pr/*'
+
+_checkout_mirror_wire() { # DIR REPO REPLICA
+  local dir="$1" repo="$2" replica="$3" gh_url="https://github.com/$2.git"
+  git -C "$dir" remote set-url origin "$gh_url" || return 1
+  git -C "$dir" config --local "url.$replica.insteadOf" "$gh_url" || return 1
+  git -C "$dir" config --local remote.origin.pushurl "https://github.com/$repo" || return 1
+  grep -qxF -- "$CHECKOUT_PR_REFSPEC" <<<"$(git -C "$dir" config --local --get-all remote.origin.fetch)" \
+    || git -C "$dir" config --local --add remote.origin.fetch "$CHECKOUT_PR_REFSPEC" || return 1
+  git -C "$dir" config --local crew.mirror-repo "$repo" || return 1
+  _checkout_mirror_fork "$dir"
+}
+
+# _checkout_mirror_fork DIR — `fetch --all` reads the replica only: the fork
+# is GitHub. Set once the fork remote exists (ensure_main_clone adds it).
+_checkout_mirror_fork() {
+  checkout_mirror_on || return 0
+  git -C "$1" remote get-url fork >/dev/null 2>&1 || return 0
+  git -C "$1" config --local remote.fork.skipFetchAll true
+}
+
+_checkout_mirror_unwire() { # DIR
+  local dir="$1" repo
+  repo="$(git -C "$dir" config --local --get crew.mirror-repo 2>/dev/null)" || return 0
+  git -C "$dir" config --local --remove-section "url.$(checkout_replica "$repo")" 2>/dev/null || true
+  git -C "$dir" config --local --unset remote.origin.pushurl 2>/dev/null || true
+  git -C "$dir" config --local --unset-all remote.origin.fetch '^\+refs/pull/' 2>/dev/null || true
+  git -C "$dir" config --local --unset remote.fork.skipFetchAll 2>/dev/null || true
+  git -C "$dir" for-each-ref --format='delete %(refname)' refs/remotes/origin/pr | git -C "$dir" update-ref --stdin 2>/dev/null || true
+  git -C "$dir" remote set-url origin "https://github.com/$repo.git" || return 1
+  git -C "$dir" config --local --unset crew.mirror-repo
+  log "checkout: $dir reads GitHub again (HOST_MIRROR is off)"
+}
+
 ensure_checkout() {
-  local repo="$1" dir="$2" state br dirt age condition
+  local repo="$1" dir="$2" state br dirt age condition replica=""
   state="$(_checkout_state_file "$dir")"
+  if checkout_mirror_on; then
+    replica="$(checkout_replica "$repo")"
+    if ! git -C "$replica" rev-parse -q --verify HEAD >/dev/null 2>&1; then
+      _checkout_report "$state" "mirror-unfed:$repo" \
+        "checkout: $repo is read through the host's copy (HOST_MIRROR=1) and this box has no replica of it yet — waiting for the host's first feed"
+      return 1
+    fi
+  fi
   if [ ! -d "$dir/.git" ]; then
-    gh repo clone "$repo" "$dir" -- --quiet || { warn "clone of $repo failed"; return 1; }
+    if [ -n "$replica" ]; then
+      { git clone --quiet "$replica" "$dir" && _checkout_mirror_wire "$dir" "$repo" "$replica" \
+          && git -C "$dir" fetch --quiet origin; } \
+        || { warn "clone of $repo from the host's copy failed"; return 1; }
+    else
+      gh repo clone "$repo" "$dir" -- --quiet || { warn "clone of $repo failed"; return 1; }
+    fi
     _checkout_recovered "$state" "$dir"
   else
+    if [ -n "$replica" ]; then
+      _checkout_mirror_wire "$dir" "$repo" "$replica" || warn "checkout: $dir could not be pointed at the host's copy"
+    else
+      _checkout_mirror_unwire "$dir" || warn "checkout: $dir could not be pointed back at GitHub"
+    fi
     git -C "$dir" fetch --quiet --all --prune || warn "fetch failed in $dir"
     br="$(git -C "$dir" symbolic-ref --short -q HEAD || true)"
     dirt="$(git -C "$dir" status --porcelain 2>/dev/null || true)"
@@ -141,6 +207,7 @@ ensure_main_clone() {
     && [ "${cached_repo%%/*}" = "$ME" ]; then
     _checkout_recovered "$state" "$dir" \
       "checkout: $dir has a valid fork remote again; head repository recovered"
+    _checkout_mirror_fork "$dir"
     return 0
   fi
 
@@ -193,6 +260,7 @@ ensure_main_clone() {
     _checkout_recovered "$state" "$dir" \
       "checkout: $dir has a valid fork remote again; head repository recovered"
   fi
+  _checkout_mirror_fork "$dir"
 }
 
 # validate_sha SHA — full 40-hex object id. Short SHAs broke submit gates

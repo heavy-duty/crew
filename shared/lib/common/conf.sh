@@ -40,6 +40,22 @@ load_conf() {
     source "$CONF_DIR/roles/$role.conf"
   done
   export PATH="${BOT_PATH_PREPEND:+$BOT_PATH_PREPEND:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  gh_shim_path
+}
+
+# gh_shim_path — a fleet that reads through the host (HOST_MIRROR=1, #1024)
+# has `gh` first on PATH as crew-gh.sh: the reads it knows go to the engine
+# as typed operations, the rest to the box's own gh.
+# Off, the shim directory is gone and PATH is as it was.
+gh_shim_path() {
+  local shim="$DUTY_DIR/.gh-shim"
+  if [ "${HOST_MIRROR:-}" != 1 ]; then
+    rm -rf -- "$shim" 2>/dev/null || true
+    return 0
+  fi
+  [ -x "$BIN_DIR/crew-gh.sh" ] || { warn "HOST_MIRROR=1 but $BIN_DIR/crew-gh.sh is missing — gh reads GitHub directly"; return 0; }
+  mkdir -p "$shim" && ln -sfn "$BIN_DIR/crew-gh.sh" "$shim/gh" || return 0
+  case ":$PATH:" in *":$shim:"*) ;; *) export PATH="$shim:$PATH" ;; esac
 }
 
 # roster_model_of ROSTER BOX — the `model=` token on BOX's roster line, or

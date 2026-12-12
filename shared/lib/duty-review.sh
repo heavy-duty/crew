@@ -133,7 +133,10 @@ _review_git_operation_in_progress() {
 
 _review_remote_repo() { # $1=checkout -> owner/repo
   local url
-  url="$(git -C "$1" remote get-url origin 2>/dev/null)" || return 1
+  # The configured URL, not `remote get-url`: a checkout reading through the
+  # host's copy (#1024) fetches from a local replica by insteadOf, and its
+  # origin is still the GitHub repository.
+  url="$(git -C "$1" config --get remote.origin.url 2>/dev/null)" || return 1
   url="${url%.git}"
   case "$url" in
     https://github.com/*) printf '%s\n' "${url#https://github.com/}" ;;

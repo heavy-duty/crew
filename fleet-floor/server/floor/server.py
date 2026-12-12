@@ -780,14 +780,18 @@ def serve(bind, port, user, password, interval):
         # maintainer's `merge-approved` asks ceremony's merge gate and presses
         # merge on its word (floor/merge.py).
         if bus.enabled():
-            from floor import ask, maintain, merge, rerun
+            from floor import ask, ghread, maintain, merge, rerun
             rerun.register()
             merge.register()
             ask.register()
+            # A member's gh reads, when its fleet reads through the host
+            # (#1024, HOST_MIRROR=1): answered with its own pool entry.
+            ghread.register()
             fleet.on_box_up.append(bus.Bus(on_accept=[maintain.asks().from_message,
                                                       rerun.on_message,
                                                       merge.on_message,
-                                                      ask.on_message]).start().poke)
+                                                      ask.on_message,
+                                                      ghread.on_message]).start().poke)
             # Asks accepted before a restart and not yet answered; and
             # bus asks (#1016) stored but never admitted (no `open` reply).
             try:
