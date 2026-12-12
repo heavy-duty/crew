@@ -63,14 +63,17 @@ fi
 # ready_prs BRANCH — the open, READY pull requests whose head is BRANCH on the
 # pushed-to repository; nonzero when the lookup failed. stdin is git's ref
 # list, so gh is kept off it.
-ready_prs() {
+# open_prs BRANCH — the open PRs whose head is this branch of this
+# repository, one `<number> <ready|draft>` line each.
+open_prs() {
   gh pr list -R "$repo" --state open --head "$1" \
       --json number,isDraft,headRepository,headRepositoryOwner </dev/null 2>/dev/null \
     | jq -r --arg r "$head_repo" '.[]
         | select(((.headRepositoryOwner.login // "") + "/" + (.headRepository.name // "")
                   | ascii_downcase) == ($r | ascii_downcase))
-        | select(.isDraft | not) | .number'
+        | "\(.number) \(if .isDraft then "draft" else "ready" end)"'
 }
+ready_of() { awk '$2 == "ready" { print $1 }' <<<"$1"; }
 
 refused=0
 while read -r _local_ref local_sha remote_ref _remote_sha; do
@@ -78,15 +81,21 @@ while read -r _local_ref local_sha remote_ref _remote_sha; do
   [ "$local_sha" != "$ZERO" ] || continue          # a branch deletion
   case "$remote_ref" in refs/heads/*) ;; *) continue ;; esac
   branch="${remote_ref#refs/heads/}"
-  if ! ready="$(ready_prs "$branch")"; then
+  if ! prs="$(open_prs "$branch")"; then
     say "could not look up the pull request for $head_repo:$branch in $repo; not checking (fail open)"
     continue
   fi
+  if [ -z "$prs" ]; then
+    say "warning: no open pull request for $head_repo:$branch in $repo; not checked"
+    continue
+  fi
+  ready="$(ready_of "$prs")"
   # GitHub's isDraft can lag a `gh pr ready --undo` by a moment: ask once more
   # before refusing a builder that did exactly the right thing.
   if [ -n "$ready" ]; then
     sleep "${READY_PUSH_RECHECK_SECONDS:-3}"
-    ready="$(ready_prs "$branch")" || ready=""
+    prs="$(open_prs "$branch")" || prs=""
+    ready="$(ready_of "$prs")"
   fi
   for num in $ready; do
     say "REFUSED: $repo#$num is READY for review; a ready PR is never pushed to (#981)."

@@ -1791,11 +1791,16 @@ session_mem_hit() {
 # exit path, right after its `duty run end` line (#759). It lives here and
 # not in duty.sh because the first-tick fixture runs duty.sh's identity block
 # with only this library sourced, and the accounting is on that block's
-# exit paths too.
+# exit paths too. A tick whose CI gate held a request only to wait for CI
+# (.tick-held-ci, ready_ci_note_hold) is not idle either, and leaves the count
+# where it was (#981): stopping that box would strand the request it owes the
+# moment CI settles.
 idle_ticks_account() {
   local n
   if [ -e "$DUTY_DIR/.tick-acted" ]; then
     printf '0\n' >"$DUTY_DIR/.idle-ticks"
+  elif [ -e "$DUTY_DIR/.tick-held-ci" ]; then
+    :
   else
     n="$(cat "$DUTY_DIR/.idle-ticks" 2>/dev/null || echo 0)"
     case "$n" in ''|*[!0-9]*) n=0 ;; esac

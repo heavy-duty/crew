@@ -20,10 +20,12 @@ source "$SHARED/lib/duty-builder.sh"
 source "$SHARED/lib/duty-attention.sh"
 # shellcheck source=shared/lib/duty-review.sh
 source "$SHARED/lib/duty-review.sh"
-# #981: the positive CI signal (ready-ci.sh) is pinned by its own tests below
-# and in review.sh. Every other fixture in this file drives a head on which CI
-# has already run, so the signal reads `fresh` unless a test says otherwise.
-ready_ci_signal() { READY_CI_WORD="${READY_CI_FIXTURE:-fresh}"; }
+# #981: the CI gate (ready-ci.sh) is pinned by its own tests below and in
+# review.sh. Every other fixture in this file drives a head on which CI has
+# already run and passed, so the signal reads `green` unless a test says
+# otherwise. Its state (first-seen times, the hold mark) stays in the scratch.
+ready_ci_signal() { READY_CI_WORD="${READY_CI_FIXTURE:-green}"; }
+export READY_CI_STATE_DIR="$TMP/ready-ci-state"; mkdir -p "$READY_CI_STATE_DIR"
 ATT_MOD="$SHARED/lib/duty-attention.sh"
 mkdir -p "$TMP/prompts"
 
@@ -562,6 +564,12 @@ RR981="$(PROMPTS_DIR="$SHARED/prompts" render_prompt fragment-round-rules.txt TR
 t p981-round-rules-never-push-to-ready 1 "$(grep -c 'NEVER PUSH TO A READY PR' <<<"$RR981")"
 # shellcheck disable=SC2016  # a literal backtick, not an expansion
 t p981-round-rules-undo-before-push 1 "$(grep -c 'FIRST return it to draft yourself with `gh pr ready <N> -R <repo> --undo`, then push' <<<"$RR981")"
+# The prompts say what the gate does (#981): no "draft pushes are free", no
+# no-check head green at once, and a head where CI skipped everything is not
+# green.
+t p981-prompts-no-free-draft-pushes 0 "$(grep -c 'draft pushes are free' "$SHARED/prompts/fragment-round-rules.txt")"
+t p981-build-no-check-is-not-green "0 1" "$(grep -c 'treats a no-check head as green' "$SHARED/prompts/build.txt") $(grep -c 'no check is not green' "$SHARED/prompts/build.txt")"
+t p981-round-rules-all-skipped-is-not-green 1 "$(grep -c 'a head where CI skipped or neutralled EVERYTHING' <<<"$RR981")"
 t p981-round-rules-ready-when-tests-pass 1 "$(grep -c 'mark ready only when the scope is complete and the tests you can run locally pass' <<<"$RR981")"
 t p981-round-rules-before-and-after-ceremony-645 1 "$(grep -c 'once heavy-duty/ceremony#645 ships, ceremony converts both' <<<"$RR981")"
 t p981-build-opens-draft 1 "$(grep -c 'gh pr create --draft' "$SHARED/prompts/build.txt")"
@@ -1679,7 +1687,7 @@ nm_request() {  # nm_request <payload> <call-log> -> how many API calls it made
       source "$1/lib/common.sh"
       # shellcheck disable=SC1090
       source "$1/lib/duty-builder.sh"
-      ready_ci_signal() { READY_CI_WORD=fresh; }  # CI has run here (#981)
+      ready_ci_signal() { READY_CI_WORD=green; }  # CI ran and passed here (#981)
       _request_panel o/r 311 "$2" "$3" green "$4"' \
     nm_request "$SHARED" "$nm_pr" "$PANEL" "$H" >/dev/null 2>&1
   awk 'NF' "$nm_log" | wc -l | tr -d ' '
@@ -5059,8 +5067,9 @@ else
 fi
 t round-rules-no-builder-check-wait-ci-red clear "$r1"
 # ...with the one carve-out that keeps a CI-less repo from waiting forever for
-# a check that is never coming — the same `none` case as the gate above.
-if grep -qi 'NO checks configured' "$SHARED/prompts/fragment-round-rules.txt"; then
+# a check that is never coming — since #981 the gate's grace, not "green at
+# once" (the same `expired` case as the gate above).
+if grep -qi 'a head with NO checks is not green at once either: the engine reads it as "no CI" only after a grace' "$SHARED/prompts/fragment-round-rules.txt"; then
   r1=carved
 else
   r1=MISSING
@@ -6364,45 +6373,77 @@ t roundcap-omitted-census-answer-is-todays-behaviour 'request:rev-a,label' \
 # --- #981: the panel is requested only once CI has RUN and PASSED on the ready
 # head. Every fixture above drives a head whose CI already ran (the stub at the
 # top of this file); these drive the gate's two halves together: the rollup's
-# grade (check_state) and ready-ci.jq's positive signal (READY_CI_WORD).
+# grade (check_state) and ready-ci.sh's word (READY_CI_WORD).
 rc981() { # ready-ci-word check-state -> what _request_panel did
   READY_CI_FIXTURE="$1" RC_CHECK="$2" rc_request "$RC_SIGNALLED"
 }
-t p981-request-on-fresh-green 'request:rev-a,label' "$(rc981 fresh green)"
+t p981-request-on-green 'request:rev-a,label' "$(rc981 green green)"
 t p981-no-request-before-ci-runs '' "$(rc981 awaiting green)"
-t p981-no-request-while-ci-runs '' "$(rc981 inflight green)"
-t p981-no-request-on-fresh-but-ungraded '' "$(rc981 fresh none)"
+t p981-no-request-while-ci-runs '' "$(rc981 pending green)"
+t p981-no-request-on-red-ci '' "$(rc981 red green)"
+t p981-no-request-on-a-draft '' "$(rc981 draft green)"
+t p981-no-request-on-a-moved-head '' "$(rc981 moved green)"
 t p981-no-request-when-the-signal-is-unknown '' "$(rc981 unknown green)"
-t p981-request-when-the-repo-has-no-pr-ci 'request:rev-a,label' "$(rc981 none none)"
-t p981-request-after-the-grace 'request:rev-a,label' "$(rc981 expired green)"
-t p981-red-still-holds '' "$(rc981 fresh red)"
-# ...and through the real signal, not the stub: a just-readied head whose
-# rollup reads green off the draft run's SKIPPED jobs is held; once CI has run
-# there it is requested.
+# No CI within the grace is "no CI": requested, whatever the rollup's stale
+# green or empty grade says.
+t p981-request-after-the-grace 'request:rev-a,label' "$(rc981 expired none)"
+t p981-rollup-red-still-holds '' "$(rc981 green red)"
+# A hold that waits on CI marks the tick busy; a red or draft hold does not.
+rc981_mark() { rm -f "$READY_CI_STATE_DIR/.tick-held-ci"; rc981 "$1" green >/dev/null
+  [ -e "$READY_CI_STATE_DIR/.tick-held-ci" ] && echo busy || echo idle; }
+t p981-waiting-on-ci-is-busy "busy busy idle idle idle" \
+  "$(rc981_mark pending) $(rc981_mark awaiting) $(rc981_mark red) $(rc981_mark draft) $(rc981_mark green)"
+# P4: a hold that outlasts IDLE_TICKS_BEFORE_STOP (3) still requests once CI
+# goes green — the held ticks never counted idle, so the host never stopped
+# the box. duty.sh's per-tick order: clear the marks, act, account.
+rc981_ticks() (
+  DUTY_DIR="$READY_CI_STATE_DIR"; printf '0\n' >"$DUTY_DIR/.idle-ticks"
+  local _tick out=""
+  for _tick in 1 2 3 4 5; do
+    rm -f "$DUTY_DIR/.tick-acted" "$DUTY_DIR/.tick-held-ci"
+    out="$out$(rc981 pending green)|"
+    idle_ticks_account
+  done
+  printf '%s idle=%s then %s' "$out" "$(cat "$DUTY_DIR/.idle-ticks")" "$(rc981 green green)"
+)
+t p981-a-long-ci-hold-still-requests '||||| idle=0 then request:rev-a,label' "$(rc981_ticks)"
+# ...and through the real signal, not the stub: the head's ci workflow still
+# shows only its draft run (every job SKIPPED) beside the guards' SUCCESS — the
+# rollup reads green — and is held; once the ready run passes it is requested.
 # shellcheck disable=SC2317  # the stub is reached only through the library
-rc981_real() ( # ci-suite-created-at -> what _request_panel did
+rc981_real() ( # ci-run-conclusion -> what _request_panel did
   unset -f ready_ci_signal
   # shellcheck source=shared/lib/ready-ci.sh
   source "$SHARED/lib/ready-ci.sh"
-  # shellcheck disable=SC2034  # read by ready-ci.sh
-  RC981_AT="$1" READY_CI_NOW="$(date -u -d 2026-12-01T10:05:00Z +%s)"
+  RC981_RUN="$1"; rm -f "$READY_CI_STATE_DIR/.ready-ci-seen"
   gh_rc() { # the gate's reads, ahead of rc_request's own stub
-    case "$1 $2" in
-      "api repos/owner/repo/actions/workflows"*) printf '.github/workflows/ci.yml\n' ;;
-      "api repos/owner/repo/contents/"*) printf 'on: pull_request\n' | base64 -w0 ;;
-      "api graphql")
-        jq -cn --arg h "$AR_H" --arg at "$RC981_AT" '{data:{repository:{pullRequest:{
-          timelineItems:{nodes:[{createdAt:"2026-12-01T10:00:00Z"}]},
-          commits:{nodes:[{commit:{oid:$h, committedDate:"2026-12-01T09:00:00Z",
-            checkSuites:{nodes:[{status:"COMPLETED",createdAt:$at,checkRuns:{totalCount:2},workflowRun:{workflow:{name:"ci"}}}]},
-            status:null}}]}}}}}' ;;
-      *) return 99 ;;
-    esac
+    [ "$1 $2" = "api graphql" ] || return 99
+    if [[ "$*" == *'HEAD:.github/workflows'* ]]; then
+      jq -cn '{data:{repository:{object:{entries:[
+        {name:"ci.yml",object:{text:"name: ci\non:\n  pull_request:\n"}},
+        {name:"checks.yml",object:{text:"name: checks\non: [push, pull_request]\n"}}]}}}}'
+      return 0
+    fi
+    jq -cn --arg h "$AR_H" --arg run "$RC981_RUN" '{data:{repository:{pullRequest:{isDraft:false,
+      commits:{nodes:[{commit:{oid:$h, status:null, checkSuites:{nodes:([
+        {status:"COMPLETED",createdAt:"2026-12-01T09:01:00Z",workflowRun:{workflow:{name:"ci"}},
+         checkRuns:{totalCount:2,nodes:[{status:"COMPLETED",conclusion:"SKIPPED"},{status:"COMPLETED",conclusion:"SKIPPED"}]}},
+        {status:"COMPLETED",createdAt:"2026-12-01T09:01:00Z",workflowRun:{workflow:{name:"checks"}},
+         checkRuns:{totalCount:1,nodes:[{status:"COMPLETED",conclusion:"SUCCESS"}]}}]
+        + (if $run == "" then [] else [{status:"COMPLETED",createdAt:"2026-12-01T10:00:05Z",workflowRun:{workflow:{name:"ci"}},
+         checkRuns:{totalCount:1,nodes:[{status:"COMPLETED",conclusion:$run}]}}] end))}}}]}}}}}'
   }
+  # The word the gate held on, out of rc_request's subshell.
+  eval "$(declare -f ready_ci_signal | sed '1s/^ready_ci_signal/rc981_signal/')"
+  ready_ci_signal() { rc981_signal "$@"; printf '%s' "$READY_CI_WORD" >"$TMP/rc981-why"; }
   RC_GH_FIRST=gh_rc rc_request "$RC_SIGNALLED"
 )
-t p981-real-signal-holds-a-just-readied-head '' "$(rc981_real 2026-12-01T09:01:00Z)"
-t p981-real-signal-requests-once-ci-ran 'request:rev-a,label' "$(rc981_real 2026-12-01T10:00:05Z)"
+t p981-real-signal-holds-a-just-readied-head '' "$(rc981_real '')"
+# ...and held for the right reason, not a failed read.
+t p981-real-signal-says-why "awaiting red" \
+  "$(rc981_real '' >/dev/null; RC981_WHY="$(cat "$TMP/rc981-why")"; rc981_real FAILURE >/dev/null; printf '%s %s' "$RC981_WHY" "$(cat "$TMP/rc981-why")")"
+t p981-real-signal-requests-once-ci-passed 'request:rev-a,label' "$(rc981_real SUCCESS)"
+t p981-real-signal-holds-a-failed-ready-run '' "$(rc981_real FAILURE)"
 
 # --- the whole control-flow outcome, not the predicate alone ----------------
 # Asked for by @codex-bot-andresmgsl on PR #566 round 1, and it is the right

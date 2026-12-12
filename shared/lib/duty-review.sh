@@ -678,23 +678,23 @@ _review_check_evidence_list() {
 }
 
 # _review_pickup_state REPO NUM HEAD — may a review start on this PR now
-# (#981)? A review is spent only on a READY head on which CI has run since it
-# was submitted and passed: the builder marks a PR ready to submit it, CI runs
-# on that ready head, and the panel reads what CI passed. Sets
-# REVIEW_PICKUP_STATE to one word (a global: this logs, and the log is
-# stdout), and REVIEW_PICKUP_SNAPSHOT to the `gh pr view` object it graded,
-# which the check evidence handed to the session reuses:
-#   green|none  pick it up — `none` only when the repository has no PR CI,
-#               or none ran within the grace (ready-ci.sh logs that)
-#   draft       the PR went back to draft since the pulls page was read
-#   awaiting    no CI has run on the head since it was submitted, yet
-#   red|pending CI at the head failed, or has not finished
-#   moved       the head checked is not the head this tick would review
-#   unknown     a lookup failed
+# (#981)? A review is spent only on a READY head at which CI has actually run
+# and passed (ready-ci.sh). Sets REVIEW_PICKUP_STATE to one word (a global:
+# this logs, and the log is stdout), and REVIEW_PICKUP_SNAPSHOT to the
+# `gh pr view` object read here, which the check evidence handed to the
+# session reuses:
+#   green     CI ran at this head and passed
+#   none      no CI ran at this head within the grace (ready-ci.sh logs it);
+#             never the rollup's word, which may be a stale green
+#   draft     the PR went back to draft since the pulls page was read
+#   awaiting  no CI has run at the head yet
+#   red|pending  CI at the head failed, or has not finished
+#   moved     the PR's head is not the head this tick would review
+#   unknown   a lookup failed
 # Everything but green|none holds the request: nothing is dispatched and
 # nothing is committed to the seen-ledger, so the next tick asks again.
 _review_pickup_state() {
-  local repo="$1" num="$2" head="$3" snap row
+  local repo="$1" num="$2" head="$3" snap
   REVIEW_PICKUP_STATE=unknown
   REVIEW_PICKUP_SNAPSHOT=""
   snap="$(gh pr view "$num" -R "$repo" \
@@ -703,27 +703,15 @@ _review_pickup_state() {
   if jq -e '.isDraft == true' >/dev/null 2>&1 <<<"$snap"; then
     REVIEW_PICKUP_STATE=draft; return 0
   fi
-  row="$(jq -c '[.]' 2>/dev/null <<<"$snap" \
-    | jq -r --argjson panel '[]' --arg repo "$repo" --arg human '' \
-        -f "$REVIEW_LIB_DIR/jq/head-checks.jq" 2>/dev/null)" || row=""
-  [ -n "$row" ] || return 0
-  if [ "$(cut -f3 <<<"$row")" != "$head" ]; then
+  if [ "$(jq -r '.headRefOid // ""' 2>/dev/null <<<"$snap")" != "$head" ]; then
     REVIEW_PICKUP_STATE=moved; return 0
   fi
-  # The positive signal first: the rollup reads green before CI has run.
   ready_ci_signal "$repo" "$num" "$head"
+  ready_ci_note_hold
   case "$READY_CI_WORD" in
-    fresh|none|expired) : ;;
-    inflight) REVIEW_PICKUP_STATE=pending; return 0 ;;
-    awaiting|moved) REVIEW_PICKUP_STATE="$READY_CI_WORD"; return 0 ;;
-    *) return 0 ;;
+    green|red|pending|awaiting|draft|moved) REVIEW_PICKUP_STATE="$READY_CI_WORD" ;;
+    expired) REVIEW_PICKUP_STATE=none ;;
   esac
-  REVIEW_PICKUP_STATE="$(cut -f4 <<<"$row")"
-  # CI ran and finished, yet nothing in the rollup grades it: hold rather than
-  # read a missing grade as a pass.
-  if [ "$REVIEW_PICKUP_STATE" = none ] && [ "$READY_CI_WORD" = fresh ]; then
-    REVIEW_PICKUP_STATE=pending
-  fi
   return 0
 }
 

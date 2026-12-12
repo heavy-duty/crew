@@ -165,38 +165,56 @@ t ctx-a-pr-rests-on-its-merge-state-and-checks "conflict/red" "$(wake_reason_ctx
 t ctx-a-short-row-reads-as-unknown "-/-" "$(wake_reason_ctx me "$HT_CTX_ROWS" 'pr#o/r#8')"
 t ctx-a-ready-issue-rests-on-the-members-own-prs "7,8" "$(wake_reason_ctx me "$HT_CTX_ROWS" 'ready#o/r#5')"
 t ctx-no-pr-of-mine-is-nothing "-" "$(wake_reason_ctx nobody "$HT_CTX_ROWS" 'ready#o/r#5')"
-t ctx-a-review-rests-on-the-head-checks "green" "$(wake_reason_ctx me "$HT_CTX_ROWS" 'review#o/r#9')"
-# #981: pending is the reviewer's wait; for the builder's pr# it reads ok.
-HT_CTX_PEND=$'P 10 2026-10-23T10:00:00Z me 0 rv ok pending'
-t ctx-981-a-review-rests-on-pending "pending" "$(wake_reason_ctx rv "$HT_CTX_PEND" 'review#o/r#10')"
-t ctx-981-a-pr-reads-pending-as-ok "ok/ok" "$(wake_reason_ctx me "$HT_CTX_PEND" 'pr#o/r#10')"
+# #981: a review# rests on the reviewer's own grade, the last column — not
+# the coarse check column, which counts housekeeping's cancelled runs.
+HT_CTX_RV=$'P 10 2026-10-23T10:00:00Z me 0 rv ok red - - pending\nP 11 2026-10-23T10:00:00Z me 0 rv ok ok'
+t ctx-981-a-review-rests-on-the-reviewers-grade "pending" "$(wake_reason_ctx rv "$HT_CTX_RV" 'review#o/r#10')"
+t ctx-981-a-short-row-review-rests-on-nothing "-" "$(wake_reason_ctx rv "$HT_CTX_RV" 'review#o/r#11')"
+t ctx-981-a-pr-still-reads-the-coarse-column "ok/red" "$(wake_reason_ctx me "$HT_CTX_RV" 'pr#o/r#10')"
 t ctx-other-reasons-rest-on-nothing "-" "$(wake_reason_ctx me "$HT_CTX_ROWS" 'attention#o/r#5')"
 # The board read carries both, from gh's own fields.
-# #981: the check column reads `pending` only on a ready PR waiting on a
-# review request — through wake_board_rows' own --jq program.
+# #981: the reviewer's column, through wake_board_rows' own --jq program:
+# graded only on a ready PR waiting on a review request.
 # shellcheck disable=SC2317  # the stub is reached only through the library
-ht981_ci() { # pr-json -> its check column
-  ( HT981_PR="$1"
+ht981_col() { # column pr-json -> that column of its row
+  ( HT981_PR="$2"
     wake_gh() { local a prev="" q=""; for a in "$@"; do [ "$prev" = --jq ] && q="$a"; prev="$a"; done
       [ "$1" != pr ] || jq -r "$q" <<<"[$HT981_PR]"; }
-    wake_board_rows o/r | awk '$1 == "P" { print $8 }' )
+    wake_board_rows o/r | awk -v c="$1" '$1 == "P" { print $c }' )
 }
 ht981_pr() { # draft requests-json rollup-json
   jq -cn --argjson d "$1" --argjson q "$2" --argjson r "$3" '{number:40,updatedAt:"T",author:{login:"au"},isDraft:$d,
     reviewRequests:$q,mergeable:"MERGEABLE",statusCheckRollup:$r,labels:[],body:""}'
 }
+ht981_run() { # workflow name status conclusion [startedAt]
+  jq -cn --arg w "$1" --arg n "$2" --arg s "$3" --arg c "$4" --arg t "${5:-}" \
+    '{__typename:"CheckRun",workflowName:$w,name:$n,status:$s,conclusion:(if $c == "" then null else $c end),startedAt:(if $t == "" then null else $t end)}'
+}
 HT981_Q='[{"login":"rv"}]'
-HT981_RUN='[{"name":"ci","workflowName":"ci","status":"QUEUED","conclusion":null}]'
-t board-981-pending-on-a-requested-ready-pr pending "$(ht981_ci "$(ht981_pr false "$HT981_Q" "$HT981_RUN")")"
-t board-981-pending-status-context pending "$(ht981_ci "$(ht981_pr false "$HT981_Q" '[{"context":"ext","state":"PENDING"}]')")"
-t board-981-no-request-reads-ok ok "$(ht981_ci "$(ht981_pr false '[]' "$HT981_RUN")")"
-t board-981-a-draft-reads-ok ok "$(ht981_ci "$(ht981_pr true "$HT981_Q" "$HT981_RUN")")"
-t board-981-housekeeping-running-reads-ok ok \
-  "$(ht981_ci "$(ht981_pr false "$HT981_Q" '[{"name":"labels","workflowName":"housekeeping","status":"IN_PROGRESS","conclusion":""}]')")"
-t board-981-finished-reads-ok ok \
-  "$(ht981_ci "$(ht981_pr false "$HT981_Q" '[{"name":"ci","workflowName":"ci","status":"COMPLETED","conclusion":"SUCCESS"}]')")"
-t board-981-red-stays-red red \
-  "$(ht981_ci "$(ht981_pr false "$HT981_Q" '[{"name":"ci","workflowName":"ci","status":"COMPLETED","conclusion":"FAILURE"}]')")"
+HT981_SKIP="$(ht981_run ci ci-shell COMPLETED SKIPPED 2026-12-01T09:00:00Z)"
+HT981_GUARD="$(ht981_run checks guards COMPLETED SUCCESS 2026-12-01T09:00:00Z)"
+HT981_QUEUED="$(ht981_run ci ci-shell QUEUED '')"
+HT981_PASS="$(ht981_run ci ci-shell COMPLETED SUCCESS 2026-12-01T10:00:00Z)"
+HT981_FAIL="$(ht981_run ci ci-shell COMPLETED FAILURE 2026-12-01T10:00:00Z)"
+HT981_HKX="$(ht981_run housekeeping labels COMPLETED CANCELLED 2026-12-01T10:00:00Z)"
+HT981_HKRUN="$(ht981_run housekeeping labels IN_PROGRESS '' 2026-12-01T10:00:00Z)"
+ht981_rv() { ht981_col 11 "$(ht981_pr "${2:-false}" "${3:-$HT981_Q}" "$1")"; }
+t board-981-queued-run-is-pending pending "$(ht981_rv "[$HT981_SKIP,$HT981_GUARD,$HT981_QUEUED]")"
+t board-981-passed-run-is-green green "$(ht981_rv "[$HT981_SKIP,$HT981_GUARD,$HT981_PASS]")"
+t board-981-failed-run-is-red red "$(ht981_rv "[$HT981_GUARD,$HT981_FAIL]")"
+t board-981-a-superseded-cancel-is-not-red green \
+  "$(ht981_rv "[$(ht981_run ci ci-shell COMPLETED CANCELLED 2026-12-01T09:59:00Z),$HT981_PASS]")"
+t board-981-status-pending pending "$(ht981_rv '[{"__typename":"StatusContext","context":"ext","state":"PENDING"}]')"
+t board-981-status-expected pending "$(ht981_rv '[{"__typename":"StatusContext","context":"ext","state":"EXPECTED"}]')"
+t board-981-skipped-only-is-not-run notrun "$(ht981_rv "[$HT981_SKIP]")"
+t board-981-housekeeping-is-not-ci "notrun notrun" "$(ht981_rv "[$HT981_HKRUN]") $(ht981_rv "[$HT981_HKX]")"
+# The coarse column reads housekeeping's cancelled run red; the reviewer's
+# grade does not (the LOW the reviewer's context once read).
+t board-981-coarse-red-is-not-the-reviewers "red green" \
+  "$(ht981_col 8 "$(ht981_pr false "$HT981_Q" "[$HT981_GUARD,$HT981_HKX]")") $(ht981_rv "[$HT981_GUARD,$HT981_HKX]")"
+t board-981-no-request-no-grade - "$(ht981_rv "[$HT981_QUEUED]" false '[]')"
+t board-981-a-draft-no-grade - "$(ht981_rv "[$HT981_QUEUED]" true)"
+t board-981-the-check-column-is-red-or-ok ok "$(ht981_col 8 "$(ht981_pr false "$HT981_Q" "[$HT981_QUEUED]")")"
 t board-read-asks-for-merge-state-and-checks 1 "$(grep -c 'json number,updatedAt,author,isDraft,reviewRequests,mergeable,statusCheckRollup' "$ROOT/shared/lib/host/wake.sh")"
 # The attention label is the conf's too.
 t attention-a-renamed-label-is-read 1 "$(LABEL_ATTENTION=atencion wake_reasons builder me o/r 'I 9 2026-10-23T10:00:00Z atencion me' | grep -c '^attention#o/r#9 ')"
@@ -825,23 +843,24 @@ t labels-a-renamed-ready-is-the-builders-queue 1 "$(grep -c 'alpha: starting why
 
 # (4b) #981: a review request rests on the head's CI. The reviewer's box
 # holds a request until CI at the head has run and passed, and CI finishing
-# moves no updatedAt: a reviewer set aside as `passed` while the head was
-# pending must be woken when it goes green, by the context, as a pr# is.
+# moves no updatedAt: a reviewer set aside as `passed` on a red head (a red
+# hold is idle; a CI wait is not) must be woken when it goes green, by the
+# context, as a pr# is.
 echo stopped >"$STATE/alpha.state"; echo running >"$STATE/beta.state"; echo stopped >"$STATE/gamma.state"
 printf '0\n' >"$STATE/beta.idle"; ht_record beta codex-bot '' 0
 rm -f "$CONF/store/wake"/beta.*; : >"$STATE/calls"
-ht_board '' 'P 40 2026-10-23T18:00:00Z someone 0 codex-bot ok pending' ''
+ht_board '' 'P 40 2026-10-23T18:00:00Z someone 0 codex-bot ok red - - red' ''
 capture tick
-t review-981-the-pending-request-wakes-the-reviewer 1 "$(grep -c 'beta: woke (running) why=review#o/r#40' <<<"$OUT")"
-t review-981-the-wake-rests-on-the-pending-grade 1 "$(grep -c '^review#o/r#40 2026-10-23T18:00:00Z 0 pending$' "$CONF/store/wake/beta.woken")"
-# Its ticks buy nothing (the box holds the pending head); an unrelated move.
+t review-981-the-request-wakes-the-reviewer 1 "$(grep -c 'beta: woke (running) why=review#o/r#40' <<<"$OUT")"
+t review-981-the-wake-rests-on-the-reviewers-grade 1 "$(grep -c '^review#o/r#40 2026-10-23T18:00:00Z 0 red$' "$CONF/store/wake/beta.woken")"
+# Its ticks buy nothing (the box holds the red head); an unrelated move.
 printf '2\n' >"$STATE/beta.idle"; ht_record beta codex-bot '' 2
-ht_board 'I 41 2026-10-23T18:05:00Z blocked -' 'P 40 2026-10-23T18:00:00Z someone 0 codex-bot ok pending' ''
+ht_board 'I 41 2026-10-23T18:05:00Z blocked -' 'P 40 2026-10-23T18:00:00Z someone 0 codex-bot ok red - - red' ''
 : >"$STATE/calls"
 capture tick
 t review-981-the-held-request-is-set-aside 1 "$(grep -c 'beta: veto review#o/r#40:passed' <<<"$OUT")"
 # CI goes green at the same updatedAt: a changed context, so a new reason.
-ht_board 'I 41 2026-10-23T18:05:00Z blocked -' 'P 40 2026-10-23T18:00:00Z someone 0 codex-bot ok ok' ''
+ht_board 'I 41 2026-10-23T18:05:00Z blocked -' 'P 40 2026-10-23T18:00:00Z someone 0 codex-bot ok ok - - green' ''
 : >"$STATE/calls"
 capture tick
 t review-981-green-re-wakes-the-reviewer 1 "$(grep -cE 'beta: (woke \(running\)|starting) why=review#o/r#40' <<<"$OUT")"

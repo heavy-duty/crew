@@ -320,19 +320,20 @@ the operator if they surprise:
   queues a real review at an unchanged head, whatever the flag says (#151).
 - **Draft PRs never wake reviewers** (three boxes used to review a
   deliberately-requested draft; doctrine says drafts are panel-invisible).
-- **A panel is asked, and a review starts, only once CI has run and passed
-  on the ready head** (#981). The rollup alone is not trusted: right after a
-  PR is marked ready it still reads green off the draft run.
-  `lib/ready-ci.sh` wants a positive signal: a check suite or commit status
-  at the head that was created after the PR was submitted, with nothing
-  still running. Third-party CI counts. "No CI" is read from the repo's
-  workflows, and a head that got no run within 900 s (paths filters) is
-  logged and read as no CI. Both the builder's panel request and the
-  reviewer's pickup gate (auto-approve included) hold until then. Any red
-  check holds; there is no by-hand request on a red head. The host wakes no
-  reviewer for a draft, and re-wakes one when a pending head settles. A
-  builder never pushes to a ready PR: it returns it to draft first
-  (`gh pr ready --undo`).
+- **A panel is asked, and a review starts, only once CI has actually run
+  at the ready head and passed** (#981). `lib/ready-ci.sh` grades the head
+  commit's check suites, the newest per workflow, not the rollup (which
+  reads green off a draft run's SKIPPED jobs). A suite whose jobs were all
+  skipped has not run. Only workflows whose `on:` runs on `pull_request` or
+  `push` count, plus third-party suites and commit statuses; housekeeping
+  never does. A head with no CI run is read as "no CI" (and logged) only
+  900 s after the box first saw it ready. Both the builder's panel request
+  and the reviewer's pickup (auto-approve included) use it, and a tick that
+  only waits on CI is not counted idle, so the host does not stop that box.
+  Any red check holds; there is no by-hand request on a red head. The host
+  wakes no reviewer for a draft, and re-wakes one when the head's CI grade
+  changes. A builder never pushes to a ready PR: it returns it to draft
+  first (`gh pr ready --undo`).
 - **Ready issues with an assignee don't wake builders** (they're mid-claim
   or a board anomaly; anomalies get a NOTE log line for hygiene).
 - **Gate exit codes are unified**: 0 = present (now or already), 1 = hard

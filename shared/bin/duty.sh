@@ -94,7 +94,7 @@ WAKE_REASON="$(head -c 200 "$DUTY_DIR/.wake-reason" 2>/dev/null | tr -d '\r\n' |
 rm -f "$DUTY_DIR/.wake-reason"
 [ -n "$WAKE_REASON" ] || WAKE_REASON=cron
 export WAKE_REASON
-rm -f "$DUTY_DIR/.tick-acted"
+rm -f "$DUTY_DIR/.tick-acted" "$DUTY_DIR/.tick-held-ci"
 # idle_ticks_account (shared/lib/common/session.sh, beside the .tick-acted
 # stamp it reads) is called on every exit path below, right after the
 # `duty run end` line.

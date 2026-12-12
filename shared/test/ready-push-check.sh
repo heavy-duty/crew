@@ -10,6 +10,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 source "$HERE/lib.sh"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+unset CREW_CONFIG_DIR CREW_EXPECT_OPERATOR_CONFIG
+export XDG_CONFIG_HOME="$TMP/xdg-empty"
 CHECK="$SHARED/bin/ready-push-check.sh"
 
 mkdir -p "$TMP/bin" "$TMP/repo" "$TMP/fx"
@@ -68,6 +70,11 @@ fx build/7-x "$DRAFT"
 t draft-pr-push-is-allowed 0 "$(rpc "$BRANCH_LINE")"
 fx build/7-x '[]'
 t no-pr-yet-push-is-allowed 0 "$(rpc "$BRANCH_LINE")"
+# ...but not silently: a push the check could not judge says so in one line.
+t no-pr-yet-is-said 1 "$(grep -c '^ready-push-check: warning: no open pull request for me-bot/repo:build/7-x in up/repo; not checked$' "$TMP/err")"
+t no-pr-yet-says-one-line 1 "$(grep -c . "$TMP/err")"
+fx build/7-x "$DRAFT"; rpc "$BRANCH_LINE" >/dev/null
+t a-draft-pr-is-not-warned 0 "$(grep -c 'warning' "$TMP/err")"
 # The head is matched by repository, owner AND name: the same branch from
 # another fork, or from another repository of the same owner, is not mine.
 fx build/7-x "[$(pr 8 false someone-else)]"
