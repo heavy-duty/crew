@@ -25,10 +25,10 @@ comment of fleet.conf, and journals who changed what.
 
 import os
 import re
-import tempfile
 import threading
 import time
 
+from floor import conflock
 from floor.roster import CONFIG_DIR, CONFIG_IS_OPERATOR, read_roster
 
 RE_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
@@ -134,7 +134,9 @@ def snapshot(pool=None):
 
 def _rewrite(path, values):
     """Replace each KEY=… line (the last one wins, so every one is replaced)
-    and append any key the file lacks; every other line is kept."""
+    and add any key the file lacks above crew config's managed block; every
+    other line is kept. Under the fleet's lock, onto the file a link names
+    (#1015)."""
     try:
         with open(path, encoding="utf-8") as f:
             lines = f.read().splitlines()
@@ -142,32 +144,18 @@ def _rewrite(path, values):
         lines = []
     seen = set()
     out = []
+    in_block = False
     for line in lines:
+        if line == conflock.MARK:
+            in_block = True
         key = line.strip().split("=", 1)[0] if "=" in line and not line.lstrip().startswith("#") else ""
-        if key in values:
+        if key in values and not in_block:
             out.append('%s="%s"' % (key, values[key]))
             seen.add(key)
         else:
             out.append(line)
-    for key, val in values.items():
-        if key not in seen:
-            out.append('%s="%s"' % (key, val))
-    d = os.path.dirname(path)
-    fd, tmp = tempfile.mkstemp(dir=d, prefix=".fleet.conf.")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write("\n".join(out) + "\n")
-        try:
-            os.chmod(tmp, os.stat(path).st_mode & 0o777)
-        except OSError:
-            os.chmod(tmp, 0o644)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    out = conflock.above_mark(out, ['%s="%s"' % (k, v) for k, v in values.items() if k not in seen])
+    conflock.replace_file(path, "\n".join(out) + "\n")
 
 
 def set_panel(body, actor=""):
@@ -198,9 +186,12 @@ def set_panel(body, actor=""):
         return 400, {"ok": False, "action": action, "refused": True,
                      "error": "%s is the triage actor and on the panel: triage never votes on a PR, so its review would never come" % triage}
     with _LOCK:
-        before = (conf_value("FLEET_BENCH"), conf_value("FLEET_TRIAGE"))
         try:
-            _rewrite(_conf_path(), {"FLEET_BENCH": " ".join(bench), "FLEET_TRIAGE": triage})
+            with conflock.fleet_lock(CONFIG_DIR):
+                before = (conf_value("FLEET_BENCH"), conf_value("FLEET_TRIAGE"))
+                _rewrite(_conf_path(), {"FLEET_BENCH": " ".join(bench), "FLEET_TRIAGE": triage})
+        except conflock.Busy as e:
+            return 409, {"ok": False, "action": action, "busy": True, "error": str(e)}
         except OSError as e:
             return 500, {"ok": False, "action": action, "error": "fleet.conf could not be written: %s" % e}
         line = "%s actor=%s bench=%s->%s triage=%s->%s\n" % (

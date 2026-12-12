@@ -489,6 +489,18 @@ def _removal_refused(before, clean):
 
 
 def roster_set(members, actor="", etag=None):
+    """roster_set_locked under the fleet's .config.lock, the lock every
+    fleet.conf and roster writer takes (#1015): a refusal when another
+    writer holds it: (None, conflock.Busy), which the action answers 409."""
+    from floor import conflock
+    try:
+        with conflock.fleet_lock(CONFIG_DIR):
+            return _roster_set_locked(members, actor, etag)
+    except conflock.Busy as e:
+        return None, e
+
+
+def _roster_set_locked(members, actor="", etag=None):
     """Rewrite fleet.roster. Returns (result, error) with the registry writers'
     three outcomes: `(result, "")` landed and recorded; `(None, error)` refused
     with the file untouched; `(result, error)` landed but not recorded.

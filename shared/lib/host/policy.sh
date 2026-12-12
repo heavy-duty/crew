@@ -51,8 +51,24 @@
 #   DEEP_SLEEP_RETRY_AFTER    24h    a member whose deep sleep failed (its trees
 #                                     could not be preserved, its drain failed) is
 #                                     not tried again for this long; 0 is every pass
+#   ALERT_WEBHOOK_HOSTS       (none) the hosts a webhook alert may post to, comma-
+#                                     separated: the host admin's list, never a
+#                                     fleet's (#1015); none means no webhook
+#   HOST_ALERT_NOTIFIER       off    the host's own alerts (findings no fleet owns,
+#                                     and a fleet's with none of its own): off,
+#                                     ntfy or webhook (alert-notify.sh)
+#   HOST_ALERT_DEST           (none) its ntfy topic, or an https URL on a host in
+#                                     ALERT_WEBHOOK_HOSTS (checked at every read:
+#                                     a host taken off the list gets nothing);
+#                                     shown and logged redacted
 
-POLICY_KEYS="HOST_MEMORY_RESERVE HOST_MEMORY_RESERVE_PCT HOST_CPU_RATIO_PCT HOST_DISK_RESERVE HOST_MAX_RUNNING HOST_SHARES HOST_AGING_TICKS HOST_MIN_STAY_TICKS HOST_LIMITED_RETRY_S PLANNER_AUTONOMY PLANNER_PLAN_HOUR TRUSTED_MINTERS MECHANIC_AUTONOMY FLEET_DAILY_TOKENS DISK_WARN_PCT DISK_CRITICAL_PCT DISK_TRIM_HOURS DEEP_SLEEP_AFTER DEEP_SLEEP_WARN_AFTER DEEP_SLEEP_PER_PASS DEEP_SLEEP_WAKES_PER_PASS DEEP_SLEEP_RETRY_AFTER"
+# The keys the floor may not set (#1015): the alert allow-list and the host's
+# own alert destination are the host admin's, on the host — `crew policy set`
+# refuses them when the floor runs it (CREW_POLICY_ORIGIN=floor).
+POLICY_HOST_ONLY="ALERT_WEBHOOK_HOSTS HOST_ALERT_NOTIFIER HOST_ALERT_DEST"
+# Only policy_set names the host list it is writing; never the environment.
+unset POLICY_PENDING_HOSTS
+POLICY_KEYS="HOST_MEMORY_RESERVE HOST_MEMORY_RESERVE_PCT HOST_CPU_RATIO_PCT HOST_DISK_RESERVE HOST_MAX_RUNNING HOST_SHARES HOST_AGING_TICKS HOST_MIN_STAY_TICKS HOST_LIMITED_RETRY_S PLANNER_AUTONOMY PLANNER_PLAN_HOUR TRUSTED_MINTERS MECHANIC_AUTONOMY FLEET_DAILY_TOKENS DISK_WARN_PCT DISK_CRITICAL_PCT DISK_TRIM_HOURS DEEP_SLEEP_AFTER DEEP_SLEEP_WARN_AFTER DEEP_SLEEP_PER_PASS DEEP_SLEEP_WAKES_PER_PASS DEEP_SLEEP_RETRY_AFTER ALERT_WEBHOOK_HOSTS HOST_ALERT_NOTIFIER HOST_ALERT_DEST"
 
 policy_file() {
   if [ -n "${CREW_HOST_CONF:-}" ]; then printf '%s\n' "$CREW_HOST_CONF"
@@ -80,6 +96,7 @@ policy_default() {
     DEEP_SLEEP_PER_PASS) echo 2 ;;
     DEEP_SLEEP_WAKES_PER_PASS) echo 1 ;;
     DEEP_SLEEP_RETRY_AFTER) echo 24h ;;
+    HOST_ALERT_NOTIFIER) echo off ;;
     *) echo "" ;;
   esac
 }
@@ -116,8 +133,45 @@ policy_valid() {
       for pair in $v; do
         [[ "$pair" =~ ^[a-z0-9][a-z0-9-]{0,39}=[1-9][0-9]{0,2}$ ]] || return 1
       done ;;
+    ALERT_WEBHOOK_HOSTS) [ -z "$v" ] || [[ "$v" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(,([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})*$ ]] ;;
+    HOST_ALERT_NOTIFIER) [ "$v" = off ] || [ "$v" = ntfy ] || [ "$v" = webhook ] ;;
+    HOST_ALERT_DEST)
+      [ -z "$v" ] || alert_dest_valid ntfy "$v" ||
+        { alert_dest_valid webhook "$v" && policy_webhook_listed "$(alert_dest_host "$v")"; } ;;
     *) return 1 ;;
   esac
+}
+
+# policy_webhook_listed HOST — 0 when HOST is on ALERT_WEBHOOK_HOSTS: the one
+# a `crew policy set` is writing in the same call (POLICY_PENDING_HOSTS), else
+# the file's.
+policy_webhook_listed() {
+  local list
+  if [ "${POLICY_PENDING_HOSTS+x}" = x ]; then list="$POLICY_PENDING_HOSTS"; else list="$(policy_value ALERT_WEBHOOK_HOSTS)"; fi
+  case ",$list," in *",$1,"*) return 0 ;; *) return 1 ;; esac
+}
+
+# policy_redact KEY VALUE — VALUE as it may be shown or logged: the host's
+# alert destination is a secret (an ntfy topic is read by whoever knows it, a
+# webhook's path is its token), so a topic shows its first three characters;
+# every URL, in any key, its scheme and host alone (alert_redact_urls, the
+# one crew config uses: no user, port, path, query or fragment).
+policy_redact() {
+  case "$1:$2" in
+    HOST_ALERT_DEST:) printf '\n' ;;
+    *://*) alert_redact_urls "$2" ;;
+    HOST_ALERT_DEST:*) printf '%s***\n' "${2:0:3}" ;;
+    *) printf '%s\n' "$2" ;;
+  esac
+}
+
+# policy_redact_pairs KEY=VALUE… — the pairs as one line, each redacted.
+policy_redact_pairs() {
+  local pair out=""
+  for pair in "$@"; do
+    case "$pair" in *=*) out="$out${out:+ }${pair%%=*}=$(policy_redact "${pair%%=*}" "${pair#*=}")" ;; *) out="$out${out:+ }$pair" ;; esac
+  done
+  printf '%s\n' "$out"
 }
 
 # policy_raw KEY — the file's value for KEY (the last line wins), or nothing,
@@ -152,11 +206,21 @@ policy_source() {
 policy_set() {
   local pair k v f tmp
   [ "$#" -gt 0 ] || { echo "policy: nothing to set (KEY=VALUE …)" >&2; return 2; }
+  # A webhook destination is checked against the host list this same call
+  # writes, when it writes one.
+  local POLICY_PENDING_HOSTS
+  unset POLICY_PENDING_HOSTS
+  for pair in "$@"; do
+    case "$pair" in ALERT_WEBHOOK_HOSTS=*) POLICY_PENDING_HOSTS="${pair#*=}" ;; esac
+  done
   for pair in "$@"; do
     case "$pair" in *=*) ;; *) echo "policy: '$pair' is not KEY=VALUE" >&2; return 2 ;; esac
     k="${pair%%=*}"; v="${pair#*=}"
     policy_known "$k" || { echo "policy: unknown key '$k' (known: $POLICY_KEYS)" >&2; return 2; }
-    policy_valid "$k" "$v" || { echo "policy: '$v' is not a value $k takes ($(policy_hint "$k"))" >&2; return 2; }
+    if [ "${CREW_POLICY_ORIGIN:-}" = floor ] && [[ " $POLICY_HOST_ONLY " == *" $k "* ]]; then
+      echo "policy: $k is set on the host only (crew policy set $k=… there), never from the floor" >&2; return 2
+    fi
+    policy_valid "$k" "$v" || { echo "policy: '$(policy_redact "$k" "$v")' is not a value $k takes ($(policy_hint "$k"))" >&2; return 2; }
   done
   f="$(policy_file)"
   mkdir -p "$(dirname "$f")" || return 1
@@ -194,6 +258,9 @@ policy_hint() {
     DEEP_SLEEP_WAKES_PER_PASS) echo "1 to 99 sleepers a pass" ;;
     TRUSTED_MINTERS) echo "GitHub logins, comma-separated" ;;
     HOST_SHARES) echo "'<fleet>=<weight> …', weights 1 to 999" ;;
+    ALERT_WEBHOOK_HOSTS) echo "host names, comma-separated (a webhook alert may post only to these)" ;;
+    HOST_ALERT_NOTIFIER) echo "off, ntfy or webhook" ;;
+    HOST_ALERT_DEST) echo "an ntfy topic, or an https URL on a host in ALERT_WEBHOOK_HOSTS" ;;
   esac
 }
 
@@ -236,8 +303,8 @@ policy_show() {
   if [ "$json" -eq 1 ]; then
     local rows=""
     for k in $POLICY_KEYS; do
-      v="$(policy_value "$k")"; src="$(policy_source "$k")"
-      rows="$rows$(jq -cn --arg k "$k" --arg v "$v" --arg s "$src" --arg raw "$(policy_raw "$k" 2>/dev/null)" --arg h "$(policy_hint "$k")" \
+      v="$(policy_redact "$k" "$(policy_value "$k")")"; src="$(policy_source "$k")"
+      rows="$rows$(jq -cn --arg k "$k" --arg v "$v" --arg s "$src" --arg raw "$(policy_redact "$k" "$(policy_raw "$k" 2>/dev/null)")" --arg h "$(policy_hint "$k")" \
         '{key:$k, value:$v, source:$s, hint:$h} + (if $s == "invalid" then {written:$raw} else {} end)')"$'\n'
     done
     # The last host pass's decisions ride along (#936): the floor's Host tab
@@ -253,9 +320,9 @@ policy_show() {
   fi
   echo "host policy: $(policy_file)$([ -f "$(policy_file)" ] || echo ' (not written yet: every value is its default)')"
   for k in $POLICY_KEYS; do
-    v="$(policy_value "$k")"; src="$(policy_source "$k")"
+    v="$(policy_redact "$k" "$(policy_value "$k")")"; src="$(policy_source "$k")"
     case "$src" in
-      invalid) printf '  %-24s %-14s INVALID in the file (%s) — read as the default; %s\n' "$k" "${v:-—}" "$(policy_raw "$k")" "$(policy_hint "$k")" ;;
+      invalid) printf '  %-24s %-14s INVALID in the file (%s) — read as the default; %s\n' "$k" "${v:-—}" "$(policy_redact "$k" "$(policy_raw "$k")")" "$(policy_hint "$k")" ;;
       *) printf '  %-24s %-14s %s\n' "$k" "${v:-—}" "$src" ;;
     esac
   done

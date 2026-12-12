@@ -13,6 +13,7 @@ INSTALL_PAYLOAD_IGNORE_FALLBACK=(
   '*.roster.local'
   node_modules
   __pycache__
+  .config.lock
 )
 
 INSTALL_PAYLOAD_IGNORE_PATTERNS=()

@@ -3,46 +3,81 @@
 The channel is an operator-configured host command. One UTF-8 message is
 written to its stdin for each reachability edge; an empty command is a silent
 no-op. Keeping the transport as a command lets an operator choose the service
-without putting service credentials or a third-party client in crew.
+without putting service credentials or a third-party client in crew. From the
+console the choice is a wrapper shipped with crew and its destination (#1015:
+FLEET_ALERT_NOTIFIER, FLEET_ALERT_DEST); the raw command is file-only.
 """
 
+import json
 import os
 import shlex
 import subprocess
 
+from floor import ping
 from floor.ping import log, run
 
 
 ALERT_TIMEOUT_S = 15
+RESOLVE_TIMEOUT_S = 30
 
 
-def alert_command_from_config(config_dir):
-    """Read FLEET_FLOOR_ALERT_CHANNEL from the trusted fleet.conf.
+NOTIFY_SH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))))), "shared", "lib", "host", "alert-notify.sh")
 
-    fleet.conf is already a shell configuration file, so use the same shell
-    semantics as the CLI instead of implementing a second, subtly different
-    parser in Python. Configuration stdout is suppressed; only the requested
-    value crosses the boundary.
-    """
-    path = os.path.join(config_dir, "fleet.conf")
-    script = (
-        'source "$1" >/dev/null || exit; '
-        'printf "%s" "${FLEET_FLOOR_ALERT_CHANNEL:-}"'
-    )
+
+# The real CLI beside this checkout, never a stub: the alert's rule is its.
+CLI = os.path.normpath(os.path.join(os.path.dirname(NOTIFY_SH), "..", "..", "..", "cli", "crew"))
+
+
+def _ask(env, host_only=False):
+    """(answer, why): `crew config alert default --json`, or (None, why)."""
+    argv = ["bash", CLI, "config", "alert", "default", "--json"] + (["--host-only"] if host_only else [])
+    rc, out, err = ping.run(argv, RESOLVE_TIMEOUT_S, env=env)
+    if rc != 0:
+        detail = err.strip().splitlines()
+        return None, detail[-1] if detail else "crew config alert exited %d" % rc
     try:
-        proc = subprocess.run(
-            ["bash", "-c", script, "crew-floor-config", path],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
-    except OSError as exc:
-        return "", "cannot read alert channel: %s" % exc
-    if proc.returncode != 0:
-        detail = proc.stderr.decode("utf-8", "replace").strip()
-        return "", "cannot read alert channel from %s%s" % (
-            path, ": %s" % detail if detail else "")
-    return proc.stdout.decode("utf-8", "replace").strip(), ""
+        got = json.loads(out)
+    except ValueError:
+        return None, "crew config alert did not answer JSON"
+    return (got, "") if isinstance(got, dict) else (None, "crew config alert did not answer an object")
+
+
+def alert_argv(config_dir):
+    """(argv, error): where this fleet's alerts go NOW, asked of the CLI on
+    every call (`crew config alert default --json`), so a console change
+    takes effect at the next alert with no restart, and the floor and the
+    sentinel follow one rule (#1015): the raw FLEET_FLOOR_ALERT_CHANNEL
+    (file-only, the operator's) wins; else the wrapper FLEET_ALERT_NOTIFIER
+    names, a webhook only while its host is on host.conf ALERT_WEBHOOK_HOSTS;
+    else the host's own HOST_ALERT_*; else nothing. A refusal is logged."""
+    env = dict(os.environ)
+    env["CREW_CONFIG_DIR"] = config_dir
+    # This fleet's directory names the fleet: never one the floor's own
+    # environment names (front.py and jobs.py drop it the same way).
+    for k in ("CREW_ACTOR", "CREW_FLEET"):
+        env.pop(k, None)
+    # Its own process group, killed whole on a timeout (ping.run).
+    got, why = _ask(env)
+    if got is None:
+        # The fleet's own could not be read (it timed out, or failed): the
+        # host's own alert gets it, and the log says why.
+        host, why2 = _ask(env, host_only=True)
+        if host is None:
+            return [], "cannot read the alert of %s: %s; nor the host's: %s" % (config_dir, why, why2)
+        argv = [a for a in host.get("argv", []) if isinstance(a, str)]
+        return argv, "cannot read the alert of %s (%s) — the host's alert gets it" % (config_dir, why)
+    note = got.get("note", "") or ""
+    channel = got.get("channel")
+    if isinstance(channel, str) and channel.strip():
+        # The raw FLEET_FLOOR_ALERT_CHANNEL, split here as it always was on
+        # the floor: with shlex, so a quoted argument stays one word.
+        try:
+            return shlex.split(channel), note
+        except ValueError as exc:
+            return [], "invalid alert channel: %s" % exc
+    argv = [a for a in got.get("argv", []) if isinstance(a, str)]
+    return argv, note
 
 
 def _duration(seconds):
@@ -64,6 +99,12 @@ class ReachabilityAlerts:
         self.command_error = ""
         self.sent_events = set()
         self.dropped_events = {}
+        # A callable is read per alert (#1015: server.py passes alert_argv
+        # for its fleet); a string is a fixed command, as before.
+        self.resolve = command if callable(command) else None
+        if self.resolve is not None:
+            self.command = self.resolve
+            return
         try:
             self.command = shlex.split(command) if command else []
         except ValueError as exc:
@@ -71,10 +112,20 @@ class ReachabilityAlerts:
             self.command_error = "invalid alert channel: %s" % exc
             log(self.command_error)
 
+    def _argv(self):
+        if self.resolve is None:
+            return self.command
+        argv, err = self.resolve()
+        if err and err != self.command_error:
+            log(err)
+        self.command_error = err
+        return argv
+
     def _send(self, message):
-        if not self.command:
+        argv = self._argv()
+        if not argv:
             return False
-        rc, _, err = run(self.command, ALERT_TIMEOUT_S, message + "\n")
+        rc, _, err = run(argv, ALERT_TIMEOUT_S, message + "\n")
         if rc != 0:
             log("alert channel failed (rc=%d): %s" %
                 (rc, err.strip() or "no error text"))
