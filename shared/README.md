@@ -325,9 +325,12 @@ the operator if they surprise:
   green unchanged, graded with ceremony's semantics (ceremony#659) so the
   panel request and ceremony's merge gate agree. `lib/ready-ci.sh` grades
   the head commit's check suites per workflow file, not the rollup (which
-  reads green off a draft run's SKIPPED jobs). Every default-branch workflow
-  with a pull-request trigger (not housekeeping, release, build or deploy)
-  must report since the PR was marked ready; one that did not (a paths
+  reads green off a draft run's SKIPPED jobs), and reads each workflow's
+  `on:` key with ceremony's own parser. Every default-branch workflow with a
+  pull-request trigger (not housekeeping, release, build or deploy; a
+  pull_request_target one only if its types reach a PR head) must report
+  since the PR was marked ready; a workflow whose triggers cannot be read
+  holds; one that did not (a paths
   filter) or that skipped every job holds, never expiring — unless a
   maintainer (`maintainer=` in labels.conf) labels the PR `ci:waived` after
   its head arrived, which waives a workflow that never reported over an
@@ -337,6 +340,9 @@ the operator if they surprise:
   and is raised for a person (sentinel `no-pr-ci`). A tick that only waits
   on CI is not counted idle, for at most `READY_CI_HOLD_HOURS` (4) on one PR
   and head; past that it is raised (`ci-stuck`) and the request stays held.
+  The alert stays in Needs you while the PR is open at that head, however
+  long the box is stopped, until the PR closes or merges, its head or grade
+  moves, or it is dismissed.
   Any red check holds; there is no by-hand request on a red head. The host
   wakes no reviewer for a draft, and re-wakes a builder or reviewer when its
   PR's CI grade changes. A builder never pushes to a ready PR: it returns it

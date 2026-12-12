@@ -5,7 +5,9 @@ sentinel lists it for a person.
 
 Covered: a repository with no PR CI raised once however many boxes saw it,
 with the operator's wording; a stuck hold raised per PR and head, with its
-hours; both needing a human (Needs you lists exactly those); a box whose CI
+hours; both needing a human (Needs you lists exactly those); a stuck hold
+standing while its PR is open however long its box is stopped, clearing once
+the PR is closed or merged, its dismissal holding; a box whose CI
 state cannot be written raised off its latest run's log, and not off an
 older run's; and every alert gone once the box's file no longer carries it.
 """
@@ -70,15 +72,53 @@ t("a stuck hold is raised per PR and head", "CI for acme/site#7 at aaaaaaaaaaaa 
 t("it needs a person", True, stuck.get("needs_human"))
 t("it names the box", "alpha", stuck.get("evidence", {}).get("box"))
 
-# A line its box last refreshed two days ago is stale: a stopped box's file
-# stays in the store, and its alert must not stand forever.
+# A no-ci line its box last refreshed two days ago is stale: a stopped box's
+# file stays in the store, and its alert must not stand forever.
 OLD = NOW - 2 * 86400
-record("alpha", ["no-ci acme/old %d" % OLD, "stuck acme/site#8 %s pending %d %d" % ("b" * 40, OLD - 3600, OLD),
-                 "no-ci acme/new %d" % (OLD + 60)])
+record("alpha", ["no-ci acme/old %d" % OLD, "no-ci acme/new %d" % (OLD + 60)])
 record("beta", None)
 f = found()
-t("stale lines are not raised, a fresh one is", ["no-pr-ci:acme/new"],
+t("stale no-ci lines are not raised, a fresh one is", ["no-pr-ci:acme/new"],
   sorted(k for k in f if k.startswith(("no-pr-ci", "ci-stuck"))))
+
+# A stuck hold stays in Needs you while its PR is open, however long its box
+# has been stopped (the ruling): the host's last board reading (its merge
+# cache, one line per open PR) says which PRs are open. A PR gone from it —
+# closed or merged — clears; where the host has no reading of that board,
+# the line ages out after two days.
+WAKE = os.path.join(FLEET, "store", "wake")
+os.makedirs(WAKE)
+with open(os.path.join(WAKE, "acme_site.merge"), "w") as fh:
+    fh.write("8 ok\n12 conflict\n")
+LONG = NOW - 9 * 86400
+record("alpha", ["stuck acme/site#8 %s pending %d %d" % ("b" * 40, LONG - 3600, LONG),
+                 "stuck acme/site#9 %s missing %d %d" % ("c" * 40, LONG - 3600, LONG),
+                 "stuck acme/site#90 %s notrun %d %d" % ("e" * 40, NOW - 7200, NOW - 60),
+                 "stuck acme/other#3 %s pending %d %d" % ("d" * 40, OLD - 3600, OLD),
+                 "stuck acme/other#4 %s pending %d %d" % ("f" * 40, NOW - 7200, NOW - 60)])
+f = found()
+t("a stuck hold on an open PR stands however old, a gone PR's clears, an unread board ages out",
+  ["ci-stuck:acme/other#4@" + "f" * 12, "ci-stuck:acme/site#8@" + "b" * 12],
+  sorted(k for k in f if k.startswith("ci-stuck")))
+t("its hours count from the hold", "CI for acme/site#8 at bbbbbbbbbbbb has been pending for 217h",
+  f.get("ci-stuck:acme/site#8@" + "b" * 12, {}).get("what"))
+# The PR closes or merges: the next board reading drops it, and so does Needs you.
+with open(os.path.join(WAKE, "acme_site.merge"), "w") as fh:
+    fh.write("")
+f = found()
+t("a closed or merged PR's hold clears", [],
+  sorted(k for k in f if k.startswith("ci-stuck:acme/site")))
+# The operator dismisses it: Needs you skips a finding whose ack names its
+# `since`, and `since` holds while the finding stands — three days on, with
+# its box still stopped, it is the same finding, so the dismissal holds.
+with open(os.path.join(WAKE, "acme_site.merge"), "w") as fh:
+    fh.write("8 ok\n")
+stuck8 = "ci-stuck:acme/site#8@" + "b" * 12
+o1, _, _ = sentinel.run({"main": FLEET}, os.path.join(TMP, "state"), {}, now=NOW)
+o2, _, cl = sentinel.run({"main": FLEET}, os.path.join(TMP, "state"), {}, now=NOW + 3 * 86400)
+t("a dismissed hold stays dismissed while its PR is open",
+  (True, o1.get(stuck8, {}).get("since")), (stuck8 in o2, o2.get(stuck8, {}).get("since")))
+t("and is not cleared meanwhile", False, stuck8 in [c["id"] for c in cl])
 
 # The box's file no longer carries them: the findings clear.
 record("alpha", [])

@@ -58,6 +58,186 @@ READY_CI_MAINTAINERS=""
 _ready_ci_dir() { printf '%s' "${READY_CI_STATE_DIR:-$DUTY_DIR}"; }
 _ready_ci_now() { printf '%s' "${READY_CI_NOW:-$(date +%s)}"; }
 
+# ready_ci_workflow_facts — one workflow file's text on stdin →
+# "<category>\037<cover>\037<name>\037<bounded>" (a unit separator, so an
+# empty field survives the read): its `# category:` (first non-blank line),
+# whether it runs on pull requests (yes | no | unknown), its `name:`, and
+# whether a ready moment starts a run of it: a pull-request trigger whose
+# `types:` name ready_for_review (yes), none does (no), or types it cannot
+# read (unknown, which the grade treats as yes: bounded by the ready moment).
+# A UTF-8 byte-order mark on the first line is dropped before both readings.
+# A line-oriented reading of the `on:` key, not a YAML parser: it takes the
+# trigger names only where YAML puts them — the inline scalar, the items of
+# an inline [list] or the keys of an inline {map}, or the keys and `- items`
+# one level under a block `on:` (a column-0 sequence included) — so a branch,
+# path or tag named pull_request is not a trigger. An alias (`on: *x`, an
+# item `- *x`, a merge key `<<:`), an explicit `? key`, a block scalar or an
+# unbalanced flow is unknown, which holds. A pull_request_target trigger
+# covers unless its `types:` name none of reopened, synchronize or
+# ready_for_review (a labeler on `opened` only never runs on a ready
+# moment). Types are read as a one-line [list], a scalar, `- items` under
+# the key (at its indent or deeper), or a one-line {types: ...} map as the
+# trigger's value; an alias, a block scalar or a multi-line or unbalanced
+# flow is unread, and unread types cover. Empty types are the default.
+# Kept verbatim from ceremony (heavy-duty/ceremony#659, lib/ready-ci.sh), so
+# the engine's panel request and ceremony's merge gate read a workflow alike.
+ready_ci_workflow_facts() {
+  # Bytes, not characters: the byte-order mark is three bytes in any locale
+  # (gawk under a UTF-8 locale would read it as one character).
+  LC_ALL=C awk '
+    function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+    function unq(s) {
+      s = trim(s)
+      if (s ~ /^".*"$/ || s ~ /^\047.*\047$/) s = substr(s, 2, length(s) - 2)
+      return s
+    }
+    function nocomment(l,    i, c, q, out) {
+      q = ""; out = ""
+      for (i = 1; i <= length(l); i++) {
+        c = substr(l, i, 1)
+        if (q == "") {
+          if (c == "\"" || c == "\047") q = c
+          else if (c == "#" && (i == 1 || substr(l, i - 1, 1) ~ /[ \t]/)) break
+        } else if (c == q) q = ""
+        out = out c
+      }
+      return out
+    }
+    function ind(l) { match(l, /^ */); return RLENGTH }
+    function add(t) { t = unq(t); if (t != "") trig[t] = 1 }
+    # The depth-1 items of a one-line flow v ([...] or {...}) into arr;
+    # their count, or -1 when it does not balance on this line.
+    function items(v, arr,    kind, cl, i, c, d, cur, n) {
+      v = trim(v); kind = substr(v, 1, 1); cl = (kind == "[") ? "]" : "}"
+      if (substr(v, length(v), 1) != cl) return -1
+      v = substr(v, 2, length(v) - 2); d = 0; cur = ""; n = 0
+      for (i = 1; i <= length(v); i++) {
+        c = substr(v, i, 1)
+        if (c == "[" || c == "{") d++
+        else if (c == "]" || c == "}") d--
+        if (d < 0) return -1
+        if (c == "," && d == 0) { if (trim(cur) != "") arr[++n] = trim(cur); cur = "" } else cur = cur c
+      }
+      if (d != 0) return -1
+      if (trim(cur) != "") arr[++n] = trim(cur)
+      return n
+    }
+    function keyof(x,    k) { k = x; sub(/[ \t]*:.*$/, "", k); return unq(k) }
+    function valof(x,    v) { if (x !~ /:/) return ""; v = x; sub(/^[^:]*:[ \t]*/, "", v); return trim(v) }
+    function flow(v,    arr, n, j, k, kind) {
+      kind = substr(trim(v), 1, 1)
+      n = items(v, arr)
+      if (n < 0) { unknown = 1; return }
+      for (j = 1; j <= n; j++) {
+        if (kind == "{") { k = keyof(arr[j]); add(k); if (valof(arr[j]) != "") unread[k] = 1 }
+        else if (arr[j] ~ /^[*&[{]/) unknown = 1
+        else add(arr[j])
+      }
+    }
+    # A types value v for trigger k: a one-line list or a scalar; anything
+    # else (alias, block scalar, map, multi-line flow) is unread.
+    function typesval(k, v,    arr, n, j) {
+      if (v ~ /^&[^ \t]+/) { sub(/^&[^ \t]+[ \t]*/, "", v); v = trim(v) }
+      typesset[k] = 1
+      if (v == "") { intypes = 1; return }
+      if (v ~ /^[*|>{]/) { unread[k] = 1; return }
+      if (v ~ /^\[/) {
+        n = items(v, arr)
+        if (n < 0) { unread[k] = 1; return }
+        for (j = 1; j <= n; j++) types[k] = types[k] " " unq(arr[j])
+        return
+      }
+      types[k] = types[k] " " unq(v)
+    }
+    # The value written on the trigger key line itself.
+    function childval(k, v,    arr, n, j) {
+      if (v == "" || v ~ /^(\{\}|null|~)$/) return
+      if (k != "pull_request" && k != "pull_request_target") return
+      if (v ~ /^\{/) {
+        n = items(v, arr)
+        if (n < 0) { unread[k] = 1; return }
+        for (j = 1; j <= n; j++) if (keyof(arr[j]) == "types") typesval(k, valof(arr[j]))
+        intypes = 0
+        return
+      }
+      unread[k] = 1
+    }
+    function istype(k, t,    n, j, ts, list) {
+      list = types[k]; gsub(/[,"\047]/, " ", list); n = split(list, ts, /[ \t]+/)
+      for (j = 1; j <= n; j++) if (ts[j] == t) return 1
+      return 0
+    }
+    function hastypes(k,    list) { list = types[k]; gsub(/[ \t,"\047]/, "", list); return typesset[k] && list != "" }
+    # Does trigger k run on a ready moment (yes | no | unknown) / on a PR head at all?
+    function readies(k) {
+      if (unread[k]) return "unknown"
+      return (hastypes(k) && istype(k, "ready_for_review")) ? "yes" : "no"
+    }
+    function prtruns(k) {
+      if (unread[k] || !hastypes(k)) return 1
+      return istype(k, "ready_for_review") || istype(k, "synchronize") || istype(k, "reopened")
+    }
+    { raw = $0; if (NR == 1 && substr(raw, 1, 3) == "\357\273\277") raw = substr(raw, 4); sub(/\r$/, "", raw) }
+    !catdone && raw !~ /^[ \t]*$/ {
+      catdone = 1
+      if (raw ~ /^#[ \t]*category:[ \t]*[a-z]+[ \t]*$/) { c = raw; sub(/^#[ \t]*category:[ \t]*/, "", c); category = trim(c) }
+    }
+    { line = nocomment(raw); sub(/[ \t]+$/, "", line) }
+    line ~ /^[ \t]*$/ { next }
+    ind(line) == 0 && line ~ /^\?/ { unknown = 1; inon = 0; next }
+    ind(line) == 0 && line !~ /^-/ {
+      inon = 0
+      if (line ~ /^name[ \t]*:/ && name == "") { name = line; sub(/^name[ \t]*:[ \t]*/, "", name); name = unq(name) }
+      if (line ~ /^(on|"on"|\047on\047|true)[ \t]*:/) {
+        found = 1; v = line; sub(/^[^:]*:[ \t]*/, "", v); v = trim(v)
+        if (v ~ /^&[^ \t]+/) sub(/^&[^ \t]+[ \t]*/, "", v)
+        if (v == "") { inon = 1; child = -1; cur = ""; next }
+        if (v ~ /^[*|>]/) { unknown = 1; next }
+        if (v ~ /^[[{]/) flow(v); else add(v)
+      }
+      next
+    }
+    !inon { next }
+    {
+      i = ind(line); body = trim(line)
+      if (child < 0) child = i
+      if (i < child) { unknown = 1; next }
+      if (i == child) {
+        intypes = 0; typesind = ""
+        if (body ~ /^-/) { x = body; sub(/^-[ \t]*/, "", x); if (x ~ /^[[{*&]/) unknown = 1; else add(x); cur = ""; next }
+        k = keyof(body)
+        if (k == "<<") { unknown = 1; cur = ""; next }
+        add(k); cur = k
+        childval(k, valof(body))
+        next
+      }
+      if ((cur != "pull_request" && cur != "pull_request_target") || unread[cur]) next
+      if (intypes) {
+        if (body ~ /^-/ && i >= typesind) {
+          x = body; sub(/^-[ \t]*/, "", x)
+          if (x ~ /^[*&[{|>]/) unread[cur] = 1; else types[cur] = types[cur] " " unq(x)
+          next
+        }
+        if (i <= typesind) intypes = 0
+        else next
+      }
+      if (typesind == "" && keyof(body) == "types") { typesind = i; typesval(cur, valof(body)); next }
+    }
+    END {
+      cover = "no"; bounded = "no"
+      if ("pull_request" in trig) cover = "yes"
+      if (("pull_request_target" in trig) && prtruns("pull_request_target")) cover = "yes"
+      for (k in trig) if (k == "pull_request" || k == "pull_request_target") {
+        r = readies(k)
+        if (r == "yes") bounded = "yes"
+        else if (r == "unknown" && bounded != "yes") bounded = "unknown"
+      }
+      if (unknown) cover = "unknown"
+      gsub(/\037/, " ", name)
+      printf "%s\037%s\037%s\037%s\n", category, cover, name, bounded
+    }'
+}
+
 # ready_ci_maintainers — a labels.conf on stdin → its `maintainer=` logins,
 # space-separated, lowercased; empty when there is no line. Read as
 # ceremony's merge gate reads it (lib/conf-setting.sh, ready_ci_waivers):
@@ -81,9 +261,36 @@ ready_ci_maintainers() {
   printf '%s\n' "${row[*]-}" | tr '[:upper:]' '[:lower:]'
 }
 
+# _ready_ci_files — the workflows payload on stdin → a JSON array, one object
+# per .yml/.yaml file: path, category, cover (yes|no|unknown — a file whose
+# text did not come back is unknown), bounded (a ready moment starts a run of
+# it), covered (cover yes, and not housekeeping, release, build or deploy).
+# No workflows directory is no files; a tree that cannot be read fails (rc 1).
+_ready_ci_files() {
+  local listing path text facts category cover name="" bounded out=""
+  listing="$(jq -r '.data.repository.object | if . == null then empty
+      elif (.entries | type) != "array" then error("unreadable tree") else .entries[] end
+      | select((.name // "") | test("\\.ya?ml$"))
+      | [".github/workflows/" + .name, (if (.object.text | type) == "string" then (.object.text | @base64) else "-" end)] | @tsv' 2>/dev/null)" \
+    || return 1
+  while IFS=$'\t' read -r path text; do
+    [ -n "$path" ] || continue
+    if [ "$text" = - ]; then
+      category="" cover=unknown bounded=unknown
+    else
+      facts="$(printf '%s' "$text" | base64 -d | ready_ci_workflow_facts)" || return 1
+      IFS=$'\037' read -r category cover name bounded <<<"$facts"
+    fi
+    out+="$(jq -cn --arg p "$path" --arg c "$category" --arg v "${cover:-unknown}" --arg b "${bounded:-unknown}" \
+      '{path: $p, category: $c, cover: $v, bounded: ($b != "no"),
+        covered: ($v == "yes" and ((["housekeeping", "release", "build", "deploy"] | index([$c])) == null))}'),"
+  done <<<"$listing"
+  : "$name"
+  printf '[%s]\n' "${out%,}"
+}
+
 # ready_ci_workflows REPO — read REPO's default-branch workflow files: set
-# READY_CI_WFS to ready-ci-workflows.jq's array (each file's path, category,
-# whether it is covered CI and whether it runs on ready_for_review) and
+# READY_CI_WFS to _ready_ci_files's array and
 # READY_CI_HAS_PR_CI to true when any file is covered; and
 # READY_CI_MAINTAINERS to its labels.conf's maintainers (ready_ci_maintainers;
 # empty when unreadable, so nobody waives). One GraphQL call, cached per
@@ -103,7 +310,7 @@ ready_ci_workflows() {
       conf: object(expression:"HEAD:.github/labels.conf"){ ... on Blob { text } }
     } }' 2>/dev/null </dev/null)" || return 1
   jq -e '.data.repository' >/dev/null 2>&1 <<<"$payload" || return 1
-  wfs="$(jq -c -f "$READY_CI_LIB_DIR/jq/ready-ci-workflows.jq" 2>/dev/null <<<"$payload")" || return 1
+  wfs="$(_ready_ci_files <<<"$payload")" || return 1
   [ -n "$wfs" ] || return 1
   READY_CI_HAS_PR_CI="$(jq -r 'any(.[]; .covered)' <<<"$wfs")"
   _READY_CI_WF[$repo]="$READY_CI_HAS_PR_CI $wfs"; READY_CI_WFS="$wfs"
@@ -218,7 +425,7 @@ ready_ci_signal() {
       commits(last:1){nodes{commit{
         oid committedDate
         checkSuites(last:100){totalCount nodes{
-          status conclusion createdAt app{slug} workflowRun{event file{path} workflow{name}}
+          status conclusion createdAt app{slug} workflowRun{event file{path} workflow{name resourcePath}}
           checkRuns(first:100, filterBy:{checkType:LATEST}){totalCount nodes{status conclusion}}
         }}
         status{contexts{state}}

@@ -226,7 +226,6 @@ D981_HEAD="9898989898989898989898989898989898989898"
 D981_OLD="8787878787878787878787878787878787878787"
 D981_T0="$(date -u -d 2026-12-01T10:00:00Z +%s)"   # the ready moment
 RCJQ="$SHARED/lib/jq/ready-ci.jq"
-WFJQ="$SHARED/lib/jq/ready-ci-workflows.jq"
 export READY_CI_STATE_DIR="$TMP/review-981-state"; mkdir -p "$READY_CI_STATE_DIR"
 D981_REAL="$SHARED/test/data/981-workflows"
 d981_wf_payload() { # name:path... -> the tree payload
@@ -241,7 +240,7 @@ D981_WFP_CREW="$(d981_wf_payload "checks.yml:$D981_REAL/checks.yml" "ci.yml:$D98
 D981_WFP_NOCI="$(d981_wf_payload "housekeeping.yml:$D981_REAL/housekeeping.yml")"
 # crew's own: checks.yml (covered, not run on ready_for_review), ci.yml
 # (covered, run on ready_for_review), housekeeping.
-D981_WFS="$(jq -c -f "$WFJQ" <<<"$D981_WFP_CREW")"
+D981_WFS="$(_ready_ci_files <<<"$D981_WFP_CREW")"
 d981_runs() { # conclusion... (QUEUED/IN_PROGRESS for an unfinished run) -> runs json
   local c out=""
   for c in "$@"; do
@@ -347,14 +346,32 @@ t ready-ci-newest-suite-supersedes-even-a-pass notrun \
   "$(d981_g "[$D981_GUARDS,$D981_READY_OK,$(d981_suite ci 2026-12-01T10:30:00Z "$(d981_runs SKIPPED)")]")"
 t ready-ci-a-tie-takes-the-worse "red red" \
   "$(d981_g "[$D981_GUARDS,$D981_READY_OK,$D981_READY_RED]") $(d981_g "[$D981_GUARDS,$D981_READY_RED,$D981_READY_OK]")"
-# Per event: a push run's failure is not superseded by a newer pull_request
-# run's pass (ceremony: red or pending in either event wins).
-t ready-ci-red-in-another-event-is-red red \
-  "$(d981_g "[$D981_GUARDS,$(d981_suite ci 2026-12-01T10:00:02Z "$(d981_runs FAILURE)" COMPLETED FAILURE | jq -c '.workflowRun.event = "push"'),$D981_READY_OK]")"
-t ready-ci-pending-in-another-event-holds pending \
-  "$(d981_g "[$D981_GUARDS,$(d981_suite ci 2026-12-01T10:00:02Z "$(d981_runs QUEUED)" | jq -c '.workflowRun.event = "push"'),$D981_READY_OK]")"
+# Ceremony's file_grade (M2): the newest pull-request suite is the file's
+# word; a push suite speaks too only when at least as new, the worse
+# winning. An older red push suite is cleared by a newer PR pass; a newer or
+# same-instant push red, or push pending, is not; a newer push pass never
+# clears a PR red.
+d981_push() { d981_suite ci "$@" | jq -c '.workflowRun.event = "push"'; }
+t ready-ci-an-older-push-red-is-cleared-by-a-pr-pass green \
+  "$(d981_g "[$D981_GUARDS,$(d981_push 2026-12-01T10:00:02Z "$(d981_runs FAILURE)" COMPLETED FAILURE),$D981_READY_OK]")"
+t ready-ci-an-older-push-pending-is-cleared-by-a-pr-pass green \
+  "$(d981_g "[$D981_GUARDS,$(d981_push 2026-12-01T10:00:02Z "$(d981_runs QUEUED)"),$D981_READY_OK]")"
+t ready-ci-a-newer-push-red-is-red red \
+  "$(d981_g "[$D981_GUARDS,$D981_READY_OK,$(d981_push 2026-12-01T10:00:09Z "$(d981_runs FAILURE)" COMPLETED FAILURE)]")"
+t ready-ci-a-same-instant-push-red-is-red "red red" \
+  "$(d981_g "[$D981_GUARDS,$D981_READY_OK,$(d981_push 2026-12-01T10:00:05Z "$(d981_runs FAILURE)" COMPLETED FAILURE)]") $(d981_g "[$D981_GUARDS,$(d981_push 2026-12-01T10:00:05Z "$(d981_runs FAILURE)" COMPLETED FAILURE),$D981_READY_OK]")"
+t ready-ci-a-newer-push-pending-holds pending \
+  "$(d981_g "[$D981_GUARDS,$D981_READY_OK,$(d981_push 2026-12-01T10:00:09Z "$(d981_runs QUEUED)")]")"
+t ready-ci-a-newer-push-pass-never-clears-a-pr-red red \
+  "$(d981_g "[$D981_GUARDS,$D981_READY_RED,$(d981_push 2026-12-01T10:00:09Z "$(d981_runs SUCCESS)")]")"
+t ready-ci-a-push-suite-alone-is-the-word "green red" \
+  "$(d981_g "[$D981_GUARDS,$(d981_push 2026-12-01T10:00:09Z "$(d981_runs SUCCESS)")]") $(d981_g "[$D981_GUARDS,$(d981_push 2026-12-01T10:00:09Z "$(d981_runs FAILURE)" COMPLETED FAILURE)]")"
+# A pull_request_target suite is a pull-request suite: a newer push pass
+# does not clear its red.
+t ready-ci-pull-request-target-is-a-pr-event red \
+  "$(d981_g "[$D981_GUARDS,$(d981_suite ci 2026-12-01T10:00:05Z "$(d981_runs FAILURE)" COMPLETED FAILURE | jq -c '.workflowRun.event = "pull_request_target"'),$(d981_push 2026-12-01T10:00:09Z "$(d981_runs SUCCESS)")]")"
 t ready-ci-else-the-newest-event-is-the-word notrun \
-  "$(d981_g "[$D981_GUARDS,$(d981_suite ci 2026-12-01T10:00:02Z "$(d981_runs SUCCESS)" | jq -c '.workflowRun.event = "push"'),$D981_READY_SKIP]")"
+  "$(d981_g "[$D981_GUARDS,$(d981_push 2026-12-01T10:00:02Z "$(d981_runs SUCCESS)"),$D981_READY_SKIP]")"
 t ready-ci-a-tie-takes-the-worse-at-every-rank "pending pending notrun notrun" \
   "$(d981_g "[$D981_GUARDS,$D981_READY_Q,$D981_READY_SKIP]") $(d981_g "[$D981_GUARDS,$D981_READY_SKIP,$D981_READY_Q]") $(d981_g "[$D981_GUARDS,$D981_READY_OK,$D981_READY_SKIP]") $(d981_g "[$D981_GUARDS,$D981_READY_SKIP,$D981_READY_OK]")"
 t ready-ci-a-cancelled-tie-is-superseded "green green" \
@@ -363,6 +380,44 @@ t ready-ci-a-cancelled-run-a-newer-one-replaced green \
   "$(d981_g "[$D981_GUARDS,$(d981_suite ci 2026-12-01T10:00:02Z "$(d981_runs CANCELLED)" COMPLETED CANCELLED),$D981_READY_OK]")"
 t ready-ci-a-cancel-after-a-pass-is-red red \
   "$(d981_g "[$D981_GUARDS,$D981_READY_OK,$(d981_suite ci 2026-12-01T10:30:00Z "$(d981_runs CANCELLED)" COMPLETED CANCELLED)]")"
+# The supersede rule, exactly: same file, same event family
+# (pull_request with pull_request_target; any other event alone), created at
+# the same instant or later, conclusion not CANCELLED (a run still going
+# counts); another file's or another family's run supersedes nothing.
+t ready-ci-a-cancel-superseded-by-a-running-suite pending \
+  "$(d981_g "[$D981_GUARDS,$D981_READY_CXL,$(d981_suite ci 2026-12-01T10:00:05Z "$(d981_runs QUEUED)")]")"
+t ready-ci-a-push-suite-does-not-supersede-a-pr-cancel red \
+  "$(d981_g "[$D981_GUARDS,$D981_READY_CXL,$(d981_push 2026-12-01T10:00:05Z "$(d981_runs SUCCESS)")]")"
+t ready-ci-a-pull-request-target-suite-supersedes-a-pr-cancel green \
+  "$(d981_g "[$D981_GUARDS,$D981_READY_CXL,$(d981_suite ci 2026-12-01T10:00:05Z "$(d981_runs SUCCESS)" | jq -c '.workflowRun.event = "pull_request_target"')]")"
+t ready-ci-a-push-cancel-is-superseded-by-a-push-run green \
+  "$(d981_g "[$D981_GUARDS,$D981_READY_OK,$(d981_push 2026-12-01T10:00:09Z "$(d981_runs CANCELLED)" COMPLETED CANCELLED),$(d981_push 2026-12-01T10:00:09Z "$(d981_runs SUCCESS)")]")"
+t ready-ci-another-files-run-supersedes-nothing red \
+  "$(d981_g "[$D981_GUARDS,$D981_READY_CXL,$(d981_suite lint 2026-12-01T10:00:09Z "$(d981_runs SUCCESS)")]")"
+t ready-ci-an-older-cancel-does-not-supersede-a-cancel red \
+  "$(d981_g "[$D981_GUARDS,$(d981_suite ci 2026-12-01T10:00:02Z "$(d981_runs CANCELLED)" COMPLETED CANCELLED),$D981_READY_CXL]")"
+# Same-instant ties: across events the worse wins (either order), and within
+# an app the worse wins (either order).
+t ready-ci-a-same-instant-push-pass-beside-a-pr-red "red red" \
+  "$(d981_g "[$D981_GUARDS,$D981_READY_RED,$(d981_push 2026-12-01T10:00:05Z "$(d981_runs SUCCESS)")]") $(d981_g "[$D981_GUARDS,$(d981_push 2026-12-01T10:00:05Z "$(d981_runs SUCCESS)"),$D981_READY_RED]")"
+t ready-ci-a-same-instant-app-tie-takes-the-worse "red red" \
+  "$(d981_rci "$(d981_ci "[$(d981_suite app:circleci 2026-12-01T10:02:00Z "$(d981_runs FAILURE)"),$(d981_suite app:circleci 2026-12-01T10:02:00Z "$(d981_runs SUCCESS)")]")" '[]') $(d981_rci "$(d981_ci "[$(d981_suite app:circleci 2026-12-01T10:02:00Z "$(d981_runs SUCCESS)"),$(d981_suite app:circleci 2026-12-01T10:02:00Z "$(d981_runs FAILURE)")]")" '[]')"
+# Another workflow's notrun or green beside a covered green is no word.
+t ready-ci-another-workflows-notrun-or-green-is-no-word "green green" \
+  "$(d981_g "[$D981_GUARDS,$D981_READY_OK,$(d981_suite lint 2026-12-01T10:00:05Z "$(d981_runs SKIPPED)")]") $(d981_g "[$D981_GUARDS,$D981_READY_OK,$(d981_suite lint 2026-12-01T10:00:05Z "$(d981_runs SUCCESS)")]")"
+# The time bound is lifted only for a file that runs on pull requests and not
+# on ready_for_review (L5): a push-only workflow's run before the ready moment
+# is another moment's word.
+D981_WFS_PUSH="$(jq -c '. + [{path:".github/workflows/nightly.yml",category:"",cover:"no",bounded:false,covered:false}]' <<<"$D981_WFS")"
+t ready-ci-a-push-only-runs-before-ready-are-not-counted green \
+  "$(d981_rci "$(d981_ci "[$D981_GUARDS,$D981_READY_OK,$(d981_suite nightly 2026-12-01T09:01:00Z "$(d981_runs FAILURE)" COMPLETED FAILURE)]")" "$D981_WFS_PUSH")"
+# A suite whose run names no file path takes it from the workflow's
+# resourcePath (ceremony's fallback).
+d981_rp() { jq -c '.workflowRun.file = null | .workflowRun.workflow.resourcePath = "/o/r/actions/workflows/ci.yml"'; }
+t ready-ci-the-file-from-the-resource-path "green red" \
+  "$(d981_g "[$D981_GUARDS,$(d981_rp <<<"$D981_READY_OK")]") $(d981_g "[$D981_GUARDS,$(d981_rp <<<"$D981_READY_RED")]")"
+t ready-ci-no-path-and-no-resource-path-is-no-file missing \
+  "$(d981_g "[$D981_GUARDS,$(jq -c '.workflowRun.file = null' <<<"$D981_READY_OK")]")"
 # The ready moment (F5): a workflow that runs on ready_for_review counts only
 # its suites since the newest ready or reopened event (60 s of skew), or the
 # opening of a PR opened ready; one that does not — crew's checks.yml —
@@ -397,15 +452,15 @@ t ready-ci-an-unknown-workflow-counts pending \
 t ready-ci-workflows-are-their-files red \
   "$(d981_g "[$D981_GUARDS,$D981_READY_RED,$(d981_suite other 2026-12-01T10:30:00Z "$(d981_runs SUCCESS)" '' '' ci)]")"
 t ready-ci-an-unread-workflow-holds pending \
-  "$(d981_rci "$(d981_ci "[$D981_GUARDS,$D981_READY_OK]")" "$(jq -c '. + [{path:".github/workflows/x.yml",unread:true,category:"",covered:false,ready:false}]' <<<"$D981_WFS")")"
+  "$(d981_rci "$(d981_ci "[$D981_GUARDS,$D981_READY_OK]")" "$(jq -c '. + [{path:".github/workflows/x.yml",category:"",cover:"unknown",bounded:true,covered:false}]' <<<"$D981_WFS")")"
 # Third-party CI is CI: its suites and the commit statuses. An app's empty
-# suite is a placeholder, no evidence; any red suite of an app is red.
+# suite is a placeholder, no evidence; an app's newest suite is its word.
 t ready-ci-an-empty-third-party-suite-is-not-evidence none \
   "$(d981_rci "$(d981_ci "[$(jq -cn '{status:"QUEUED",conclusion:null,createdAt:"2026-12-01T10:00:02Z",checkRuns:{totalCount:0,nodes:[]},app:{slug:"circleci"},workflowRun:null}')]")" '[]')"
 t ready-ci-third-party-suite-counts green "$(d981_rci "$(d981_ci "[$(d981_suite app:circleci 2026-12-01T10:01:00Z "$(d981_runs SUCCESS)")]")" '[]')"
 t ready-ci-third-party-suite-pending-holds pending \
   "$(d981_g "[$D981_GUARDS,$D981_READY_OK,$(d981_suite app:circleci 2026-12-01T10:01:00Z "$(d981_runs IN_PROGRESS)")]")"
-t ready-ci-an-apps-older-red-is-red red \
+t ready-ci-an-apps-older-red-is-cleared green \
   "$(d981_rci "$(d981_ci "[$(d981_suite app:circleci 2026-12-01T10:01:00Z "$(d981_runs FAILURE)"),$(d981_suite app:circleci 2026-12-01T10:02:00Z "$(d981_runs SUCCESS)")]")" '[]')"
 # Per app, its newest suite is its word; two apps are two words.
 t ready-ci-an-apps-newest-suite-is-its-word green \
@@ -448,6 +503,13 @@ t ready-ci-a-new-head-lapses-the-waiver missing \
   "$(D981_COMMITTED=2026-12-01T10:20:00Z d981_w "$D981_W_OK" "[$(d981_suite checks 2026-12-01T10:20:30Z "$(d981_runs SUCCESS)")]")"
 t ready-ci-a-label-before-ready missing "$(d981_w "[$(d981_waiver 2026-12-01T09:30:00Z User alice)]" "[$D981_GUARDS]")"
 t ready-ci-a-label-at-the-instant-is-not-after missing "$(d981_w "[$(d981_waiver 2026-12-01T10:00:00Z User alice)]" "[$D981_GUARDS]")"
+# The head's first suite bounds the waiver: one applied before any suite at
+# this head is a waiver of nothing that ran; the FIRST suite is the bound,
+# not a later one.
+t ready-ci-a-label-before-the-first-suite missing \
+  "$(d981_w "$D981_W_OK" "[$(d981_suite checks 2026-12-01T10:06:00Z "$(d981_runs SUCCESS)")]")"
+t ready-ci-the-first-suite-not-the-last waived \
+  "$(d981_w "$D981_W_OK" "[$(d981_suite checks 2026-12-01T10:01:00Z "$(d981_runs SUCCESS)"),$(d981_suite app:circleci 2026-12-01T10:06:00Z "$(d981_runs SUCCESS)")]")"
 # It waives only missing, over an otherwise green head: never red, pending
 # or notrun, and never a head where nothing ran.
 t ready-ci-a-waiver-over-all-skipped notrun "$(d981_w "$D981_W_OK" "[$D981_GUARDS,$D981_READY_SKIP]")"
@@ -478,7 +540,7 @@ t ready-ci-the-rollup-alone-reads-green-too-early "green green" \
 # takes each run's latest attempt, each suite's own conclusion, file and
 # event, and the PR's ready moments.
 t ready-ci-query-reads-the-newest-suites 1 "$(grep -c 'checkSuites(last:100){totalCount nodes{' "$SHARED/lib/ready-ci.sh")"
-t ready-ci-query-reads-what-it-grades 1 "$(grep -c 'status conclusion createdAt app{slug} workflowRun{event file{path} workflow{name}}' "$SHARED/lib/ready-ci.sh")"
+t ready-ci-query-reads-what-it-grades 1 "$(grep -c 'status conclusion createdAt app{slug} workflowRun{event file{path} workflow{name resourcePath}}' "$SHARED/lib/ready-ci.sh")"
 t ready-ci-query-reads-the-ready-moments 1 "$(grep -c 'itemTypes:\[READY_FOR_REVIEW_EVENT, REOPENED_EVENT\]' "$SHARED/lib/ready-ci.sh")"
 
 # Which workflows are CI, from each default-branch file's first-line category
@@ -495,10 +557,10 @@ d981_workflows() ( # payload|ERR -> has-pr-ci, the covered files, both reads' rc
   printf '%s %s %s/%s %s' "${READY_CI_HAS_PR_CI:--}" "$cov" "$a" "$b" "$(grep -c 'HEAD:.github/workflows' "$D981_WF_CALLS")"
 )
 t ready-ci-crews-real-workflows 'true [".github/workflows/checks.yml",".github/workflows/ci.yml"] 0/0 1' "$(d981_workflows "$D981_WFP_CREW")"
-t ready-ci-crews-ci-runs-on-ready '[".github/workflows/ci.yml",".github/workflows/housekeeping.yml"]' "$(jq -c 'map(select(.ready) | .path)' <<<"$D981_WFS")"
+t ready-ci-crews-ci-runs-on-ready '[".github/workflows/ci.yml",".github/workflows/housekeeping.yml"]' "$(jq -c 'map(select(.bounded) | .path)' <<<"$D981_WFS")"
 # The copies above are crew's own; the live files must still read the same.
 t ready-ci-the-copies-match-the-live-workflows "$D981_WFS" \
-  "$(d981_wf_payload "checks.yml:$ROOT/.github/workflows/checks.yml" "ci.yml:$ROOT/.github/workflows/ci.yml" "housekeeping.yml:$ROOT/.github/workflows/housekeeping.yml" | jq -c -f "$WFJQ")"
+  "$(d981_wf_payload "checks.yml:$ROOT/.github/workflows/checks.yml" "ci.yml:$ROOT/.github/workflows/ci.yml" "housekeeping.yml:$ROOT/.github/workflows/housekeeping.yml" | _ready_ci_files)"
 t ready-ci-housekeeping-alone-is-no-pr-ci 'false [] 0/0 1' "$(d981_workflows "$D981_WFP_NOCI")"
 # shellcheck disable=SC2317  # the stub is reached only through the library
 t ready-ci-the-same-read-names-the-maintainers "alice|alice" "$(
@@ -516,7 +578,12 @@ t ready-ci-push-only-is-not-pr-ci 'false [] 0/0 1' "$(d981_wf1 $'on:\n  push:\n 
 # Only the `on:` key: a step reading the PR's number, a commented-out trigger
 # and a job named pull_request name no trigger.
 t ready-ci-a-step-is-not-a-trigger 'false [] 0/0 1' "$(d981_wf1 $'on:\n  issues:\n  # pull_request:\njobs:\n  pull_request:\n    if: github.event.pull_request.number\n    steps:\n      - run: echo ${{ github.event.pull_request.number }}\n' 7)"
-t ready-ci-pull-request-target-is-pr-ci "true [\".github/workflows/w8.yml\"] 0/0 1" "$(d981_wf1 $'on:\n  pull_request_target:\n    types: [opened]\n' 8)"
+# pull_request_target covers unless its types reach no PR head (L5): a
+# labeler on `opened` alone never runs on a ready moment.
+t ready-ci-pull-request-target-is-pr-ci "true [\".github/workflows/w8.yml\"] 0/0 1" "$(d981_wf1 $'on:\n  pull_request_target:\n    types: [opened, synchronize]\n' 8)"
+t ready-ci-a-labeler-on-opened-is-not-pr-ci 'false [] 0/0 1' "$(d981_wf1 $'on:\n  pull_request_target:\n    types: [opened]\n' 81)"
+t ready-ci-pull-request-target-types-as-a-list "true [\".github/workflows/w82.yml\"] 0/0 1" "$(d981_wf1 $'on:\n  pull_request_target:\n    types:\n      - labeled\n      - reopened\n' 82)"
+t ready-ci-pull-request-target-untyped-covers "true [\".github/workflows/w83.yml\"] 0/0 1" "$(d981_wf1 $'on: [pull_request_target]\n' 83)"
 # The category is the first line's: housekeeping, release, build and deploy
 # are never CI; a category line further down is no category.
 t ready-ci-housekeeping-by-its-category-line 'false [] 0/0 1' "$(d981_wf1 $'# category: housekeeping\nname: bookkeeping\non: [pull_request]\n' 9)"
@@ -528,6 +595,55 @@ t ready-ci-no-workflows-dir-is-no-pr-ci 'false [] 0/0 1' "$(d981_workflows '{"da
 # A failed read is cached too: one read per tick, and every PR of that repo
 # holds on it.
 t ready-ci-a-failed-read-is-cached '- ! 1/1 1' "$(d981_workflows ERR)"
+# The `on:` key read as ceremony's merge gate reads it (L4): each file's
+# cover (yes | no | unknown) and whether a ready moment starts a run of it.
+d981_cover() { d981_wf_payload "$(d981_wf_text "$1" "$2")" | _ready_ci_files | jq -r '.[0] | "\(.cover)/\(.bounded)"'; }
+t ready-ci-a-block-scalar-on-is-unknown unknown/false "$(d981_cover $'on: >-\n  pull_request\n' 20)"
+t ready-ci-an-alias-on-is-unknown unknown/false "$(d981_cover $'x: &t [push]\non: *t\n' 21)"
+t ready-ci-an-unbalanced-flow-is-unknown unknown/false "$(d981_cover $'on: [push, pull_request\n' 22)"
+t ready-ci-a-flow-map-reads-as-the-block-form "yes/true no/false" \
+  "$(d981_cover $'on: {pull_request: {types: [opened]}, push: {}}\n' 23) $(d981_cover $'on: {push: {branches: [pull_request]}}\n' 24)"
+t ready-ci-a-block-map-with-ready-types "yes/true yes/false" \
+  "$(d981_cover $'on:\n  pull_request:\n    types: [opened, ready_for_review]\n' 25) $(d981_cover $'on:\n  pull_request:\n    types: [opened]\n' 26)"
+# Trigger names only as keys under `on:`: a branch, path or tag named
+# pull_request is not one; `#` inside a value is not a comment.
+t ready-ci-a-branch-named-pull-request-is-not-a-trigger no/false \
+  "$(d981_cover $'on:\n  push:\n    branches:\n      - pull_request\n    paths: [\'pull_request/**\']\n' 27)"
+t ready-ci-a-hash-inside-a-value-is-not-a-comment "yes/false no/false" \
+  "$(d981_cover $'on:\n  pull_request:\n    branches: [a#b]\n' 28) $(d981_cover $'on:\n  push:\n#  pull_request:\n' 29)"
+t ready-ci-a-quoted-hash-is-not-a-comment no/false "$(d981_cover $'on:\n  push:\n    branches: ["x #"]\n  issues:\n' 30)"
+# An unknown workflow holds the head however green the rest is.
+t ready-ci-an-unknown-on-holds-the-head pending \
+  "$(d981_rci "$(d981_ci "[$D981_GUARDS,$D981_READY_OK]")" "$(d981_wf_payload "checks.yml:$D981_REAL/checks.yml" "ci.yml:$D981_REAL/ci.yml" "$(d981_wf_text $'on: *t\n' 31)" | _ready_ci_files)")"
+# The directory's entries: .yml and .yaml files are workflows; anything else
+# is not read at all (a README naming pull_request covers nothing); a file
+# whose text did not come back is unknown.
+t ready-ci-a-yaml-file-is-a-workflow 'true [".github/workflows/w32.yaml"] 0/0 1' \
+  "$(d981_workflows "$(d981_wf_payload "w32.yaml:$(d981_wf_text $'on: [pull_request]\n' 32 | cut -d: -f2)")")"
+t ready-ci-other-entries-are-not-workflows 'false [] 0/0 1 0' \
+  "$(d981_workflows "$(d981_wf_payload "README.md:$(d981_wf_text $'on: [pull_request]\n' 33 | cut -d: -f2)" "lib:$(d981_wf_text '' 34 | cut -d: -f2)")") $(d981_wf_payload "README.md:$(d981_wf_text $'on: [pull_request]\n' 33 | cut -d: -f2)" | _ready_ci_files | jq length)"
+t ready-ci-an-unread-file-is-unknown unknown/true \
+  "$(jq -c '.data.repository.object.entries[0].object = null' <<<"$(d981_wf_payload "$(d981_wf_text $'on: [pull_request]\n' 35)")" | _ready_ci_files | jq -r '.[0] | "\(.cover)/\(.bounded)"')"
+# Ceremony's settled reading: a byte-order mark is dropped, `true:` is
+# `on:` (YAML 1.1), a trailing comment after a trigger is no part of it, an
+# `on:` that is not top-level is no trigger, and a merge key is unknown.
+t ready-ci-a-bom-is-dropped yes/false "$(d981_cover $'\xef\xbb\xbfon: [pull_request]\n' 40)"
+t ready-ci-true-reads-as-on yes/false "$(d981_cover $'true:\n  pull_request:\n' 41)"
+t ready-ci-a-trailing-comment-after-a-trigger "yes/false yes/false" \
+  "$(d981_cover $'on: pull_request # ready_for_review\n' 42) $(d981_cover $'on:\n  pull_request: # types: [ready_for_review]\n' 49)"
+t ready-ci-a-nested-on-is-no-trigger no/false "$(d981_cover $'jobs:\n  a:\n    on: [pull_request]\non: [push]\n' 43)"
+t ready-ci-a-merge-key-is-unknown unknown/false "$(d981_cover $'on:\n  <<: *x\n' 44)"
+# pull_request_target types: same-indent `- items` are read; a multi-line
+# flow or an alias is unread, and unread types cover.
+t ready-ci-target-types-at-the-same-indent "no yes" \
+  "$(d981_cover $'on:\n  pull_request_target:\n    types:\n    - opened\n' 45 | cut -d/ -f1) $(d981_cover $'on:\n  pull_request_target:\n    types:\n    - synchronize\n' 46 | cut -d/ -f1)"
+t ready-ci-unread-target-types-cover "yes yes" \
+  "$(d981_cover $'on:\n  pull_request_target:\n    types: [opened,\n      labeled]\n' 47 | cut -d/ -f1) $(d981_cover $'on:\n  pull_request_target:\n    types: *t\n' 48 | cut -d/ -f1)"
+# A labeler on opened is not covered, but its red still turns the head red.
+t ready-ci-an-uncovered-labelers-red-is-red red \
+  "$(d981_rci "$(d981_ci "[$D981_GUARDS,$D981_READY_OK,$(d981_suite labeler 2026-12-01T10:00:05Z "$(d981_runs FAILURE)" COMPLETED FAILURE)]")" "$(jq -c '. + [{path:".github/workflows/labeler.yml",category:"",cover:"no",bounded:false,covered:false}]' <<<"$D981_WFS")")"
+# A tree that cannot be read holds (a failed read); no directory is no PR CI.
+t ready-ci-an-unreadable-tree-holds '- ! 1/1 1' "$(d981_workflows '{"data":{"repository":{"object":{}}}}')"
 
 # The gate over its reads: the pickup snapshot (D981_SNAP), the workflows
 # (D981_WFP) and the head's suites (D981_CIP); ERR fails that read.

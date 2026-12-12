@@ -162,7 +162,7 @@ def detect(fleets, state_dir, policy, now=None, was=None):
                         flag("unreachable", box, "critical",
                              "%s has not answered a pull for %d min" % (box, (now - _epoch(bad[1])) // 60),
                              {"failed_pulls": bad[0], "since": bad[1], "last_ok": p}, fleet)
-                for box, f in ci_alerts(conn, now):
+                for box, f in ci_alerts(conn, now, os.path.join(fdir, "store", "wake")):
                     flag(f["kind"], f["subject"], "warn", f["what"], dict(f["evidence"], box=box), fleet, human=True)
                 for box in sorted(members):
                     lines = [r[0] for r in conn.execute(
@@ -247,20 +247,48 @@ def detect(fleets, state_dir, policy, now=None, was=None):
     return found
 
 
-# A box refreshes its .ci-alerts lines every tick it still sees them.
+# A box refreshes its .ci-alerts lines every tick it still sees them; a no-ci
+# line (and a stuck one whose board the host has no reading of) ages out
+# after this long unrefreshed.
 CI_ALERT_STALE_S = 2 * 86400
 
 
-def ci_alerts(conn, now):
+def _open_prs(wake_dir, repo):
+    """The PR numbers the host's last board read saw open in REPO: its
+    tick_merge_settle cache (`<owner>_<name>.merge`, one `<num> <state>` line
+    per open PR, rewritten on every board read). None when the host has no
+    such reading (it never read the board, or there is no wake directory)."""
+    if not wake_dir:
+        return None
+    try:
+        with open(os.path.join(wake_dir, repo.replace("/", "_") + ".merge"), encoding="utf-8") as f:
+            return {ln.split()[0] for ln in f if ln.split()}
+    except OSError:
+        return None
+
+
+def ci_alerts(conn, now, wake_dir=None):
     """The CI gate's alerts (#981): (box, finding) for each line of every
     box's `.ci-alerts` (shared/lib/ready-ci.sh). The id is per repository for
     no-pr-ci and per PR and head for ci-stuck, so boxes that saw the same
-    thing raise it once. A line its box has not refreshed for two days is
-    stale (the box stopped, or the PR is gone) and is not raised."""
+    thing raise it once.
+
+    A ci-stuck line stays raised while its PR is open, however long the box
+    has been stopped: it is resolved when the box drops it (a new head or a
+    new word moves the board row, which wakes the box), when the operator
+    dismisses it, or when the PR is gone — closed or merged, read off the
+    host's last board reading in WAKE_DIR. Only where the host has no reading
+    of that board does a line age out, two days after its box last saw it.
+    A no-ci line ages out so, always."""
     out = []
 
     def fresh(seen):
         return seen.isdigit() and now - int(seen) < CI_ALERT_STALE_S
+
+    def live(key, seen):
+        repo, _, num = key.rpartition("#")
+        open_prs = _open_prs(wake_dir, repo) if repo else None
+        return fresh(seen) if open_prs is None else num in open_prs
 
     for box, content in conn.execute(
             "SELECT box, content FROM state_files WHERE name='.ci-alerts' ORDER BY box").fetchall():
@@ -270,7 +298,7 @@ def ci_alerts(conn, now):
                 out.append((box, {"kind": "no-pr-ci", "subject": p[1],
                                   "what": "%s has no PR CI (ceremony workflows missing?)" % p[1],
                                   "evidence": {"seen": _iso(int(p[2]))}}))
-            elif len(p) >= 6 and p[0] == "stuck" and p[4].isdigit() and fresh(p[5]):
+            elif len(p) >= 6 and p[0] == "stuck" and p[4].isdigit() and live(p[1], p[5]):
                 hours = max(0, int(now - int(p[4])) // 3600)
                 out.append((box, {"kind": "ci-stuck", "subject": "%s@%s" % (p[1], p[2][:12]),
                                   "what": "CI for %s at %s has been %s for %dh" % (p[1], p[2][:12], p[3], hours),

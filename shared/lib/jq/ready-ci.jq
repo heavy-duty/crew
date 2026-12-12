@@ -10,9 +10,11 @@
 # ceremony's merge gate must agree, or a panel is spent on a PR the merge gate
 # then holds.
 #
-#   - CI is the default branch's COVERED workflows ($wfs, from
-#     ready-ci-workflows.jq): a pull_request or pull_request_target trigger,
-#     not housekeeping, release, build or deploy. Each must report at the
+#   - CI is the default branch's COVERED workflows ($wfs, from ready-ci.sh's
+#     _ready_ci_files, ceremony's own reading of the `on:` key): a
+#     pull_request trigger, or a pull_request_target one whose types reach a
+#     PR head, not housekeeping, release, build or deploy. A file whose
+#     triggers cannot be read (an alias, a block scalar) holds. Each must report at the
 #     head; one that did not is MISSING, which holds (a paths filter, a
 #     dropped trigger, a run not created yet). Suites are keyed by the run's
 #     workflow FILE, never its display name. Housekeeping's suites are not
@@ -21,14 +23,19 @@
 #   - The ready moment: an Actions suite counts only if created at or after
 #     the newest ReadyForReview or Reopened event, or the PR's opening if it
 #     opened ready, less $skew seconds — a run from an earlier ready moment
-#     is that moment's word. Except a default-branch workflow that does not
-#     run on ready_for_review: marking ready starts no run of it, so its run
+#     is that moment's word. Except a default-branch workflow that runs on
+#     pull requests but not on ready_for_review: marking ready starts no run of it, so its run
 #     at this exact head tested the same content and counts. Third-party
 #     suites are not time-bounded.
-#   - A workflow's NEWEST suite is its word (per event; red or pending in any
-#     event wins). A CANCELLED suite with a non-cancelled sibling at the same
-#     instant or newer was superseded, not failed. Otherwise a same-instant
-#     tie takes the worse.
+#   - A workflow's word is ceremony's file_grade: its newest pull-request
+#     suite, and a non-PR (push) suite only when at least as new, the worse
+#     winning; an older red push suite is cleared by a newer PR suite. Before
+#     that, a CANCELLED suite is dropped when a suite of the same file and
+#     event family (pull_request with pull_request_target; any other event
+#     alone), not CANCELLED, was created at the same instant or later
+#     (superseded, not failed). A same-instant tie takes the worse. A
+#     suite with no file path takes it from its workflow's resourcePath.
+#     Another app's newest suite is its word.
 #   - A suite is red on its own FAILURE, STARTUP_FAILURE (a broken workflow
 #     file, no runs), TIMED_OUT or CANCELLED, or a run that ended other than
 #     SUCCESS, SKIPPED or NEUTRAL; pending if it has not completed, if it or
@@ -60,7 +67,7 @@
 # grace. notrun and missing never expire.
 #
 # Input: the GraphQL payload of ready_ci_signal (shared/lib/ready-ci.sh).
-# Args: $head, $wfs (ready-ci-workflows.jq's array), $skew (seconds),
+# Args: $head, $wfs (_ready_ci_files's array), $skew (seconds),
 # $maintainers (space-separated, lowercased logins), $wlabel (the label).
 
 def red_conclusion: . as $k | ["FAILURE", "STARTUP_FAILURE", "TIMED_OUT", "CANCELLED"] | index([$k]) != null;
@@ -106,6 +113,22 @@ def waiver_applied($pr; $after):
     elif ([$m[] | select(. == $who)] | length) == 0 then false
     else ((($last.createdAt // "") | epoch) // 0) > $after end;
 
+def pr_event: . == "pull_request" or . == "pull_request_target";
+def worse($a; $b): if ($a | rank) >= ($b | rank) then $a else $b end;
+def newest: if length == 0 then null else max_by([.ep, (.grade | rank)]) end;
+# One workflow file at the head (ceremony's file_grade): its newest
+# pull-request suite is its word, and a non-PR suite (a push) speaks too only
+# when it is at least as new, the worse of the two winning. So a green PR
+# rerun clears an older red push suite, and a newer push suite never clears a
+# PR red.
+def file_grade:
+  (map(select(.event | pr_event)) | newest) as $p
+  | (map(select(.event | pr_event | not)) | newest) as $o
+  | if $p == null then $o.grade
+    elif $o == null then $p.grade
+    elif $o.ep >= $p.ep then worse($o.grade; $p.grade)
+    else $p.grade end;
+
 .data.repository.pullRequest as $pr
 | ($pr.commits.nodes[0].commit // {}) as $c
 | if $pr.isDraft == true then "draft"
@@ -113,38 +136,44 @@ def waiver_applied($pr; $after):
   else
     ($wfs | map(select(.category == "housekeeping") | .path)) as $housekeeping
     | ($wfs | map(select(.covered) | .path)) as $covered
-    | ($wfs | map(select(.ready | not) | .path)) as $unbounded
-    | ($wfs | map(select(.unread)) | length > 0) as $unread
+    # A workflow that runs on PRs but not on ready_for_review gets no run
+    # after the ready moment: its suites at this head count whenever created.
+    | ($wfs | map(select(.cover == "yes" and (.bounded | not)) | .path)) as $unbounded
+    | ($wfs | any(.cover == "unknown")) as $unknown
     | (([$pr.ready.nodes[]?.createdAt // empty] | max) // $pr.createdAt // null) as $since_iso
     | (if $since_iso == null then null else ($since_iso | epoch) end) as $since
     | ($c.checkSuites // {}) as $cs
     | [ $cs.nodes[]?
-        | (.workflowRun.file.path // null) as $file
+        | (.workflowRun.file.path
+           // (.workflowRun.workflow.resourcePath // "" | if . == "" then null
+               else ".github/workflows/" + (split("/") | last) end)) as $file
         | ((.app.slug // "") == "github-actions") as $actions
+        | ((.createdAt // "" | epoch) // 0) as $ep
         | select($file != null or (.checkRuns.totalCount // 0) > 0)
         | select($file == null or ($housekeeping | index([$file])) == null)
         | select(($actions | not)
                  or ($file != null and ($unbounded | index([$file])) != null)
-                 or ($since != null and ((.createdAt // "" | epoch) // 0) >= $since - $skew))
+                 or ($since != null and $ep >= $since - $skew))
         | {file: $file, app: (.app.slug // "?"), event: (.workflowRun.event // ""),
-           at: (.createdAt // ""), cancelled: (.conclusion == "CANCELLED"), grade: suite_grade} ] as $suites
-    # Per workflow file: a cancelled suite a sibling superseded is dropped;
-    # then per event its newest suite (a tie takes the worse); red or pending
-    # in any event wins, else the newest word.
+           ep: $ep, cancelled: (.conclusion == "CANCELLED"), grade: suite_grade}
+        | .family = (if .event | pr_event then "pull_request" else .event end) ] as $suites
+    # Per workflow file: a CANCELLED suite is dropped when a suite of the same
+    # file and the same event family (pull_request and pull_request_target are
+    # one; any other event is its own), not CANCELLED, was created at the same
+    # instant or later — superseded, not failed; otherwise it stays red. Then
+    # file_grade.
     | ($suites | map(select(.file != null)) | group_by(.file)
        | map(. as $all
              | [ .[] | . as $s
                  | select(($s.cancelled | not)
-                          or ([$all[] | select((.cancelled | not) and .at >= $s.at)] | length) == 0) ]
-             | {file: .[0].file, groups: (group_by(.event) | map(max_by([.at, (.grade | rank)])))}
-             | .grade = ([.groups[].grade] as $g
-                 | if has($g; "red") then "red" elif has($g; "pending") then "pending"
-                   else (.groups | max_by([.at, (.grade | rank)]) | .grade) end))) as $byfile
+                          or ([$all[] | select((.cancelled | not) and .family == $s.family and .ep >= $s.ep)] | length) == 0) ]
+             | {file: .[0].file, grade: file_grade})) as $byfile
     | ($byfile | map(select(.file as $f | $covered | index([$f]) != null))) as $coveredfiles
     | ($byfile | map(select(.file as $f | $covered | index([$f]) == null))) as $otherfiles
-    | ($suites | map(select(.file == null)) | group_by(.app) | map(max_by([.at, (.grade | rank)]))) as $apps
+    # Another app: its newest suite at the head is its word.
+    | ($suites | map(select(.file == null)) | group_by(.app) | map(newest | .grade)) as $apps
     | ([($c.status // {}).contexts[]? | status_grade]) as $statuses
-    | (($coveredfiles | map(.grade)) + ($apps | map(.grade)) + $statuses
+    | (($coveredfiles | map(.grade)) + $apps + $statuses
        + ($otherfiles | map(.grade) | map(select(. == "red" or . == "pending")))) as $g
     | ($coveredfiles | map(.file)) as $reported
     | [$covered[] | . as $p | select(($reported | index([$p])) == null)] as $missing
@@ -152,10 +181,8 @@ def waiver_applied($pr; $after):
     | ([$since, arrival($pr; $head),
         ([$cs.nodes[]? | .createdAt // empty | epoch] | map(select(. != null)) | min)]
        | map(select(. != null)) | max) as $after
-    | (($byfile | map(.grade) | index(["red"])) != null
-       or ($suites | map(select(.file == null and .grade == "red")) | length) > 0) as $anyred
-    | if $anyred or has($g; "red") then "red"
-      elif $unread or $since == null then "pending"
+    | if has($g; "red") then "red"
+      elif $unknown or $since == null then "pending"
       elif has($g; "pending") then "pending"
       elif has($g; "notrun") then "notrun"
       elif ($missing | length) > 0 then
