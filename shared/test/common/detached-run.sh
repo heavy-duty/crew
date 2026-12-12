@@ -36,6 +36,23 @@ t detached-run-command-readable 'bash -c printf\ complete' "$DETACHED_RUN_COMMAN
 t detached-run-carries-own-wall 3600 \
   "$(_detached_field "$(_detached_run_stamp "$REPO" "$PR" "$HEAD" "$DIGEST")" timeout_seconds)"
 
+# The supervisor's session holds its watchdog, and the watchdog's nap is a
+# `sleep` of the whole wall bound. A finished or abandoned run must take that
+# nap with it: killing only the watchdog's subshell orphaned one `sleep 3600`
+# per run, three per review.sh pass. Counts what is left in the session
+# besides the supervisor, which may still be publishing the stamp.
+session_leftovers() {  # session_leftovers <supervisor-pid>
+  local left=""
+  for _wait in $(seq 1 100); do
+    left="$(ps -o pid= -s "$1" 2>/dev/null | awk -v sup="$1" '$1 != sup' | n)"
+    [ "$left" -eq 0 ] && break
+    sleep 0.02
+  done
+  printf '%s\n' "$left"
+}
+t detached-run-complete-leaves-no-watchdog 0 \
+  "$(session_leftovers "$(_detached_field "$(_detached_run_stamp "$REPO" "$PR" "$HEAD" "$DIGEST")" pid)")"
+
 # A timed-out command can fork descendants that outlive its direct process.
 # Completion with 124 is published only after the detached command group is
 # empty, so the stamp cannot lie about the advertised wall bound.
@@ -173,6 +190,8 @@ t review-park-malformed-digest-cannot-delete keep "$(cat "$MALFORMED_SENTINEL")"
 # observation abandons it and deliberately asks for a fresh review.
 LONG_DIGEST="$(run_detached "$REPO" 9 cccccccccccccccccccccccccccccccccccccccc \
   -- bash -c 'sleep 30')"
+LONG_PID="$(_detached_field "$(_detached_run_stamp "$REPO" 9 \
+  cccccccccccccccccccccccccccccccccccccccc "$LONG_DIGEST")" pid)"
 review_park_write "$REPO" 9 cccccccccccccccccccccccccccccccccccccccc \
   "$LONG_DIGEST" "$REASON"
 review_park_inspect "$REPO" 9 cccccccccccccccccccccccccccccccccccccccc
@@ -183,6 +202,7 @@ review_park_inspect "$REPO" 9 cccccccccccccccccccccccccccccccccccccccc
 t review-park-bound-expires expired "$REVIEW_PARK_STATE"
 if [ -f "$PARK_PATH" ]; then r1=kept; else r1=removed; fi
 t review-park-expiry-removes-record removed "$r1"
+t review-park-expiry-leaves-no-watchdog 0 "$(session_leftovers "$LONG_PID")"
 
 # A moved head and a disappeared review request both end the detached work;
 # otherwise neither record is inspected again and the process loses its bound.

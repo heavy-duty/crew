@@ -41,6 +41,11 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FLOOR="$(dirname "$HERE")"
+# Whatever a part starts — a collector, a hanging stub box's `sleep 120` —
+# dies with the run, however the run ends (shared/test/reap.sh).
+# shellcheck source=shared/test/reap.sh
+source "$(dirname "$FLOOR")/shared/test/reap.sh"
+test_reap_supervise "$@"
 
 PARTS_ALL=(collector cli page page-live)
 PARTS_MAP="${FLOOR_TEST_PARTS_MAP:-$HERE/parts.map}"

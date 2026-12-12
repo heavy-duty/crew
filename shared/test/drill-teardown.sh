@@ -20,6 +20,10 @@ export CREW_BOX_ENTRY_MODE=stamp
 unset GH_TOKEN CREW_CREDENTIALS_DIR
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# Whatever this suite starts dies with it (shared/test/reap.sh).
+# shellcheck source=shared/test/reap.sh
+source "$HERE/reap.sh"
+test_reap_supervise "$@"
 ROOT="$(cd "$HERE/../.." && pwd)"
 TEARDOWN="$ROOT/drill/teardown.sh"
 PASS=0 FAIL=0

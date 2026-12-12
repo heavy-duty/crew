@@ -120,9 +120,16 @@ run_detached() {
       done
       kill -KILL -- "-$target_pid" 2>/dev/null || true
     }
+    watchdog=
+    stop_watchdog() {
+      [ -n "$watchdog" ] || return 0
+      kill "$watchdog" 2>/dev/null || true
+      wait "$watchdog" 2>/dev/null || true
+    }
     interrupted() {
       trap - TERM HUP INT
       stop_target
+      stop_watchdog
       exit 143
     }
     trap interrupted TERM HUP INT
@@ -130,11 +137,17 @@ run_detached() {
     setsid "$@" >"$log" 2>&1 &
     target_pid=$!
     timed_out="$stamp.timeout.$BASHPID"
+    # The watchdog naps in a background sleep it can kill: a TERM to the
+    # subshell alone would orphan a foreground `sleep $bound` for the hour.
     (
-      sleep "$bound"
+      nap=
+      trap '\''[ -z "$nap" ] || kill "$nap" 2>/dev/null; exit 0'\'' TERM
+      sleep "$bound" & nap=$!
+      wait "$nap"
       : >"$timed_out"
       kill -TERM -- "-$target_pid" 2>/dev/null || true
-      sleep "$grace"
+      sleep "$grace" & nap=$!
+      wait "$nap"
       kill -KILL -- "-$target_pid" 2>/dev/null || true
     ) &
     watchdog=$!
@@ -145,8 +158,7 @@ run_detached() {
       wait "$watchdog" 2>/dev/null || true
       rc=124
     else
-      kill "$watchdog" 2>/dev/null || true
-      wait "$watchdog" 2>/dev/null || true
+      stop_watchdog
       # A command can exit after orphaning descendants in its process group.
       # Completion is not published until that remainder is gone too.
       stop_target
