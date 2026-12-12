@@ -281,8 +281,9 @@ fleetconf_block_read() {
 # fleetconf_assigns OP KEY — 0 when the operator part assigns KEY anywhere
 # (export, readonly, declare, after a `;` — any shape), comments aside.
 fleetconf_assigns() {
-  local LC_ALL=C
-  grep -v '^[[:space:]]*#' "$1" 2>/dev/null | grep -Eq "(^|[;&|[:space:]])$2(\[[^]]*\])?\+?="
+  local LC_ALL=C body
+  body="$(grep -v '^[[:space:]]*#' "$1" 2>/dev/null)" || return 1
+  grep -Eq "(^|[;&|[:space:]])$2(\[[^]]*\])?\+?=" <<<"$body"
 }
 
 fleetconf_roster() { # DIR — the roster file of the fleet at DIR
