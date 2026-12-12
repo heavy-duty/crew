@@ -36,6 +36,33 @@ t detached-run-command-readable 'bash -c printf\ complete' "$DETACHED_RUN_COMMAN
 t detached-run-carries-own-wall 3600 \
   "$(_detached_field "$(_detached_run_stamp "$REPO" "$PR" "$HEAD" "$DIGEST")" timeout_seconds)"
 
+# The supervisor's session holds its watchdog, and the watchdog's nap is a
+# `sleep` of the whole wall bound. A finished or abandoned run must take that
+# nap with it: killing only the watchdog's subshell orphaned one `sleep 3600`
+# per run, three per review.sh pass. Counts what is left in the session
+# besides the supervisor, which may still be publishing the stamp.
+session_leftovers() {  # session_leftovers <supervisor-pid>
+  local left=""
+  for _wait in $(seq 1 100); do
+    left="$(ps -o pid= -s "$1" 2>/dev/null | awk -v sup="$1" '$1 != sup' | n)"
+    [ "$left" -eq 0 ] && break
+    sleep 0.02
+  done
+  printf '%s\n' "$left"
+}
+t detached-run-complete-leaves-no-watchdog 0 \
+  "$(session_leftovers "$(_detached_field "$(_detached_run_stamp "$REPO" "$PR" "$HEAD" "$DIGEST")" pid)")"
+
+# A TERM to the supervisor alone, not to its group (an operator's `kill`, a
+# service stop that signals one pid): its trap stops the command and must stop
+# the watchdog too, or the watchdog's nap outlives it in the session.
+TERM_HEAD=5555555555555555555555555555555555555555
+TERM_DIGEST="$(run_detached "$REPO" 14 "$TERM_HEAD" -- bash -c 'sleep 30')"
+TERM_PID="$(_detached_field "$(_detached_run_stamp "$REPO" 14 "$TERM_HEAD" "$TERM_DIGEST")" pid)"
+sleep 0.3
+kill -TERM "$TERM_PID" 2>/dev/null
+t detached-run-supervisor-term-leaves-no-watchdog 0 "$(session_leftovers "$TERM_PID")"
+
 # A timed-out command can fork descendants that outlive its direct process.
 # Completion with 124 is published only after the detached command group is
 # empty, so the stamp cannot lie about the advertised wall bound.

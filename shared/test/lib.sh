@@ -15,6 +15,11 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SHARED="$(dirname "$HERE")"
 ROOT="$(dirname "$SHARED")"
+# Every suite that sources this file runs under a supervisor that kills, at
+# exit, whatever the suite started and left running (shared/test/reap.sh).
+# shellcheck source=shared/test/reap.sh
+source "$HERE/reap.sh"
+test_reap_supervise "$@"
 # The module suites mirror shared/lib/common/ one-for-one and are named at
 # that relative path, which is the invariant, not this list's contents: a
 # module added to shared/lib/common/ brings its suite here in the same change.
@@ -22,7 +27,7 @@ ROOT="$(dirname "$SHARED")"
 SUITES=(common common/logging common/operating-limits common/conf common/checkout common/session
         common/detached-run common/breaker common/ledger common/identity common/tick-health
         triage builder review hygiene reaper release model-prices conf cli-lifecycle cli-reset cli-store cli-fleets cli-world box-entry service drill drill-provision drill-creds drill-backup vitals boot-gate host-tick host-sched
-        credentials pool engine
+        credentials pool engine harness
         rehearsal-legs rehearsal-notify host-engine drill-install builder-flow cli-host install-manifest bus cli-backup cli-disk
         maintain services mechanic-service)
 PASS=0 FAIL=0

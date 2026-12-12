@@ -12,6 +12,10 @@ set -uo pipefail
 export CREW_BOX_ENTRY_MODE=stamp
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# Whatever this suite starts dies with it (shared/test/reap.sh).
+# shellcheck source=shared/test/reap.sh
+source "$HERE/reap.sh"
+test_reap_supervise "$@"
 ROOT="$(cd "$HERE/../.." && pwd)"            # repo root: the crew tree to install
 SRC="${CREW_LIFECYCLE_SOURCE:-$ROOT}"
 INSTALL="$ROOT/install.sh"
