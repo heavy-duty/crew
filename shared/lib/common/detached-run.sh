@@ -139,9 +139,10 @@ run_detached() {
     timed_out="$stamp.timeout.$BASHPID"
     # The watchdog naps in a background sleep it can kill: a TERM to the
     # subshell alone would orphan a foreground `sleep $bound` for the hour.
+    # The trap kills its jobs, not `$nap`, so a TERM that lands between the
+    # fork and `nap=$!` still finds the sleep.
     (
-      nap=
-      trap '\''[ -z "$nap" ] || kill "$nap" 2>/dev/null; exit 0'\'' TERM
+      trap '\''kill $(jobs -p) 2>/dev/null; exit 0'\'' TERM
       sleep "$bound" & nap=$!
       wait "$nap"
       : >"$timed_out"

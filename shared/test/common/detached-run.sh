@@ -53,6 +53,16 @@ session_leftovers() {  # session_leftovers <supervisor-pid>
 t detached-run-complete-leaves-no-watchdog 0 \
   "$(session_leftovers "$(_detached_field "$(_detached_run_stamp "$REPO" "$PR" "$HEAD" "$DIGEST")" pid)")"
 
+# A TERM to the supervisor alone, not to its group (an operator's `kill`, a
+# service stop that signals one pid): its trap stops the command and must stop
+# the watchdog too, or the watchdog's nap outlives it in the session.
+TERM_HEAD=5555555555555555555555555555555555555555
+TERM_DIGEST="$(run_detached "$REPO" 14 "$TERM_HEAD" -- bash -c 'sleep 30')"
+TERM_PID="$(_detached_field "$(_detached_run_stamp "$REPO" 14 "$TERM_HEAD" "$TERM_DIGEST")" pid)"
+sleep 0.3
+kill -TERM "$TERM_PID" 2>/dev/null
+t detached-run-supervisor-term-leaves-no-watchdog 0 "$(session_leftovers "$TERM_PID")"
+
 # A timed-out command can fork descendants that outlive its direct process.
 # Completion with 124 is published only after the detached command group is
 # empty, so the stamp cannot lie about the advertised wall bound.
@@ -190,8 +200,6 @@ t review-park-malformed-digest-cannot-delete keep "$(cat "$MALFORMED_SENTINEL")"
 # observation abandons it and deliberately asks for a fresh review.
 LONG_DIGEST="$(run_detached "$REPO" 9 cccccccccccccccccccccccccccccccccccccccc \
   -- bash -c 'sleep 30')"
-LONG_PID="$(_detached_field "$(_detached_run_stamp "$REPO" 9 \
-  cccccccccccccccccccccccccccccccccccccccc "$LONG_DIGEST")" pid)"
 review_park_write "$REPO" 9 cccccccccccccccccccccccccccccccccccccccc \
   "$LONG_DIGEST" "$REASON"
 review_park_inspect "$REPO" 9 cccccccccccccccccccccccccccccccccccccccc
@@ -202,7 +210,6 @@ review_park_inspect "$REPO" 9 cccccccccccccccccccccccccccccccccccccccc
 t review-park-bound-expires expired "$REVIEW_PARK_STATE"
 if [ -f "$PARK_PATH" ]; then r1=kept; else r1=removed; fi
 t review-park-expiry-removes-record removed "$r1"
-t review-park-expiry-leaves-no-watchdog 0 "$(session_leftovers "$LONG_PID")"
 
 # A moved head and a disappeared review request both end the detached work;
 # otherwise neither record is inspected again and the process loses its bound.

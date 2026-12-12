@@ -44,7 +44,7 @@ test_reap() {
     done
     sig=TERM
     [ "$round" -le 2 ] || sig=KILL
-    kill -s "$sig" "${pids[@]}" 2>/dev/null
+    kill -s "$sig" "${pids[@]}" 2>/dev/null || true
     sleep 0.2
   done
   return 0
@@ -68,20 +68,42 @@ test_reap_supervise() {
   [ "${BASH_SOURCE[${#BASH_SOURCE[@]}-1]}" = "$0" ] && [ -f "$0" ] || return 0
   [ -r /proc/self/environ ] || return 0
 
-  local token child rc
+  local token child rc opts
+  local -a launch=()
   token="crew-test-$$-$RANDOM$RANDOM"
+  # bash starts a background job with INT and QUIT ignored, and a signal
+  # ignored at entry can be neither trapped nor delivered: the suite and all
+  # it starts would shrug off ^C. env puts them back (coreutils 8.31+).
+  if env --default-signal=INT,QUIT true 2>/dev/null; then
+    launch=(env "--default-signal=INT,QUIT")
+  fi
+  # The shell flags the suite was started with (`bash -x suite.sh`) carry
+  # into the re-run; pipefail and the like the suite sets again itself.
+  opts="${-//[^aefuvx]/}"
   # `<&0`: a background job's stdin is otherwise /dev/null.
-  CREW_TEST_REAP_TOKEN="$token" CREW_TEST_REAP_CHILD="$$" "$BASH" "$0" "$@" <&0 &
+  CREW_TEST_REAP_TOKEN="$token" CREW_TEST_REAP_CHILD="$$" \
+    "${launch[@]}" "$BASH" ${opts:+"-$opts"} "$0" "$@" <&0 &
   child=$!
-  # A signal to the supervisor (timeout, ^C) goes to the suite, and the reap
-  # still follows. `wait` returns early when a trapped signal lands.
-  trap 'kill -s TERM "$child" 2>/dev/null' TERM INT HUP
+  # A signal to the supervisor (timeout, ^C) goes on to the suite, the reap
+  # still follows, and then the supervisor dies of that same signal, so a
+  # caller (a loop of suites, run.sh) sees death by signal and stops.
+  _crew_test_reap_signal=
+  trap '_crew_test_reap_signal=TERM; kill -s TERM "$child" 2>/dev/null' TERM
+  trap '_crew_test_reap_signal=INT; kill -s INT "$child" 2>/dev/null' INT
+  trap '_crew_test_reap_signal=HUP; kill -s HUP "$child" 2>/dev/null' HUP
+  trap '_crew_test_reap_signal=QUIT; kill -s QUIT "$child" 2>/dev/null' QUIT
+  # `|| rc=$?`: under the suite's own `set -e` a bare failing wait would end
+  # the supervisor before the reap. `wait` returns early when a trap fires.
   while :; do
-    wait "$child"
-    rc=$?
+    rc=0
+    wait "$child" || rc=$?
     kill -0 "$child" 2>/dev/null || break
   done
-  trap - TERM INT HUP
   test_reap "$token"
+  if [ -n "$_crew_test_reap_signal" ]; then
+    trap - "$_crew_test_reap_signal"
+    kill -s "$_crew_test_reap_signal" "$$"
+  fi
+  trap - TERM INT HUP QUIT
   exit "$rc"
 }
